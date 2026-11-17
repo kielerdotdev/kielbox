@@ -94,11 +94,12 @@ not the enforcement mechanism.
 
 This policy governs the Rune desktop. The separate `ssx` CLI, workflow engine, screenshot
 application and shell integrations are separate entry points and do not consume desktop
-preferences. Uploading lives in that older service/workflow stack and is not a desktop
-feature yet. Adding a desktop Upload switch now would falsely imply it governs those apps.
-A future shared policy must be passed explicitly into their service composition and workflow
-dispatch, with rejection tests for each action. Do not silently apply desktop policy to
-standalone programs that have separate configuration and users.
+preferences. The Cloud integration added on main has its own Settings > Cloud section,
+address configuration, opt-in automatic uploads, and worker shutdown. It is preserved beside
+Settings > Features and is not governed by the seven feature switches in this change.
+A future shared upload policy must be passed explicitly into Cloud and standalone service
+composition and workflow dispatch, with rejection tests for each action. Do not imply a
+desktop switch governs standalone programs with separate configuration and users.
 
 This change provides runtime composition, not smaller installations. Cargo still links
 its existing dependencies. Optional packaging requires a separate artifact matrix and

@@ -1,12 +1,13 @@
 //! Desktop settings composition; capability selection lives in feature_controls.
 use super::*;
 
-const SETTINGS_TABS: [&str; 6] = [
+const SETTINGS_TABS: [&str; 7] = [
     "Capture",
     "Audio",
     "Shortcuts",
     "Storage",
     "App",
+    "Cloud",
     "Features",
 ];
 const SHORTCUTS: [&str; 7] = [
@@ -59,7 +60,8 @@ pub(super) fn view(s: &State) -> El {
         2 => settings_shortcuts(s),
         3 => settings_storage(s),
         4 => settings_app(s),
-        5 => feature_controls::settings(s),
+        5 => crate::rune_cloud::settings(s),
+        6 => feature_controls::settings(s),
         _ => settings_capture(s),
     };
     row()
@@ -82,7 +84,7 @@ pub(super) fn view(s: &State) -> El {
         ))
 }
 
-pub(super) fn settings_header(title: &str, accessory: Option<El>) -> El {
+pub(crate) fn settings_header(title: &str, accessory: Option<El>) -> El {
     let mut line = row()
         .w_full()
         .pb(6.0)
