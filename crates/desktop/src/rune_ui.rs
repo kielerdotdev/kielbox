@@ -4,8 +4,10 @@ use crate::{
     library_scan::{LibraryScanner, ScanRequest},
     preferences::Preferences,
     recordings,
+    setup_diagnostics as diagnostics,
 };
 use rune::{AppHandle, Color, Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
+use ::toolkit::core::workflow::CancelToken;
 use std::{
     cell::{Ref, RefCell},
     collections::BTreeMap,
@@ -89,6 +91,54 @@ impl Drop for FileJob {
         }
     }
 }
+#[derive(Default)]
+struct Diagnostics {
+    running: Option<(CancelToken, mpsc::Receiver<diagnostics::Report>)>,
+    report: Option<diagnostics::Report>,
+    error: Option<String>,
+}
+
+impl Diagnostics {
+    fn start(&mut self, config: diagnostics::Config, wake: rune::Waker) {
+        if self.running.is_some() {
+            return;
+        }
+        let cancel = CancelToken::new();
+        let token = cancel.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.error = None;
+        self.report = None;
+        match std::thread::Builder::new().name("kielbox-setup-checks".into()).spawn_traced(move || {
+            let _ = tx.send(diagnostics::collect(config, &token));
+            wake();
+        }) {
+            Ok(_) => self.running = Some((cancel, rx)),
+            Err(error) => self.error = Some(format!("Could not start diagnostics. Try again. {error}")),
+        }
+    }
+
+    fn poll(&mut self) -> bool {
+        let Some((_, rx)) = &self.running else { return false };
+        match rx.try_recv() {
+            Ok(report) => self.report = Some(report),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.error = Some("Diagnostics stopped unexpectedly. Try again.".into());
+            }
+            Err(mpsc::TryRecvError::Empty) => return false,
+        }
+        self.running = None;
+        true
+    }
+}
+
+impl Drop for Diagnostics {
+    fn drop(&mut self) {
+        if let Some((cancel, _)) = &self.running {
+            cancel.cancel();
+        }
+    }
+}
+
 pub struct State {
     pub page: Page,
     /// The rail section the first title-bar tab returns to.
@@ -103,6 +153,7 @@ pub struct State {
     pub file_times: BTreeMap<PathBuf, SystemTime>,
     pub library_width: f32,
     pub settings_tab: usize,
+    diagnostics: Diagnostics,
     pub palette: Option<crate::rune_palette::Palette>,
     pub preferences: Preferences,
     pub otel_url: TextEdit,
@@ -168,6 +219,7 @@ impl State {
             file_times: BTreeMap::new(),
             library_width: 0.0,
             settings_tab: 0,
+            diagnostics: Diagnostics::default(),
             palette: None,
             otel_url: TextEdit::new(&preferences.otel_url),
             preferences,
@@ -528,7 +580,7 @@ pub fn setup(s: &mut State, wake: rune::Waker) {
     }
 }
 pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
-    let mut changed = false;
+    let mut changed = s.diagnostics.poll();
     if let Some(scanner) = &mut s.scanner {
         if let Some(mut result) = scanner.poll() {
             s.library_results.get_mut().take();
@@ -1521,7 +1573,7 @@ fn capture(s: &State) -> El {
     }
 }
 
-const SETTINGS_TABS: [&str; 6] = ["Capture", "Audio", "Shortcuts", "Storage", "App", "Cloud"];
+const SETTINGS_TABS: [&str; 7] = ["Capture", "Audio", "Shortcuts", "Storage", "App", "Cloud", "Diagnostics"];
 const SHORTCUTS: [&str; 7] = [
     "Turn replay on or off",
     "Save replay",
@@ -1573,6 +1625,7 @@ fn settings(s: &State) -> El {
         3 => settings_storage(s),
         4 => settings_app(s),
         5 => crate::rune_cloud::settings(s),
+        6 => settings_diagnostics(s),
         _ => settings_capture(s),
     };
     row()
@@ -1606,6 +1659,59 @@ pub(crate) fn settings_header(title: &str, accessory: Option<El>) -> El {
         line = line.child(a);
     }
     line
+}
+
+fn settings_diagnostics(s: &State) -> El {
+    let checks = &s.diagnostics;
+    let action = if let Some((cancel, _)) = &checks.running {
+        let cancelled = cancel.is_cancelled();
+        Btn::new("cancel-setup-checks", if cancelled { "Cancelling…" } else { "Cancel checks" })
+            .disabled(cancelled)
+            .on(|s, _| {
+                if let Some((cancel, _)) = &s.diagnostics.running {
+                    cancel.cancel();
+                }
+            })
+            .build()
+    } else {
+        Btn::new("run-setup-checks", "Run checks").primary()
+            .on(|s, _| s.diagnostics.start(
+                diagnostics::Config::capture(s.preferences.folder.clone()),
+                s.wake.clone(),
+            ))
+            .build()
+    };
+    let mut section = col().w_full().gap(12.0)
+        .child(settings_header("Installation diagnostics", Some(action)))
+        .child(theme::small("Check FFmpeg, FFprobe, and data folders. No media is captured or encoded."));
+    if checks.running.is_some() {
+        section = section.child(theme::small("Running installation checks…").role("status"));
+    }
+    if let Some(error) = &checks.error {
+        section = section.child(theme::small(error.clone()).role("alert"));
+    }
+    if let Some(report) = &checks.report {
+        for check in &report.checks {
+            let (status, tint) = match check.status {
+                diagnostics::Status::Ready => ("Ready", theme::ACCENT),
+                diagnostics::Status::Warning => ("Check", theme::BUSY),
+                diagnostics::Status::Error => ("Needs attention", theme::REC_T),
+                diagnostics::Status::NotVerified => ("Not tested", theme::T2),
+                diagnostics::Status::Cancelled => ("Cancelled", theme::T2),
+            };
+            let mut item = col().key(format!("setup-{}", check.id)).gap(4.0).py(8.0)
+                .child(theme::small(status).color(theme::c(tint)))
+                .child(theme::t1(check.summary.clone()));
+            if let Some(path) = &check.path {
+                item = item.child(theme::small(path.display().to_string()));
+            }
+            if let Some(action) = &check.action {
+                item = item.child(theme::small(action.clone()));
+            }
+            section = section.child(item);
+        }
+    }
+    section
 }
 
 fn settings_capture(s: &State) -> El {
