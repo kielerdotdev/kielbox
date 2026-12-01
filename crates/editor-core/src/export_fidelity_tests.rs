@@ -7,9 +7,11 @@ fn floats(path: &Path) -> Result<Vec<f32>> {
     Ok(bytes.as_chunks::<4>().0.iter().map(|bytes| f32::from_le_bytes(*bytes)).collect())
 }
 
-fn render_audio(project: &Project, start: u64, end: u64, folder: &Path) -> Result<Vec<Vec<f32>>> {
+fn render_audio(project: &Project, start: u64, end: u64, folder: &Path, mode: AudioExport, names: &[&str]) -> Result<Vec<Vec<f32>>> {
     let mut plan = RenderPlan::build_mode(project, start, end, (16, 16, 60),
-        Some(AudioExport::MixAndSeparate), false, &HashMap::new())?;
+        Some(mode), false, &HashMap::new())?;
+    ensure!(plan.audio.iter().map(|(name, _)| name.as_str()).eq(names.iter().copied()),
+        "Unexpected stream labels for {mode:?}: {:?}", plan.audio);
     plan.filter.push_str(";[vout]nullsink");
     let mut command = plan.command();
     let mut paths = Vec::new();
@@ -55,10 +57,21 @@ fn export_audio_fidelity_matches_sample_reference() -> Result<()> {
             transform: Transform::default(), keyframes: vec![] });
         project.assets.push(asset);
     }
-    for case in ["full", "trim_gain", "mute", "solo", "trim_fade"] {
+    for case in ["full", "mix_only", "separate_only", "clip_gain", "trim_gain", "mute", "solo", "trim_fade"] {
         let mut edited = project.clone();
         let (start, end) = match case { "trim_gain" => (30, 90), "trim_fade" => (15, 45), _ => (0, 120) };
         let mut gains = [1_f32, 1.];
+        if case == "clip_gain" {
+            let gain = 0.5;
+            let mut editor = crate::Editor::new(edited);
+            editor.execute(crate::Edit::Gain { id: 5, value: gain })?;
+            let saved = folder.path().join("gain.project.json");
+            editor.project.save(&saved)?;
+            ensure!(editor.undo(), "Gain edit did not create an undo step");
+            ensure!(editor.project.clips.iter().all(|clip| clip.gain == 1.), "Undo did not restore the gains");
+            edited = Project::load(&saved)?;
+            gains[0] = gain as f32;
+        }
         if case == "trim_gain" {
             edited.tracks[0].gain = 0.5; edited.clips[0].gain = 0.5; gains[0] = 0.25;
             edited.tracks[1].gain = 0.75; edited.clips[1].gain = 0.5; gains[1] = 0.375;
@@ -69,38 +82,49 @@ fn export_audio_fidelity_matches_sample_reference() -> Result<()> {
         let selected = if matches!(case, "mute" | "solo") { vec![1] } else { vec![0, 1] };
         let output_folder = folder.path().join(case);
         fs::create_dir(&output_folder)?;
-        let rendered = render_audio(&edited, start, end, &output_folder)?;
-        ensure!(rendered.len() == selected.len() + 1, "Wrong mix/stem count in {case}");
+        let mode = match case {
+            "mix_only" => AudioExport::Mix,
+            "separate_only" => AudioExport::Separate,
+            _ => AudioExport::MixAndSeparate,
+        };
+        let has_mix = mode != AudioExport::Separate;
+        let has_stems = mode != AudioExport::Mix;
+        let mut names = Vec::new();
+        if has_mix { names.push("Mix"); }
+        if has_stems {
+            names.extend(selected.iter().map(|&index| edited.tracks[index].name.as_str()));
+        }
+        let rendered = render_audio(&edited, start, end, &output_folder, mode, &names)?;
+        ensure!(rendered.len() == names.len(), "Wrong stream count in {case}");
         let first = start as usize * 800;
         let count = (end - start) as usize * 800;
         let mut expected_mix = vec![0_f32; count * 2];
         let mut maximum_error = 0_f32;
         for (stem, index) in selected.iter().enumerate() {
-            ensure!(rendered[stem + 1].len() == count * 2, "Wrong stem sample count in {case}");
+            let stem = has_stems.then(|| &rendered[stem + usize::from(has_mix)]);
+            if let Some(stem) = stem {
+                ensure!(stem.len() == count * 2, "Wrong stem sample count in {case}");
+            }
             for sample in 0..count {
                 let envelope = if case == "trim_fade" { ((first + sample) as f32 / 24_000.).min(1.) } else { 1. };
                 for channel in 0..2 {
                     let at = sample * 2 + channel;
                     let expected = reference[*index][(first + sample) * 2 + channel] * gains[*index] * envelope;
-                    maximum_error = maximum_error.max((rendered[stem + 1][at] - expected).abs());
+                    if let Some(stem) = stem {
+                        maximum_error = maximum_error.max((stem[at] - expected).abs());
+                    }
                     expected_mix[at] += expected;
                 }
             }
         }
-        ensure!(rendered[0].len() == expected_mix.len(), "Wrong mixed sample count in {case}");
-        maximum_error = rendered[0].iter().zip(&expected_mix)
-            .fold(maximum_error, |error, (actual, expected)| error.max((actual - expected).abs()));
-        if maximum_error > 0.000_02 {
-            let (sample, (actual, expected)) = rendered[0].iter().zip(&expected_mix).enumerate()
-                .max_by(|(_, (a, b)), (_, (c, d))| (*a - *b).abs().total_cmp(&(*c - *d).abs())).unwrap();
-            eprintln!("Export audio difference: {}", serde_json::json!({"case": case,
-                "stereo_frame": sample / 2, "actual": actual, "expected": expected,
-                "last_nonzero_stereo_frame": rendered[0].iter().rposition(|value| value.abs() > 0.0001).map(|index| index / 2),
-                "expected_frames": count, "maximum_error": maximum_error}));
+        if has_mix {
+            ensure!(rendered[0].len() == expected_mix.len(), "Wrong mixed sample count in {case}");
+            maximum_error = rendered[0].iter().zip(&expected_mix)
+                .fold(maximum_error, |error, (actual, expected)| error.max((actual - expected).abs()));
         }
         ensure!(maximum_error <= 0.000_02, "Export audio fidelity failed in {case}: maximum error {maximum_error}");
         println!("Export audio fidelity JSON: {}", serde_json::json!({"case": case, "frames_48khz": count,
-            "stems": selected.len(), "maximum_sample_error": maximum_error,
+            "streams": names, "maximum_sample_error": maximum_error,
             "scope": "Actual export filter graph versus independently decoded PCM/sample envelope; no GPU or audio device"}));
     }
     for (asset, before) in project.assets.iter().zip(source_stamps) {

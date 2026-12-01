@@ -14,6 +14,11 @@ use std::{
     time::{Duration, Instant},
 };
 const PLAYBACK_IDLE_DELAY: Duration = Duration::from_millis(150);
+const AUDIO_EXPORT_MODES: [(&str, core::AudioExport); 3] = [
+    ("Mix", core::AudioExport::Mix),
+    ("Separate tracks", core::AudioExport::Separate),
+    ("Mix + separate", core::AudioExport::MixAndSeparate),
+];
 
 enum Loaded {
     Video(Editor, ScrubSession),
@@ -36,6 +41,7 @@ pub struct State {
     pub position: u64,
     selected: Option<core::Id>,
     pub message: String,
+    export_audio: usize,
     export: Option<(
         Arc<core::JobProgress>,
         mpsc::Receiver<Result<PathBuf, String>>,
@@ -280,6 +286,19 @@ impl State {
             .filter(|id| e.project.clips.iter().any(|c| c.id == *id))
             .or_else(|| core::pieces(&e.project).first().map(|c| c.id))
     }
+    fn adjust_clip_gain(&mut self, id: core::Id, step: f64) {
+        let Some(clip) = self
+            .editor
+            .as_ref()
+            .and_then(|editor| editor.project.clips.iter().find(|clip| clip.id == id))
+        else {
+            return;
+        };
+        let value = ((clip.gain + step) * 100.0).round().clamp(0.0, 400.0) / 100.0;
+        if value != clip.gain {
+            self.execute(Edit::Gain { id, value });
+        }
+    }
     fn split(&mut self) {
         if let Some(id) = self.selected() {
             self.execute(Edit::Split {
@@ -439,6 +458,7 @@ impl State {
             return;
         };
         let project = e.project.clone();
+        let audio = AUDIO_EXPORT_MODES[self.export_audio].1;
         let progress = Arc::new(core::JobProgress::default());
         let p = progress.clone();
         let (tx, rx) = mpsc::sync_channel(1);
@@ -449,7 +469,7 @@ impl State {
                     output: path,
                     start: 0,
                     end: None,
-                    audio: core::AudioExport::Mix,
+                    audio,
                     bitrate: 16_000_000,
                     video_codec: core::ExportVideoCodec::H264,
                 };
@@ -835,6 +855,18 @@ pub fn view(s: &AppState) -> El {
                 .build(),
         );
     } else {
+        if e.editor.is_some() {
+            bar = bar.child(theme::segmented(
+                "export-audio",
+                "Export audio",
+                AUDIO_EXPORT_MODES
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (name, _))| (name.to_string(), i == e.export_audio))
+                    .collect(),
+                |s, i| s.editor.export_audio = i,
+            ));
+        }
         bar = bar.child(
             Btn::new("editor-export", "Export")
                 .primary()
@@ -1170,6 +1202,44 @@ pub fn view(s: &AppState) -> El {
                     ))
                     .child(theme::small(track.name.clone())),
             );
+        }
+        if let Some(piece) = selected_piece {
+            for clip in project
+                .clips
+                .iter()
+                .filter(|clip| clip.group == piece.group)
+            {
+                let Some(track) = project
+                    .tracks
+                    .iter()
+                    .find(|track| track.id == clip.track && track.kind == core::TrackKind::Audio)
+                else {
+                    continue;
+                };
+                let id = clip.id;
+                let gain = clip.gain;
+                actions = actions.child(
+                    row()
+                        .gap(4.0)
+                        .center_y()
+                        .child(theme::small(format!("{} clip gain", track.name)))
+                        .child(
+                            Btn::new(format!("gain-down-{id}"), "−")
+                                .disabled(gain <= 0.0)
+                                .on(move |s, _| s.editor.adjust_clip_gain(id, -0.1))
+                                .build()
+                                .label(format!("Decrease {} clip gain", track.name)),
+                        )
+                        .child(theme::small(format!("{:.0}%", gain * 100.0)).w(42.0))
+                        .child(
+                            Btn::new(format!("gain-up-{id}"), "+")
+                                .disabled(gain >= 4.0)
+                                .on(move |s, _| s.editor.adjust_clip_gain(id, 0.1))
+                                .build()
+                                .label(format!("Increase {} clip gain", track.name)),
+                        ),
+                );
+            }
         }
         main = main.child(actions);
     }
