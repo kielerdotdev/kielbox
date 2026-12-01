@@ -29,8 +29,10 @@ for ((attempt = 0; attempt < 60; attempt++)); do
   if curl --silent --fail --noproxy '*' --max-time 1 -H 'X-Dev-Identity: e2e@example.com' \
       "$KIELBOX_CLOUD_TEST_URL/api/me" >/dev/null; then
     cd ..
-    if TMPDIR="$state" cargo test --locked -p cloud --test e2e seventy_mib_multipart_upload_reads_back_by_range \
-      -- --ignored --exact --nocapture; then
+    test_name=seventy_mib_multipart_upload_reads_back_by_range
+    if TMPDIR="$state" cargo test --locked -p cloud --test e2e "$test_name" \
+      -- --ignored --exact --nocapture | tee "$state/client.log" &&
+      grep -Fxq "test $test_name ... ok" "$state/client.log"; then
       exit 0
     fi
     break
