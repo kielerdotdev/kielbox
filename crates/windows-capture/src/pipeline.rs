@@ -116,6 +116,7 @@ pub fn run(
 ) -> Result<PipelineStats> {
     run_controlled(options, stop, events, None)
 }
+#[tracing::instrument(skip_all, name = "windows-capture.run_controlled") ]
 pub fn run_controlled(
     mut options: RunOptions,
     stop: Arc<AtomicBool>,
@@ -522,6 +523,7 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<Option<CliOptions
     }))
 }
 
+#[allow(clippy::print_stdout, reason = "CLI emits a requested capture proof report")]
 pub fn cli() -> Result<()> {
     let Some(CliOptions {
         options,

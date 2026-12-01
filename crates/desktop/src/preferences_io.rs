@@ -11,6 +11,7 @@ pub struct LayoutAck {
 }
 
 struct Barrier {
+    span: tracing::Span,
     preferences: Preferences,
     reply: mpsc::SyncSender<Result<(), String>>,
 }
@@ -21,6 +22,7 @@ struct State {
     layout_revision: u64,
     durable_layout_revision: u64,
     pending_layout: bool,
+    layout_span: tracing::Span,
     barrier: Option<Barrier>,
     completion: Option<LayoutAck>,
     active: bool,
@@ -45,6 +47,7 @@ impl PreferenceWriter {
             layout_revision: 0,
             durable_layout_revision: 0,
             pending_layout: false,
+            layout_span: tracing::Span::none(),
             barrier: None,
             completion: None,
             active: false,
@@ -55,26 +58,27 @@ impl PreferenceWriter {
         std::thread::Builder::new().name("rcr-preferences".into()).spawn_traced(move || {
             let (lock, wake) = &*worker_state;
             loop {
-                let (candidate, revision, reply) = {
+                let (candidate, revision, reply, span) = {
                     let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
                     while state.barrier.is_none() && !state.pending_layout && !state.closed {
                         state = wake.wait(state).unwrap_or_else(|error| error.into_inner());
                     }
                     if state.closed && state.barrier.is_none() && !state.pending_layout { return; }
-                    let (mut candidate, reply) = if let Some(barrier) = state.barrier.take() {
-                        (barrier.preferences, Some(barrier.reply))
+                    let layout_span = std::mem::replace(&mut state.layout_span, tracing::Span::none());
+                    let (mut candidate, reply, span) = if let Some(barrier) = state.barrier.take() {
+                        (barrier.preferences, Some(barrier.reply), barrier.span)
                     } else {
-                        (state.durable.clone(), None)
+                        (state.durable.clone(), None, layout_span)
                     };
                     // A barrier's potentially older whole snapshot has no authority
                     // over this independently submitted, typed layout intent.
                     candidate.list_view = state.list_view;
                     state.pending_layout = false;
                     state.active = true;
-                    (candidate, state.layout_revision, reply)
+                    (candidate, state.layout_revision, reply, span)
                 };
                 // No UI-owned lock or admission is held across filesystem work.
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(&candidate)))
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| span.in_scope(|| write(&candidate))))
                     .unwrap_or_else(|_| Err("Preferences writer panicked before acknowledging settings; retry to save".into()));
                 {
                     let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
@@ -111,6 +115,7 @@ impl PreferenceWriter {
             .ok_or_else(|| "Preferences revision limit reached; restart to save layout".to_owned())?;
         state.list_view = list_view;
         state.layout_revision = revision;
+        state.layout_span = tracing::info_span!("settings.layout.write");
         state.pending_layout = true;
         wake.notify_one();
         Ok(revision)
@@ -123,7 +128,7 @@ impl PreferenceWriter {
         {
             let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
             if state.closed { return Err("Preferences writer stopped".into()); }
-            state.barrier = Some(Barrier { preferences: preferences.clone(), reply });
+            state.barrier = Some(Barrier { span: tracing::Span::current(), preferences: preferences.clone(), reply });
             wake.notify_one();
         }
         receipt.recv().map_err(|_| "Preferences writer stopped before acknowledging settings".to_owned())?

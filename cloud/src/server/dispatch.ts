@@ -1,3 +1,4 @@
+import { trace } from '@opentelemetry/api'
 import { tracedLog, withTrace } from './telemetry'
 /**
  * Hostname dispatch and the gate in front of everything (plans/cloud.md section 5.3).
@@ -106,10 +107,19 @@ async function dispatchInner(
   return notFound()
 }
 
-/** Cron body. */
+/** Trace the full request, including hostname dispatch and authentication. */
 export async function dispatch(request: Request, env: AppEnv, exec: ExecutionContext, deps: DispatchDeps): Promise<Response> {
+  const background: Promise<unknown>[] = []
+  const tracedExec = {
+    waitUntil(promise: Promise<unknown>) { background.push(promise); exec.waitUntil(promise) },
+    passThroughOnException() { exec.passThroughOnException() },
+    props: exec.props,
+  } as ExecutionContext
   return withTrace('cloud.request', env.OTEL_URL, request.headers.get('traceparent'),
-    (promise) => exec.waitUntil(promise), () => dispatchInner(request, env, exec, deps))
+    (flush) => exec.waitUntil(flush), () => {
+      trace.getActiveSpan()?.setAttribute('http.request.method', request.method)
+      return dispatchInner(request, env, tracedExec, deps)
+    }, () => Promise.allSettled(background))
 }
 
 export async function runScheduled(env: AppEnv): Promise<void> {

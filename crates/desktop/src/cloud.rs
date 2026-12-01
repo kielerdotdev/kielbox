@@ -608,8 +608,9 @@ impl Worker {
             }
             Command::Test { url, credentials } => self.test(&url, credentials),
             Command::Upload(path) => {
-                self.queued_spans.entry(path.clone()).or_insert_with(tracing::Span::current);
-                self.queue.enqueue(path);
+                if self.queue.enqueue(path.clone()) {
+                    self.queued_spans.insert(path, tracing::Span::current());
+                }
             }
             Command::Cancel(path) => match self.queue.cancel(&path) {
                 Removed::Waiting => { self.queued_spans.remove(&path); self.emit(Event::Cancelled { path }); },

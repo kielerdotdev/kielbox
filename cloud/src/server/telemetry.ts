@@ -13,9 +13,8 @@ export function collectorEndpoint(value?: string): string | undefined {
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
     throw new Error('Invalid OTEL collector URL')
   }
-  if (!url.pathname.replace(/\/$/, '').endsWith('/v1/traces')) {
-    url.pathname = `${url.pathname.replace(/\/$/, '')}/v1/traces`
-  }
+  const path = url.pathname.replace(/\/+$/, '')
+  url.pathname = path.endsWith('/v1/traces') ? path : `${path}/v1/traces`
   return url.href
 }
 
@@ -31,6 +30,7 @@ function remoteParent(header: string | null) {
 export async function withTrace<T>(
   name: string, url: string | undefined, parent: string | null,
   waitUntil: (promise: Promise<unknown>) => void, work: () => Promise<T>,
+  drain: () => Promise<unknown> = () => Promise.resolve(),
 ): Promise<T> {
   // Invalid optional configuration must never take down the API.
   let endpoint: string | undefined
@@ -57,9 +57,11 @@ export async function withTrace<T>(
       span.addEvent('operation.failed')
       throw error
     } finally {
-      span.end()
-      // Request lifetime includes delivery; unreachable collectors never affect the response.
-      waitUntil(provider.shutdown().catch(() => undefined))
+      // Keep context alive for request-owned background work, then flush outside the response.
+      waitUntil(drain().catch(() => undefined).then(() => {
+        span.end()
+        return provider.shutdown()
+      }).catch(() => undefined))
     }
   })
 }
@@ -69,8 +71,8 @@ export function tracedLog(level: 'info' | 'error', message: string, attributes: 
   const span = trace.getActiveSpan()
   if (!span) return
   const sc = span.spanContext()
-  span.addEvent(message, { severity: level, ...attributes })
-  const record = JSON.stringify({ level, message, trace_id: sc.traceId, span_id: sc.spanId, ...attributes })
+  span.addEvent(message, { ...attributes, severity: level })
+  const record = JSON.stringify({ ...attributes, level, message, trace_id: sc.traceId, span_id: sc.spanId })
   if (level === 'error') console.error(record)
   else console.log(record)
 }

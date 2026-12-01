@@ -58,14 +58,14 @@ struct TrimDrag {
     max: i64,
 }
 struct SaveWorker {
-    pending: Arc<Mutex<Option<(u64, Project)>>>,
+    pending: Arc<Mutex<Option<(u64, Project, tracing::Span)>>>,
     wake: Option<mpsc::SyncSender<()>>,
     worker: Option<std::thread::JoinHandle<()>>,
     results: mpsc::Receiver<(u64, Result<(), String>)>,
 }
 impl SaveWorker {
     fn new(path: PathBuf) -> Result<Self, String> {
-        let pending = Arc::new(Mutex::new(None::<(u64, Project)>));
+        let pending = Arc::new(Mutex::new(None::<(u64, Project, tracing::Span)>));
         let jobs = pending.clone();
         let (wake, rx) = mpsc::sync_channel(1);
         let (tx, results) = mpsc::channel();
@@ -74,10 +74,10 @@ impl SaveWorker {
             .spawn_traced(move || {
                 while rx.recv().is_ok() {
                     loop {
-                        let Some((revision, project)) = jobs.lock().unwrap().take() else {
+                        let Some((revision, project, span)) = jobs.lock().unwrap().take() else {
                             break;
                         };
-                        let result = project.save(&path).map_err(|e| format!("{e:#}"));
+                        let result = span.in_scope(|| project.save(&path)).map_err(|e| format!("{e:#}"));
                         let _ = tx.send((revision, result));
                     }
                 }
@@ -91,7 +91,7 @@ impl SaveWorker {
         })
     }
     fn submit(&self, revision: u64, project: Project) {
-        *self.pending.lock().unwrap() = Some((revision, project));
+        *self.pending.lock().unwrap() = Some((revision, project, tracing::info_span!("editor.save")));
         if let Some(wake) = &self.wake {
             let _ = wake.try_send(());
         }

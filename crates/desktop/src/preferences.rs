@@ -392,6 +392,7 @@ mod tests {
         let p: Preferences = serde_json::from_str(r#"{"height":1080,"fps":30}"#).unwrap();
         assert_eq!(p.height, 1080);
         assert!(p.cloud_url.is_empty());
+        assert!(p.otel_url.is_empty());
         assert!(!p.cloud_auto_upload);
         assert_eq!(p.cloud_share_days, 7);
     }
@@ -402,11 +403,13 @@ mod tests {
         let path = dir.path().join("preferences.json");
         let mut p = Preferences::default();
         p.cloud_url = "https://cloud.example.com".into();
+        p.otel_url = "http://localhost:4318".into();
         p.cloud_auto_upload = true;
         p.cloud_share_days = 0;
         p.save_to(&path).unwrap();
         let loaded: Preferences = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(loaded.cloud_url, "https://cloud.example.com");
+        assert_eq!(loaded.otel_url, "http://localhost:4318");
         assert!(loaded.cloud_auto_upload);
         assert_eq!(loaded.cloud_share_days, 0);
         let text = std::fs::read_to_string(&path).unwrap();

@@ -217,6 +217,7 @@ fn run(
     tempfile::TempPath::try_from_path(&recording.path)?
         .persist_noclobber(&destination)
         .context("Could not publish the screencast")?;
+    tracing::info!(encoded_frames = recording.stats.encoded, dropped_frames = recording.stats.dropped_backpressure, "screencast finished");
     let mut warnings = recording.warnings;
     if matches!(&recording.end_reason, EndReason::MaxDuration) {
         warnings.push("Stopped at the 10-minute screencast limit.".into());

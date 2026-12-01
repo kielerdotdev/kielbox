@@ -71,3 +71,5 @@ See [LICENSE-GPL-3.0](LICENSE-GPL-3.0) and [LICENSE](LICENSE).
 The public marketing website is a separate [Astro project](site/README.md),
 configured for [box.kieler.dev](https://box.kieler.dev). The cloud companion
 remains a separate deployment in `cloud/`.
+
+Optional performance tracing: [collector setup and logging policy](docs/TELEMETRY.md).

@@ -18,3 +18,5 @@ serde_json.workspace = true
 [dev-dependencies]
 prost = "0.14"
 opentelemetry-proto = { version = "0.31", default-features = false, features = ["gen-tonic-messages", "trace"] }
+syn = { version = "2", features = ["full", "visit"] }
+quote = "1"

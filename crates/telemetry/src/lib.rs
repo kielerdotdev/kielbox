@@ -1,8 +1,12 @@
 //! Opt-in OTLP/HTTP export. A blank endpoint never constructs an exporter or HTTP client.
 use opentelemetry::trace::TracerProvider;
 use opentelemetry_otlp::WithExportConfig;
-use opentelemetry_sdk::{Resource, trace::SdkTracerProvider};
-use std::{io, thread::{Builder, JoinHandle}, time::Duration};
+use opentelemetry_sdk::{trace::SdkTracerProvider, Resource};
+use std::{
+    io,
+    thread::{Builder, JoinHandle},
+    time::Duration,
+};
 use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -10,26 +14,33 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 /// Validates a collector base URL or explicit trace endpoint. No credentials in URLs.
 pub fn endpoint(value: &str) -> Result<Option<String>, &'static str> {
     let value = value.trim();
-    if value.is_empty() { return Ok(None); }
-    let mut url = url::Url::parse(value).map_err(|_| "Enter an HTTP or HTTPS OTLP collector URL")?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none()
-        || !url.username().is_empty() || url.password().is_some()
-        || url.query().is_some() || url.fragment().is_some() {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let mut url =
+        url::Url::parse(value).map_err(|_| "Enter an HTTP or HTTPS OTLP collector URL")?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
         return Err("Use an HTTP or HTTPS URL without credentials, query or fragment");
     }
-    if !url.path().trim_end_matches('/').ends_with("/v1/traces") {
-        let path = format!("{}/v1/traces", url.path().trim_end_matches('/'));
-        url.set_path(&path);
-    }
+    let path = url.path().trim_end_matches('/');
+    let path = if path.ends_with("/v1/traces") {
+        path.to_owned()
+    } else {
+        format!("{path}/v1/traces")
+    };
+    url.set_path(&path);
     Ok(Some(url.to_string()))
 }
 
 /// Own until all operations have stopped; dropping flushes the bounded SDK queue.
-type OtelLayer = tracing_opentelemetry::OpenTelemetryLayer<tracing_subscriber::Registry, opentelemetry_sdk::trace::Tracer>;
-
 pub struct Guard {
     provider: Option<SdkTracerProvider>,
-    reload: tracing_subscriber::reload::Handle<Option<OtelLayer>, tracing_subscriber::Registry>,
     _logs: tracing_appender::non_blocking::WorkerGuard,
 }
 impl Drop for Guard {
@@ -39,57 +50,75 @@ impl Drop for Guard {
         }
     }
 }
-impl Guard {
-    /// Call during startup, after the installation has selected its data workspace.
-    /// Settings changes are persisted by the UI and applied on the next restart.
-    pub fn configure(&mut self, url: &str) -> Result<(), String> {
-        let provider = endpoint(url).map_err(str::to_owned)?.map(|endpoint| {
-            let exporter = opentelemetry_otlp::SpanExporter::builder()
-                .with_http().with_endpoint(endpoint).with_timeout(Duration::from_secs(2))
-                .build().map_err(|_| "Could not initialize OTLP exporter".to_owned())?;
-            let processor = opentelemetry_sdk::trace::BatchSpanProcessor::builder(exporter)
-                .with_batch_config(opentelemetry_sdk::trace::BatchConfigBuilder::default()
-                    .with_max_queue_size(1024).with_max_export_batch_size(256).build()).build();
-            Ok::<_, String>(SdkTracerProvider::builder()
-                .with_resource(Resource::builder().with_service_name("kielbox").build())
-                .with_span_processor(processor).build())
-        }).transpose()?;
-        let layer = provider.as_ref().map(|provider| {
-            tracing_opentelemetry::layer().with_tracer(provider.tracer("kielbox"))
-        });
-        self.reload.reload(layer).map_err(|_| "Could not configure tracing".to_owned())?;
-        if let Some(previous) = self.provider.take() {
-            let _ = previous.shutdown_with_timeout(Duration::from_secs(3));
-        }
-        self.provider = provider;
-        Ok(())
-    }
-}
 
 pub fn init(url: &str) -> Result<Guard, String> {
-    // Validate before installing the global subscriber so fallback remains possible.
-    endpoint(url).map_err(str::to_owned)?;
-    let (otel, reload) = tracing_subscriber::reload::Layer::new(None::<OtelLayer>);
-    // Orphan events are forbidden, including those from dependency worker threads.
+    let provider = endpoint(url)
+        .map_err(str::to_owned)?
+        .map(|endpoint| {
+            let exporter = opentelemetry_otlp::SpanExporter::builder()
+                .with_http()
+                .with_endpoint(endpoint)
+                .with_timeout(Duration::from_secs(2))
+                .build()
+                .map_err(|_| "Could not initialize OTLP exporter".to_owned())?;
+            let processor = opentelemetry_sdk::trace::BatchSpanProcessor::builder(exporter)
+                .with_batch_config(
+                    opentelemetry_sdk::trace::BatchConfigBuilder::default()
+                        .with_max_queue_size(1024)
+                        .with_max_export_batch_size(256)
+                        .build(),
+                )
+                .build();
+            Ok::<_, String>(
+                SdkTracerProvider::builder()
+                    .with_resource(Resource::builder().with_service_name("kielbox").build())
+                    .with_span_processor(processor)
+                    .build(),
+            )
+        })
+        .transpose()?;
+    let otel = provider
+        .as_ref()
+        .map(|provider| tracing_opentelemetry::layer().with_tracer(provider.tracer("kielbox")));
     let contextual = tracing_subscriber::filter::filter_fn(|metadata| {
         metadata.is_span() || Span::current().id().is_some()
     });
     let level = tracing_subscriber::EnvFilter::try_from_env("KIELBOX_LOG")
         .unwrap_or_else(|_| "info".into());
     let (writer, log_guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
-        .buffered_lines_limit(1024).lossy(true).finish(io::stderr());
-    tracing_subscriber::registry().with(otel)
-        .with(tracing_subscriber::fmt::layer().event_format(CorrelatedJson).with_writer(writer))
-        .with(contextual).with(level)
-        .try_init().map_err(|_| "Tracing subscriber is already installed".to_owned())?;
-    let mut guard = Guard { provider: None, reload, _logs: log_guard };
-    guard.configure(url)?;
-    Ok(guard)
+        .buffered_lines_limit(1024)
+        .lossy(true)
+        .finish(io::stderr());
+    tracing_subscriber::registry()
+        .with(otel)
+        .with(
+            tracing_subscriber::fmt::layer()
+                .event_format(CorrelatedJson)
+                .with_writer(writer),
+        )
+        .with(contextual)
+        .with(level)
+        .try_init()
+        .map_err(|_| "Tracing subscriber is already installed".to_owned())?;
+    Ok(Guard {
+        provider,
+        _logs: log_guard,
+    })
+}
+
+/// Fatal startup diagnostics before the data workspace and settings are available.
+/// Only used on paths that immediately exit; initialization is local and opt-out safe.
+pub fn startup_error(message: &str) {
+    if let Ok(_guard) = init("") {
+        tracing::error_span!("app.startup").in_scope(|| tracing::error!(message));
+    }
 }
 
 /// Capture context before crossing a thread boundary, enter only on that thread.
 pub fn in_current<F, T>(work: F) -> impl FnOnce() -> T + Send + 'static
-where F: FnOnce() -> T + Send + 'static {
+where
+    F: FnOnce() -> T + Send + 'static,
+{
     let parent = Span::current();
     move || parent.in_scope(work)
 }
@@ -97,13 +126,22 @@ where F: FnOnce() -> T + Send + 'static {
 /// Equivalent to `Builder::spawn`, preserving the submitting operation's context.
 pub trait ThreadBuilderExt {
     fn spawn_traced<F, T>(self, work: F) -> io::Result<JoinHandle<T>>
-    where F: FnOnce() -> T + Send + 'static, T: Send + 'static;
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static;
 }
 impl ThreadBuilderExt for Builder {
     fn spawn_traced<F, T>(self, work: F) -> io::Result<JoinHandle<T>>
-    where F: FnOnce() -> T + Send + 'static, T: Send + 'static {
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
         self.spawn(in_current(move || {
-            let worker = tracing::info_span!("worker.execute");
+            let thread = std::thread::current();
+            let worker = tracing::info_span!(
+                "worker.execute",
+                thread.name = thread.name().unwrap_or("unnamed")
+            );
             worker.in_scope(work)
         }))
     }
@@ -115,7 +153,14 @@ pub fn traceparent() -> Option<String> {
     let context = Span::current().context();
     let span = context.span();
     let sc = span.span_context();
-    sc.is_valid().then(|| format!("00-{}-{}-{:02x}", sc.trace_id(), sc.span_id(), sc.trace_flags().to_u8()))
+    sc.is_valid().then(|| {
+        format!(
+            "00-{}-{}-{:02x}",
+            sc.trace_id(),
+            sc.span_id(),
+            sc.trace_flags().to_u8()
+        )
+    })
 }
 
 #[cfg(test)]
@@ -124,9 +169,21 @@ mod tests {
     #[test]
     fn endpoint_is_explicit_and_opt_in() {
         assert_eq!(endpoint(" \n"), Ok(None));
-        assert_eq!(endpoint("http://localhost:4318"), Ok(Some("http://localhost:4318/v1/traces".into())));
-        assert_eq!(endpoint("https://host/otel/v1/traces"), Ok(Some("https://host/otel/v1/traces".into())));
-        for bad in ["grpc://host", "https://user:secret@host", "https://host?key=secret", "https://host/#x", "invalid"] {
+        assert_eq!(
+            endpoint("http://localhost:4318"),
+            Ok(Some("http://localhost:4318/v1/traces".into()))
+        );
+        assert_eq!(
+            endpoint("https://host/otel/v1/traces"),
+            Ok(Some("https://host/otel/v1/traces".into()))
+        );
+        for bad in [
+            "grpc://host",
+            "https://user:secret@host",
+            "https://host?key=secret",
+            "https://host/#x",
+            "invalid",
+        ] {
             assert!(endpoint(bad).is_err());
         }
     }
@@ -139,7 +196,10 @@ mod tests {
             let work = span.in_scope(|| in_current(|| Span::current().id()));
             // A scoped dispatch is not global; explicitly carry it in this isolated test.
             let dispatch = tracing::dispatcher::get_default(Clone::clone);
-            let found = std::thread::spawn(move || tracing::dispatcher::with_default(&dispatch, work)).join().unwrap();
+            let found =
+                std::thread::spawn(move || tracing::dispatcher::with_default(&dispatch, work))
+                    .join()
+                    .unwrap();
             assert_eq!(expected, found);
         });
     }
@@ -148,10 +208,16 @@ mod tests {
 /// Both local JSON and exported span events identify the same trace and span.
 struct CorrelatedJson;
 impl<S, N> tracing_subscriber::fmt::FormatEvent<S, N> for CorrelatedJson
-where S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
-      N: for<'a> tracing_subscriber::fmt::FormatFields<'a> + 'static {
-    fn format_event(&self, ctx: &tracing_subscriber::fmt::FmtContext<'_, S, N>,
-        mut writer: tracing_subscriber::fmt::format::Writer<'_>, event: &tracing::Event<'_>) -> std::fmt::Result {
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    N: for<'a> tracing_subscriber::fmt::FormatFields<'a> + 'static,
+{
+    fn format_event(
+        &self,
+        ctx: &tracing_subscriber::fmt::FmtContext<'_, S, N>,
+        mut writer: tracing_subscriber::fmt::format::Writer<'_>,
+        event: &tracing::Event<'_>,
+    ) -> std::fmt::Result {
         use opentelemetry::trace::TraceContextExt;
         struct Fields(serde_json::Map<String, serde_json::Value>);
         impl tracing::field::Visit for Fields {
@@ -167,13 +233,18 @@ where S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<
         let context = Span::current().context();
         let span = context.span();
         let sc = span.span_context();
-        let scopes: Vec<_> = ctx.event_scope().into_iter().flat_map(|scope| scope.from_root())
-            .map(|span| span.metadata().name()).collect();
+        let scopes: Vec<_> = ctx
+            .event_scope()
+            .into_iter()
+            .flat_map(|scope| scope.from_root())
+            .map(|span| span.metadata().name())
+            .collect();
         let json = serde_json::json!({
             "time_unix_ms": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(),
             "level": event.metadata().level().as_str(), "target": event.metadata().target(),
             "trace_id": sc.is_valid().then(|| sc.trace_id().to_string()),
             "span_id": sc.is_valid().then(|| sc.span_id().to_string()),
+            "local_span_id": Span::current().id().map(|id| id.into_u64()),
             "spans": scopes, "fields": fields.0,
         });
         writeln!(writer, "{json}")

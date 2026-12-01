@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 tracing.workspace = true
-telemetry = { path = "../telemetry" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

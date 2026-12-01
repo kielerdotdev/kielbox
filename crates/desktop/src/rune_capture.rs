@@ -85,7 +85,7 @@ impl State {
             Err(error) => self.preview_error = Some(format!("{error:#}")),
         }
     }
-    #[tracing::instrument(skip_all, name = "desktop.toggle") ]
+    #[tracing::instrument(skip_all, name = "capture.toggle", fields(recording = recording, fps = prefs.fps, height = prefs.height, bitrate = prefs.bitrate))]
     pub fn toggle(
         &mut self,
         recording: bool,

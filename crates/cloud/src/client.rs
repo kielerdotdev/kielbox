@@ -648,7 +648,7 @@ impl CloudClient {
 
     /// One API call with credentials attached. Only ever called with URLs built from
     /// `self.base`, so the service token cannot reach another origin.
-    #[tracing::instrument(skip_all, name = "cloud.send_api") ]
+    #[tracing::instrument(skip_all, name = "cloud.send_api", fields(otel.kind = "client", http.request.method = %method, http.response.status_code = tracing::field::Empty, otel.status_code = tracing::field::Empty))]
     async fn send_api(
         &self,
         method: Method,
@@ -678,6 +678,8 @@ impl CloudClient {
         }
         let mut resp = race(cancel, req.send()).await?;
         let status = resp.status();
+        tracing::Span::current().record("http.response.status_code", status.as_u16());
+        if !status.is_success() { tracing::Span::current().record("otel.status_code", "ERROR"); }
         if status.is_redirection() {
             return Err(CloudError::Auth {
                 message: "Cloudflare Access redirected to its login page: the service token was \

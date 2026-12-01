@@ -43,17 +43,7 @@ mod update_handoff;
 mod updates;
 
 fn main() {
-    let mut telemetry_guard = telemetry::init("").expect("Install local tracing");
-    let session = tracing::info_span!("app.session");
-    let entered = session.enter();
-    run(&mut telemetry_guard);
-    drop(entered);
-    drop(session);
-    drop(telemetry_guard);
-}
-
-#[allow(clippy::print_stdout, reason = "--diagnose writes a requested report, not a log")]
-fn run(telemetry_guard: &mut telemetry::Guard) {
+    let startup_started = std::time::Instant::now();
     let args: Vec<String> = std::env::args().collect();
     #[cfg(windows)]
     if args.iter().any(|a| {
@@ -63,7 +53,7 @@ fn run(telemetry_guard: &mut telemetry::Guard) {
         )
     }) {
         if let Err(e) = installer_smoke::run(&args) {
-            tracing::error!("{e}");
+            telemetry::startup_error(&e.to_string());
             std::process::exit(1);
         }
         return;
@@ -76,13 +66,12 @@ fn run(telemetry_guard: &mut telemetry::Guard) {
                 "--ui-snapshot" | "--proof-seconds" | "--exit-after-proof"
             )
     }) {
-        tracing::error!(
-            "This retired desktop proof is unsupported. Use scripts/verify-rune.ps1 for Rune validation."
-        );
+        telemetry::startup_error("This retired desktop proof is unsupported. Use scripts/verify-rune.ps1 for Rune validation.");
         std::process::exit(2);
     }
     if args.iter().any(|a| a == "--shot-fixture") {
-        rune_shot::run_fixture();
+        let _guard = telemetry::init("").expect("Install fixture tracing");
+        tracing::info_span!("app.fixture").in_scope(rune_shot::run_fixture);
         return;
     }
     let headless = rune::tooling::is_headless();
@@ -97,33 +86,42 @@ fn run(telemetry_guard: &mut telemetry::Guard) {
                 return;
             }
             Err(error) => {
-                tracing::error!("{error}");
+                telemetry::startup_error(&error.to_string());
                 std::process::exit(1);
             }
         }
     };
     #[cfg(windows)]
+    let mut startup_notice = None;
+    #[cfg(windows)]
     if !headless {
         let startup = (|| -> Result<(), String> {
             let version = updates::installed_version()?;
             if let Some(notice) = update_handoff::check_startup(version.as_deref())? {
-                tracing::error!("{notice}");
+                startup_notice = Some(notice);
             }
             installation::initialize(version.is_some(), &args)?;
             Ok(())
         })();
         if let Err(error) = startup {
-            tracing::error!("{error}");
+            telemetry::startup_error(&error.to_string());
             std::process::exit(1);
         }
     }
     // Installation may change the workspace; load preferences only after that decision.
-    if !headless {
-        let endpoint = preferences::Preferences::load().otel_url;
-        if telemetry_guard.configure(&endpoint).is_err() {
-            tracing::warn!("Tracing unavailable; check the OTEL collector URL in Settings");
-        }
+    let endpoint = if headless { String::new() } else { preferences::Preferences::load().otel_url };
+    let (telemetry_guard, telemetry_failed) = match telemetry::init(&endpoint) {
+        Ok(guard) => (guard, false),
+        Err(_) => (telemetry::init("").expect("Install local tracing"), true),
+    };
+    let session = tracing::info_span!("app.session");
+    let entered = session.enter();
+    tracing::info!(elapsed_ms = startup_started.elapsed().as_millis() as u64, "startup initialized");
+    if telemetry_failed {
+        tracing::warn!("Tracing unavailable; check the OTEL collector URL in Settings");
     }
+    #[cfg(windows)]
+    if let Some(notice) = startup_notice { tracing::info!("{notice}"); }
     if args.iter().any(|a| a == "--diagnose") {
         #[cfg(windows)]
         {
@@ -132,12 +130,9 @@ fn run(telemetry_guard: &mut telemetry::Guard) {
                 &toolkit::core::workflow::CancelToken::new(),
             );
             if args.iter().any(|a| a == "--human") {
-                println!("{}", report.human_summary());
+                print_report(report.human_summary());
             } else {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).expect("Serialize diagnostics")
-                );
+                print_report(serde_json::to_string_pretty(&report).expect("Serialize diagnostics"));
             }
             if report.has_blocking_issues() {
                 std::process::exit(1);
@@ -227,6 +222,15 @@ fn run(telemetry_guard: &mut telemetry::Guard) {
             tracing::error!("Could not apply update: {error}");
         }
     }
+    drop(entered);
+    drop(session);
+    drop(telemetry_guard);
+}
+
+#[cfg(windows)]
+#[allow(clippy::print_stdout, reason = "--diagnose writes a requested report, not a log")]
+fn print_report(report: impl std::fmt::Display) {
+    println!("{report}");
 }
 
 struct DesktopCompositor {

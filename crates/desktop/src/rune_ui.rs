@@ -465,6 +465,7 @@ impl State {
         );
     }
 }
+#[tracing::instrument(skip_all, name = "app.setup")]
 pub fn setup(s: &mut State, wake: rune::Waker) {
     s.wake = wake;
     if s.headless {
@@ -594,6 +595,8 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
             .map(|h| h.events.try_iter().collect())
             .unwrap_or_default();
         for event in events {
+            let span = tracing::info_span!(parent: None, "desktop.command");
+            let _entered = span.enter();
             changed = true;
             use crate::hotkeys::Event;
             match event {
@@ -627,6 +630,8 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
             .map(|t| t.events.try_iter().collect())
             .unwrap_or_default();
         for event in events {
+            let span = tracing::info_span!(parent: None, "desktop.command");
+            let _entered = span.enter();
             changed = true;
             match event.as_str() {
                 "quit" => s.request_quit(tx),
@@ -679,6 +684,7 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     }
     changed
 }
+#[tracing::instrument(skip_all, parent = None, name = "ui.keyboard")]
 pub fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(event.key, Key::Command('k')) {
         crate::rune_palette::toggle(s);
@@ -2144,6 +2150,24 @@ mod rune_tests {
         rt.frame(0.0);
         assert_eq!(rt.state.search.text, "日本語 clip");
     }
+    #[test]
+    fn tracing_settings_validate_and_can_be_cleared_without_enabling_export() {
+        let mut rt = runtime();
+        rt.state.page = Page::Settings;
+        rt.state.settings_tab = 4;
+        rt.frame(0.0);
+        assert!(rt.find("otel-url").is_some());
+        rt.state.otel_url.text = "https://user:secret@collector".into();
+        click(&mut rt, "otel-save");
+        assert!(rt.state.preferences.otel_url.is_empty());
+        rt.state.otel_url.text = "http://localhost:4318".into();
+        click(&mut rt, "otel-save");
+        assert_eq!(rt.state.preferences.otel_url, "http://localhost:4318");
+        rt.state.otel_url.text.clear();
+        click(&mut rt, "otel-save");
+        assert!(rt.state.preferences.otel_url.is_empty());
+    }
+
     #[test]
     fn settings_changes_do_not_write_user_preferences_in_headless_mode() {
         let mut rt = runtime();

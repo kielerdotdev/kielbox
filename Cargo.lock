@@ -1807,7 +1807,6 @@ name = "disk"
 version = "0.1.0"
 dependencies = [
  "filetime",
- "telemetry",
  "tempfile",
  "tracing",
  "windows 0.61.3",
@@ -4247,7 +4246,6 @@ dependencies = [
  "media-core",
  "serde",
  "serde_json",
- "telemetry",
  "tempfile",
  "tracing",
 ]
@@ -7648,7 +7646,9 @@ dependencies = [
  "opentelemetry-proto",
  "opentelemetry_sdk",
  "prost",
+ "quote",
  "serde_json",
+ "syn 2.0.119",
  "tracing",
  "tracing-appender",
  "tracing-opentelemetry",

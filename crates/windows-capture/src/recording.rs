@@ -843,6 +843,7 @@ pub fn run(
     }
     result?;
     observe(&options, CapturePhase::Finished);
+    tracing::info!(statistics = ?stats, "recording finished");
     if let Some(events) = events {
         let _ = events.send(PipelineEvent::Finished(stats.clone()));
     }

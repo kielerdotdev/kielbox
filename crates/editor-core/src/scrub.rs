@@ -113,6 +113,7 @@ pub struct ScrubFrame {
 }
 #[derive(Default)]
 struct State {
+    pending_span: Option<tracing::Span>,
     pending: Option<Request>,
     active: Option<(u64, Request)>,
     latest: Option<Request>,
@@ -151,6 +152,7 @@ impl State {
             self.exact_barrier = request.serial;
             self.result = None;
         }
+        self.pending_span = Some(tracing::info_span!("editor.seek", frame = at));
         self.pending = Some(request);
         self.latest = Some(request);
         request.serial
@@ -327,6 +329,8 @@ impl ScrubSession {
                         break;
                     }
                     let request = slot.pending.take().unwrap();
+                    let span = slot.pending_span.take().unwrap_or_else(tracing::Span::current);
+                    let _entered = span.enter();
                     let started_at = request.queued_at.map(|_| Instant::now());
                     let at = request.at;
                     requested_at = Instant::now();
