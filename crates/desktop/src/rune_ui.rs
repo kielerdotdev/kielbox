@@ -7,6 +7,7 @@ use crate::{
 };
 use rune::{AppHandle, Color, Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
 use std::{
+    cell::{Ref, RefCell},
     collections::BTreeMap,
     path::PathBuf,
     sync::mpsc,
@@ -95,6 +96,7 @@ pub struct State {
     /// Library filter: All, Replays, Recordings, Screenshots, Favorites.
     pub filter: usize,
     pub library_page: usize,
+    library_results: RefCell<Option<LibraryResults>>,
     pub trash_open: bool,
     pub recovery: Vec<(PathBuf, PathBuf)>,
     saved_preferences: Preferences,
@@ -159,6 +161,7 @@ impl State {
             section: Page::Library,
             filter: 0,
             library_page: 0,
+            library_results: RefCell::new(None),
             trash_open: false,
             recovery: vec![],
             saved_preferences: preferences.clone(),
@@ -238,6 +241,7 @@ impl State {
         &mut self,
         save: impl FnOnce(&Preferences) -> anyhow::Result<()>,
     ) -> bool {
+        self.library_results.get_mut().take();
         if let Err(error) = save(&self.preferences) {
             self.preferences = self.saved_preferences.clone();
             self.notify(
@@ -527,12 +531,16 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     if let Some(scanner) = &mut s.scanner {
         if let Some(mut result) = scanner.poll() {
+            s.library_results.get_mut().take();
             s.file_times.append(&mut result.modified);
             if let Some(e) = result.apply(&mut s.files) {
                 s.notify(
                     NoticeKind::Error,
                     format!("Could not scan {}: {:?}", e.root.display(), e.kind),
                 );
+            }
+            if s.rename_path.as_ref().is_some_and(|path| !s.files.contains(path)) {
+                s.rename_path = None;
             }
             crate::rune_cloud::scanned(s);
 
@@ -587,12 +595,7 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     }
     changed |= crate::rune_cloud::poll(s, tx);
     changed |= s.editor.poll();
-    let visible: Vec<_> = library_matches(s)
-        .into_iter()
-        .skip(library_offset(s))
-        .take(LIBRARY_PAGE_SIZE)
-        .map(|(_, p)| p.clone())
-        .collect();
+    let visible = visible_thumbnail_paths(s);
     s.thumbs.sync(&visible, &s.wake);
     changed |= s.thumbs.poll();
     if s.binding_row.is_some() && (s.page != Page::Settings || s.settings_tab != 2) {
@@ -1142,24 +1145,50 @@ fn shown(s: &State, path: &std::path::Path) -> bool {
 }
 
 const LIBRARY_PAGE_SIZE: usize = 100;
-fn library_matches(s: &State) -> Vec<(usize, &PathBuf)> {
-    let query = s.search.text.to_lowercase();
+struct LibraryResults {
+    query: String,
+    filter: usize,
+    indices: Vec<usize>,
+}
+
+fn scan_library(s: &State, query: &str) -> Vec<usize> {
     s.files
         .iter()
         .enumerate()
         .filter(|(_, path)| {
             shown(s, path)
                 && (query.is_empty()
-                    || clip_title(s, path).to_lowercase().contains(&query)
-                    || path.to_string_lossy().to_lowercase().contains(&query))
+                    || clip_title(s, path).to_lowercase().contains(query)
+                    || path.to_string_lossy().to_lowercase().contains(query))
         })
+        .map(|(i, _)| i)
         .collect()
 }
-fn library_offset(s: &State) -> usize {
-    s.library_page
-        .min(library_matches(s).len().saturating_sub(1) / LIBRARY_PAGE_SIZE)
-        * LIBRARY_PAGE_SIZE
+
+fn library_matches(s: &State) -> Ref<'_, [usize]> {
+    let query = s.search.text.to_lowercase();
+    let cached = s.library_results.borrow().as_ref()
+        .is_some_and(|results| results.query == query && results.filter == s.filter);
+    if !cached {
+        let indices = scan_library(s, &query);
+        *s.library_results.borrow_mut() = Some(LibraryResults { query, filter: s.filter, indices });
+    }
+    Ref::map(s.library_results.borrow(), |results| results.as_ref().unwrap().indices.as_slice())
 }
+
+fn library_offset(s: &State, total: usize) -> usize {
+    s.library_page.min(total.saturating_sub(1) / LIBRARY_PAGE_SIZE) * LIBRARY_PAGE_SIZE
+}
+
+fn visible_thumbnail_paths(s: &State) -> Vec<PathBuf> {
+    if s.page != Page::Library || s.trash_open {
+        return Vec::new();
+    }
+    let matches = library_matches(s);
+    let offset = library_offset(s, matches.len());
+    matches.iter().skip(offset).take(LIBRARY_PAGE_SIZE).map(|&i| s.files[i].clone()).collect()
+}
+
 fn library(s: &State) -> El {
     if s.trash_open {
         return trash_view(s);
@@ -1208,13 +1237,14 @@ fn library(s: &State) -> El {
         );
     let matches = library_matches(s);
     let total = matches.len();
-    let offset = library_offset(s);
+    let offset = library_offset(s, total);
     let now = recordings::local_time(SystemTime::now());
     let yesterday = recordings::local_time(SystemTime::now() - Duration::from_secs(86_400));
     let columns = (((s.library_width + 16.0) / (280.0 + 16.0)).floor() as usize).max(1);
     let mut groups: Vec<(String, Vec<El>)> = Vec::new();
     let mut count = 0;
-    for (i, path) in matches.into_iter().skip(offset).take(LIBRARY_PAGE_SIZE) {
+    for &i in matches.iter().skip(offset).take(LIBRARY_PAGE_SIZE) {
+        let path = &s.files[i];
         let title = clip_title(s, path);
         count += 1;
         let when = s
@@ -1285,16 +1315,13 @@ fn library(s: &State) -> El {
                 .child(
                     Btn::new("library-previous", "Previous")
                         .disabled(offset == 0)
-                        .on(|s, _| {
-                            s.library_page = library_offset(s) / LIBRARY_PAGE_SIZE;
-                            s.library_page = s.library_page.saturating_sub(1);
-                        })
+                        .on(move |s, _| s.library_page = (offset / LIBRARY_PAGE_SIZE).saturating_sub(1))
                         .build(),
                 )
                 .child(
                     Btn::new("library-next", "Next")
                         .disabled(offset + count >= total)
-                        .on(|s, _| s.library_page = library_offset(s) / LIBRARY_PAGE_SIZE + 1)
+                        .on(move |s, _| s.library_page = offset / LIBRARY_PAGE_SIZE + 1)
                         .build(),
                 )
                 .child(
@@ -2266,12 +2293,12 @@ mod rune_tests {
             .map(|i| PathBuf::from(format!("recording-{i}.mp4")))
             .collect();
         state.library_page = 6;
-        assert_eq!(library_offset(&state), 600);
+        assert_eq!(library_offset(&state, library_matches(&state).len()), 600);
         state.search = TextEdit::new("recording-700");
         assert_eq!(library_matches(&state).len(), 1);
-        assert_eq!(library_offset(&state), 0);
+        assert_eq!(library_offset(&state, library_matches(&state).len()), 0);
         assert_eq!(
-            library_matches(&state)[0].1,
+            &state.files[library_matches(&state)[0]],
             &PathBuf::from("recording-700.mp4")
         );
     }
