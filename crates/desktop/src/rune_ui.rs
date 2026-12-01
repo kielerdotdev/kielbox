@@ -1753,7 +1753,16 @@ fn settings_shortcuts(s: &State) -> El {
         } else {
             "Rebind"
         };
-        let chord = if listening { String::new() } else { binding.replace('+', " + ") };
+        let chord = if listening {
+            String::new()
+        } else {
+            binding.replace('+', " + ")
+        };
+        let bind_label = if chord.is_empty() {
+            format!("{button_label} for {}", SHORTCUTS[i])
+        } else {
+            format!("{button_label} {} ({chord})", SHORTCUTS[i])
+        };
         let controls = row()
             .gap(8.0)
             .center_y()
@@ -1761,7 +1770,8 @@ fn settings_shortcuts(s: &State) -> El {
                 Btn::new(format!("bind-hotkey-{i}"), button_label)
                     .hint(chord)
                     .on(move |s, _| s.set_binding_row((s.binding_row != Some(i)).then_some(i)))
-                    .build(),
+                    .build()
+                    .label(bind_label),
             )
             .child(
                 Btn::new(format!("clear-hotkey-{i}"), "Clear")
@@ -1771,7 +1781,8 @@ fn settings_shortcuts(s: &State) -> El {
                         s.set_binding_row(None);
                         s.shortcut_drafts[i].clear();
                     })
-                    .build(),
+                    .build()
+                    .label(format!("Clear {} shortcut", SHORTCUTS[i])),
             );
         section = section.child(theme::setting(
             SHORTCUTS[i],

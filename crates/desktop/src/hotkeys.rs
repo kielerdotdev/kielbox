@@ -107,7 +107,10 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                 } else {
                     None
                 };
+                // Windows updates the async state after calling the hook. An already
+                // down key belongs to a press that started before we consumed it.
                 if let Some((message, id, data)) = message
+                    && unsafe { GetAsyncKeyState(key.vkCode as i32) >= 0 }
                     && unsafe { PostThreadMessageW(GetCurrentThreadId(), message, WPARAM(id), LPARAM(data)) }.is_ok()
                 {
                     if message == BINDING_CAPTURED {
