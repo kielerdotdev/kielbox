@@ -731,7 +731,9 @@ fn trim_grip(id: core::Id, left: bool, x: f32, value: i64, min: i64, max: i64) -
                     (piece.start as i64 + 1, max)
                 };
                 e.selected = Some(id);
-                e.stop();
+                if e.playing() {
+                    e.play();
+                }
                 e.trim = Some(TrimDrag {
                     id,
                     left,
