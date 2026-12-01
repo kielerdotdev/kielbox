@@ -1325,11 +1325,9 @@ mod tests {
     fn last_region_is_local_to_its_monitor_and_survives_cancellation() {
         let desktop = Rect::new(-1600, -900, 1600, 900);
         let saved = Rect::new(-350 - desktop.x, -100 - desktop.y, 240, 160);
-        let mut shot = Shot {
-            wake: Some(std::sync::Arc::new(|| {})),
-            last_region: Some(("left".into(), saved)),
-            ..Default::default()
-        };
+        let mut shot = Shot::default();
+        shot.wake = Some(std::sync::Arc::new(|| {}));
+        shot.last_region = Some(("left".into(), saved));
         assert!(start(
             &mut shot,
             frame(),

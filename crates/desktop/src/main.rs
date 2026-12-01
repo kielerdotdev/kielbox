@@ -31,7 +31,6 @@ mod rune_theme;
 mod rune_thumbs;
 mod rune_tools;
 mod rune_ui;
-#[cfg(windows)]
 mod setup_diagnostics;
 #[cfg(windows)]
 mod single_instance;
