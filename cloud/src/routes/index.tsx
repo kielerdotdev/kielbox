@@ -52,19 +52,24 @@ function Library() {
     initialData: { pages: [first], pageParams: [undefined as string | undefined] },
   })
 
-  const { hasNextPage, isFetchingNextPage, fetchNextPage } = query
+  const { hasNextPage, isFetching, isFetchingNextPage, isFetchNextPageError, fetchNextPage } = query
   const sentinel = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const el = sentinel.current
-    if (!el || !hasNextPage) return
+    if (!el || !hasNextPage || isFetching || isFetchNextPageError) return
     const io = new IntersectionObserver((entries) => {
-      if (entries.some((e) => e.isIntersecting) && !isFetchingNextPage) void fetchNextPage()
+      if (entries.some((e) => e.isIntersecting)) void fetchNextPage({ cancelRefetch: false })
     })
     io.observe(el)
     return () => io.disconnect()
-  }, [hasNextPage, isFetchingNextPage, fetchNextPage])
+  }, [hasNextPage, isFetching, isFetchNextPageError, fetchNextPage])
 
-  const items = query.data.pages.flatMap((p) => p.items)
+  const seen = new Set<string>()
+  const items = query.data?.pages.flatMap((page) => page.items).filter((item) => {
+    if (seen.has(item.id)) return false
+    seen.add(item.id)
+    return true
+  }) ?? []
 
   return (
     <div className="library-page">
@@ -89,7 +94,7 @@ function Library() {
         </div>
       </div>
 
-      {query.isError ? (
+      {query.isLoadingError ? (
         <div className="library-empty" role="alert"><CircleAlert size={28} aria-hidden /><h2>Couldn't load your library</h2><p>Your captures are safe. Check your connection and try again.</p><Button onClick={() => void query.refetch()}>Try again</Button></div>
       ) : query.isPending ? (
         <SkeletonGrid />
@@ -104,7 +109,24 @@ function Library() {
           </div>
         </div>
       ) : (
-        <Grid items={items} loadingMore={isFetchingNextPage} />
+        <Grid items={items} />
+      )}
+      {/* Reserve the pagination row so a failed load cannot shrink the scroll range. */}
+      {hasNextPage && (
+        <div className="flex min-h-7 flex-wrap items-center justify-center gap-x-3 gap-y-1 text-center text-t2">
+          {isFetchNextPageError ? (
+            <>
+              <span role={isFetchingNextPage ? 'status' : 'alert'}>
+                {isFetchingNextPage ? 'Loading more captures…' : "Couldn't load more captures."}
+              </span>
+              <Button disabled={isFetching} onClick={() => void fetchNextPage({ cancelRefetch: false })}>
+                Try again
+              </Button>
+            </>
+          ) : isFetchingNextPage ? (
+            <span role="status">Loading more captures…</span>
+          ) : null}
+        </div>
       )}
       <div ref={sentinel} aria-hidden className="h-px" />
     </div>

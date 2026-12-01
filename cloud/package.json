@@ -10,7 +10,7 @@
     "dev": "CLOUDFLARE_ENV=dev vite dev --host 127.0.0.1 --port 8787 --strictPort",
     "build": "vite build",
     "preview": "npm run build && vite preview",
-    "test": "vitest run",
+    "test": "vitest run && vitest run --config vitest.ui.config.ts",
     "typecheck": "tsc --noEmit",
     "cf-typegen": "wrangler types",
     "migrate": "wrangler d1 migrations apply DB --local --env dev",
