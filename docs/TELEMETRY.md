@@ -68,6 +68,4 @@ checks Worker HTTP export, incoming parentage, log correlation and concurrent
 context isolation. The legacy screenshot daemon and standalone CLI retain their
 own entry-point subscribers; these settings belong to the current desktop app.
 
-Run `scripts/ci/check-telemetry.sh` for both Rust tracing checks. The current
-GitHub credential cannot add workflows, so this script is ready to call from CI
-without requiring a workflow change in this branch.
+Run `scripts/ci/check-telemetry.sh` for both Rust tracing checks locally or in CI.
