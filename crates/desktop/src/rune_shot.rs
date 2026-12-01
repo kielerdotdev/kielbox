@@ -1322,6 +1322,33 @@ mod tests {
     }
 
     #[test]
+    fn only_successful_delivery_updates_the_last_region() {
+        let mut shot = Shot::default();
+        shot.wake = Some(std::sync::Arc::new(|| {}));
+        assert!(start(
+            &mut shot,
+            frame(),
+            None,
+            PathBuf::new(),
+            Some("left".into())
+        ));
+        shot.session.as_mut().unwrap().selection = Some([3.0, 4.0, 20.0, 12.0]);
+        finish(&mut shot, Finish::Copy);
+        assert!(shot.last_region.is_none());
+        shot.worker = Some(DeliveryWorker(std::thread::spawn(|| Ok(None))));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while shot.session.is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            poll(&mut shot, 0.0, &mut Tx::default());
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            shot.last_region,
+            Some(("left".into(), Rect::new(3, 4, 20, 12)))
+        );
+    }
+
+    #[test]
     fn last_region_is_local_to_its_monitor_and_survives_cancellation() {
         let desktop = Rect::new(-1600, -900, 1600, 900);
         let saved = Rect::new(-350 - desktop.x, -100 - desktop.y, 240, 160);

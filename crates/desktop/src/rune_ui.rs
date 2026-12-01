@@ -1486,7 +1486,7 @@ fn clip_card(s: &State, i: usize, path: &std::path::Path, title: String, stamp: 
         }
         field
     });
-    let mut card =    col()
+    let mut card = col()
         .key(format!("capture-{i}"))
         .grow(1.0)
         .min_w(0.0)
@@ -2411,8 +2411,11 @@ mod rune_tests {
         assert!(state.page == Page::Library);
         state.files.push(clip.clone());
         let mut rt = Runtime::new(state, view, (1200.0, 800.0), Env::new(true, 1.0));
-        rt.frame(0.0);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
         click(&mut rt, "rename-0");
+        assert_eq!(rt.state.rename_path.as_ref(), Some(&clip));
         rt.state.rename_text = TextEdit::new("Discard this");
         click(&mut rt, "cancel-rename-0");
         assert_eq!(rt.state.preferences.custom_display_name(&clip), None);
@@ -2427,6 +2430,7 @@ mod rune_tests {
         click(&mut rt, "save-rename-0");
         assert!(rt.state.rename_path.is_none());
         rt.state.search = TextEdit::new("highlight");
+        rt.invalidate();
         rt.frame(0.0);
         assert_eq!(&*library_matches(&rt.state), &[0]);
 
@@ -2453,6 +2457,7 @@ mod rune_tests {
         config.ffmpeg_override = true;
         config.ffprobe_override = true;
         rt.state.diagnostics.start(config, rt.state.wake.clone());
+        rt.invalidate();
         rt.frame(0.0);
         assert!(rt.find("cancel-setup-checks").is_some());
 
@@ -2465,6 +2470,7 @@ mod rune_tests {
         assert!(report.checks.iter().any(|c| c.id == "ffmpeg" && c.status == diagnostics::Status::Error && c.action.is_some()));
         assert!(report.checks.iter().any(|c| c.id == "gpu_capture" && c.status == diagnostics::Status::NotVerified && !c.blocking));
         assert!(report.checks.iter().any(|c| c.id == "recording_folder" && c.path.as_ref() == Some(&folder)));
+        rt.invalidate();
         rt.frame(0.0);
         assert!(rt.find("setup-ffmpeg").is_some());
         assert!(rt.find("setup-gpu_capture").is_some());
@@ -2472,6 +2478,7 @@ mod rune_tests {
         let cancel = CancelToken::new();
         let (_tx, rx) = mpsc::sync_channel(1);
         rt.state.diagnostics.running = Some((cancel.clone(), rx));
+        rt.invalidate();
         rt.frame(0.0);
         click(&mut rt, "cancel-setup-checks");
         assert!(cancel.is_cancelled());
