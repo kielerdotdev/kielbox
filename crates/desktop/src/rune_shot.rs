@@ -78,6 +78,8 @@ struct Session {
     view: (f32, f32),
     /// Selection in monitor pixels: x, y, width, height.
     selection: Option<[f32; 4]>,
+    monitor: Option<String>,
+    accepted_region: Option<Rect>,
     gesture: Option<Gesture>,
     /// The drawing tool, or `None` while the pointer moves and resizes the selection.
     tool: Option<a::Tool>,
@@ -123,6 +125,7 @@ pub struct Shot {
     /// never outruns it.
     patient: bool,
     worker: Option<DeliveryWorker>,
+    last_region: Option<(String, Rect)>,
 }
 
 /// Adds the overlay, hidden until a region capture starts.
@@ -161,36 +164,45 @@ pub fn install(app: &mut rune::App<AppState>) -> OverlayHandle<Shot> {
 
 /// The monitor under the pointer, in desktop pixels.
 #[cfg(windows)]
-pub fn monitor_under_pointer() -> Option<Rect> {
+pub fn monitor_under_pointer() -> Option<(String, Rect)> {
     use windows::Win32::{
         Foundation::POINT,
-        Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
+        Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromPoint,
+        },
         UI::WindowsAndMessaging::GetCursorPos,
     };
     unsafe {
         let mut point = POINT::default();
         GetCursorPos(&mut point).ok()?;
         let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(monitor, &mut info.monitorInfo).as_bool() {
             return None;
         }
-        let r = info.rcMonitor;
-        Some(Rect::new(
-            r.left,
-            r.top,
-            (r.right - r.left).max(1) as u32,
-            (r.bottom - r.top).max(1) as u32,
+        let name_end = info
+            .szDevice
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(info.szDevice.len());
+        let device = String::from_utf16_lossy(&info.szDevice[..name_end]);
+        let r = info.monitorInfo.rcMonitor;
+        Some((
+            device,
+            Rect::new(
+                r.left,
+                r.top,
+                (r.right - r.left).max(1) as u32,
+                (r.bottom - r.top).max(1) as u32,
+            ),
         ))
     }
 }
 
 /// Freeze `frame` (the monitor under the pointer) and start selecting. Any thread.
-pub fn begin(handle: &OverlayHandle<Shot>, frame: Frame, folder: PathBuf) {
-    begin_with_destination(handle, frame, folder, CaptureDestination::Library);
+pub fn begin(handle: &OverlayHandle<Shot>, frame: Frame, folder: PathBuf, monitor: Option<String>) {
+    begin_with_destination(handle, frame, folder, monitor, CaptureDestination::Library);
 }
 
 pub fn begin_for_utility(
@@ -203,6 +215,7 @@ pub fn begin_for_utility(
         handle,
         frame,
         folder,
+        None,
         CaptureDestination::Utility(Box::new(complete)),
     );
 }
@@ -211,6 +224,7 @@ fn begin_with_destination(
     handle: &OverlayHandle<Shot>,
     frame: Frame,
     folder: PathBuf,
+    monitor: Option<String>,
     destination: CaptureDestination,
 ) {
     let rgba = frame
@@ -219,7 +233,7 @@ fn begin_with_destination(
         .map(|f| (f.width(), f.height(), f.data().to_vec()));
     let show = handle.clone();
     handle.update(move |s, tx| {
-        if start(s, frame, rgba.ok(), folder) {
+        if start(s, frame, rgba.ok(), folder, monitor) {
             s.session.as_mut().unwrap().destination = destination;
             show.show();
             show.request_keys();
@@ -228,7 +242,13 @@ fn begin_with_destination(
     });
 }
 
-fn start(s: &mut Shot, frame: Frame, rgba: Option<(u32, u32, Vec<u8>)>, folder: PathBuf) -> bool {
+fn start(
+    s: &mut Shot,
+    frame: Frame,
+    rgba: Option<(u32, u32, Vec<u8>)>,
+    folder: PathBuf,
+    monitor: Option<String>,
+) -> bool {
     if s.session.is_some() || s.worker.is_some() {
         notify(s, "Finish or cancel the current screenshot first.".into());
         return false;
@@ -249,7 +269,9 @@ fn start(s: &mut Shot, frame: Frame, rgba: Option<(u32, u32, Vec<u8>)>, folder: 
                 frozen,
                 size,
                 view: (0.0, 0.0),
-                selection: None,
+                selection: recalled_selection(s.last_region.as_ref(), monitor.as_deref(), size),
+                monitor,
+                accepted_region: None,
                 gesture: None,
                 tool: None,
                 viewport_sent: false,
@@ -289,7 +311,7 @@ pub fn run_fixture() {
                 .map(PathBuf::from)
                 .unwrap_or_else(std::env::temp_dir)
                 .join("saved");
-            start(s, frame, Some(raw), folder);
+            start(s, frame, Some(raw), folder, None);
         }),
         poll: Some(poll),
         on_key: Some(on_key),
@@ -302,6 +324,37 @@ fn notify(s: &Shot, message: String) {
     if let Some(app) = &s.app {
         app.update(move |s, _| s.notice = message);
     }
+}
+
+fn clamp_selection(r: [f32; 4], size: (f32, f32)) -> [f32; 4] {
+    let w = r[2].clamp(1.0, size.0);
+    let h = r[3].clamp(1.0, size.1);
+    [
+        r[0].clamp(0.0, size.0 - w),
+        r[1].clamp(0.0, size.1 - h),
+        w,
+        h,
+    ]
+}
+
+fn recalled_selection(
+    last: Option<&(String, Rect)>,
+    monitor: Option<&str>,
+    size: (f32, f32),
+) -> Option<[f32; 4]> {
+    let (device, rect) = last?;
+    if monitor != Some(device.as_str()) || size.0 < 2.0 || size.1 < 2.0 {
+        return None;
+    }
+    Some(clamp_selection(
+        [
+            rect.x as f32,
+            rect.y as f32,
+            rect.width as f32,
+            rect.height as f32,
+        ],
+        size,
+    ))
 }
 
 impl Session {
@@ -332,14 +385,7 @@ impl Session {
         edges.iter().any(|e| *e).then_some(edges)
     }
     fn clamp(&self, r: [f32; 4]) -> [f32; 4] {
-        let w = r[2].clamp(1.0, self.size.0);
-        let h = r[3].clamp(1.0, self.size.1);
-        [
-            r[0].clamp(0.0, self.size.0 - w),
-            r[1].clamp(0.0, self.size.1 - h),
-            w,
-            h,
-        ]
+        clamp_selection(r, self.size)
     }
     fn region(&self) -> Option<Rect> {
         let [x, y, w, h] = self.selection?;
@@ -398,6 +444,7 @@ fn finish(s: &mut Shot, how: Finish) {
         session.annotation.message.clear();
         session.error.clear();
         session.finishing = Some(how);
+        session.accepted_region = Some(region);
         session.annotation.send(Command::AcceptRegion(region));
     }
 }
@@ -417,6 +464,11 @@ fn poll(s: &mut Shot, _: f64, tx: &mut Tx) -> bool {
         let how = session.finishing.take().unwrap_or(Finish::Save);
         match result {
             Ok(path) => {
+                if let (Some(monitor), Some(region)) =
+                    (session.monitor.take(), session.accepted_region.take())
+                {
+                    s.last_region = Some((monitor, region));
+                }
                 let destination =
                     std::mem::replace(&mut session.destination, CaptureDestination::Library);
                 if let Some(app) = &s.app {
@@ -1251,6 +1303,53 @@ mod tests {
         assert_eq!(edge, [540.0, 0.0, 100.0, 100.0]);
         let resized = keyboard_region(Some(edge), (640.0, 480.0), 10.0, -1000.0, true);
         assert_eq!(resized, [530.0, 0.0, 110.0, 2.0]);
+    }
+
+    #[test]
+    fn last_region_is_local_to_its_monitor_and_survives_cancellation() {
+        let desktop = Rect::new(-1600, -900, 1600, 900);
+        let saved = Rect::new(-350 - desktop.x, -100 - desktop.y, 240, 160);
+        let mut shot = Shot {
+            wake: Some(std::sync::Arc::new(|| {})),
+            last_region: Some(("left".into(), saved)),
+            ..Default::default()
+        };
+        assert!(start(
+            &mut shot,
+            frame(),
+            None,
+            PathBuf::new(),
+            Some("left".into())
+        ));
+        let session = shot.session.as_mut().unwrap();
+        let width = session.size.0;
+        let height = session.size.1;
+        assert_eq!(session.selection, Some([0.0, 0.0, width, height]));
+        session.view = (width / 1.5, height / 1.5);
+        assert!((session.k() - 2.0 / 3.0).abs() < 0.0001);
+        assert_eq!(
+            session.region(),
+            Some(Rect::new(0, 0, width as u32, height as u32))
+        );
+        session.selection = Some([2.0, 2.0, 4.0, 4.0]);
+        close(&mut shot);
+        assert_eq!(
+            shot.last_region.as_ref().map(|(_, rect)| *rect),
+            Some(saved)
+        );
+
+        assert_eq!(
+            recalled_selection(shot.last_region.as_ref(), Some("left"), (1280.0, 720.0)),
+            Some([1040.0, 560.0, 240.0, 160.0])
+        );
+        assert_eq!(
+            recalled_selection(shot.last_region.as_ref(), Some("right"), (1280.0, 720.0)),
+            None
+        );
+        assert_eq!(
+            recalled_selection(shot.last_region.as_ref(), None, (1280.0, 720.0)),
+            None
+        );
     }
 
     #[test]
