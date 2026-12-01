@@ -109,6 +109,8 @@ pub struct State {
     notice_explicit: String,
     notice_queue: std::collections::VecDeque<(NoticeKind, String)>,
     pub search: TextEdit,
+    rename_path: Option<PathBuf>,
+    rename_text: TextEdit,
     pub files: Vec<PathBuf>,
     scanner: Option<LibraryScanner>,
     pub editor: crate::rune_editor::State,
@@ -171,6 +173,8 @@ impl State {
             notice_explicit: String::new(),
             notice_queue: Default::default(),
             search: TextEdit::new(""),
+            rename_path: None,
+            rename_text: TextEdit::new(""),
             files: vec![],
             scanner: None,
             editor: Default::default(),
@@ -216,6 +220,14 @@ impl State {
                 toolkit_files: vec![],
                 imported_files: self.preferences.imported_files.clone(),
             });
+        }
+    }
+    fn rename_clip(&mut self) {
+        let Some(path) = self.rename_path.as_ref() else { return };
+        match self.preferences.set_display_name(path, &self.rename_text.text) {
+            Ok(()) if self.save_preferences() => self.rename_path = None,
+            Ok(()) => {}
+            Err(error) => self.notify(NoticeKind::Error, error),
         }
     }
     pub fn save_preferences(&mut self) -> bool {
@@ -1325,6 +1337,8 @@ fn clip_card(s: &State, i: usize, path: &std::path::Path, title: String, stamp: 
     let open = path.to_path_buf();
     let favorite = path.to_path_buf();
     let remove = path.to_path_buf();
+    let rename = path.to_path_buf();
+    let rename_title = title.clone();
     let image = recordings::is_image(path);
     let extension = path
         .extension()
@@ -1355,7 +1369,37 @@ fn clip_card(s: &State, i: usize, path: &std::path::Path, title: String, stamp: 
     if let Some(button) = crate::rune_cloud::card_button(s, i, path) {
         meta = meta.child(button);
     }
-    col()
+    if s.rename_path.as_deref() == Some(path) {
+        meta = meta.child(
+            Btn::new(format!("cancel-rename-{i}"), "Cancel")
+                .on(|s, _| s.rename_path = None)
+                .build(),
+        );
+    } else {
+        meta = meta.child(
+            Btn::new(format!("rename-{i}"), "Rename")
+                .h(24.0)
+                .on(move |s, _| {
+                    s.rename_path = Some(rename.clone());
+                    s.rename_text = TextEdit::new(&rename_title);
+                })
+                .build(),
+        );
+    }
+    let rename_field = s.rename_path.as_deref().filter(|target| *target == path).map(|_| {
+        let input = theme::input("clip-name", "Clip name", &s.rename_text, |s| &mut s.rename_text)
+            .on_key(|s: &mut State, event, _| match event.key {
+                Key::Enter => { s.rename_clip(); true }
+                Key::Escape => { s.rename_path = None; true }
+                _ => false,
+            });
+        row().gap(6.0).center_y().w_full()
+            .child(theme::field_shell(None, input).grow(1.0).min_w(0.0))
+            .child(Btn::new(format!("save-rename-{i}"), "Save name")
+                .on(|s, _| s.rename_clip())
+                .build())
+    });
+    let mut card =    col()
         .key(format!("capture-{i}"))
         .grow(1.0)
         .min_w(0.0)
@@ -1421,7 +1465,11 @@ fn clip_card(s: &State, i: usize, path: &std::path::Path, title: String, stamp: 
                         })
                         .build(),
                 ),
-        )
+        );
+    if let Some(field) = rename_field {
+        card = card.child(field);
+    }
+    card
 }
 
 struct TextStyle500;
