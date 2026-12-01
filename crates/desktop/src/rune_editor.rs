@@ -300,7 +300,6 @@ impl State {
         let project = &self.editor.as_ref()?.project;
         let clip = core::pieces(project).into_iter().find(|c| c.id == id)?;
         let ns_per_frame = 1e9 / f64::from(project.fps) * clip.speed;
-        let frames = |ns: u64| (ns as f64 / ns_per_frame).floor() as i64;
         let (before, after) = match clip.content {
             core::Content::Media { asset, .. } => {
                 let total = project
@@ -310,10 +309,9 @@ impl State {
                     .map_or(0, |a| a.duration_ns);
                 // Edits round source offsets to nanoseconds, so allow that rounding on rewind.
                 let before = ((clip.source_in_ns as f64 + 0.5) / ns_per_frame).ceil() as i64 - 1;
-                (
-                    before,
-                    (frames(total) - before - clip.duration as i64).max(0),
-                )
+                let remaining_ns = total.saturating_sub(clip.source_in_ns);
+                let remaining_frames = ((remaining_ns as f64 + 0.5) / ns_per_frame).floor() as i64;
+                (before, (remaining_frames - clip.duration as i64).max(0))
             }
             core::Content::Title { .. } => (0, i64::from(u32::MAX)),
         };
@@ -550,7 +548,6 @@ impl State {
                 self.message = e;
                 self.stop();
             } else if p.finished() {
-                self.position = self.position.saturating_sub(1);
                 self.stop();
             }
         } else if let Some(scrub) = &self.scrub {
