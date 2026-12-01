@@ -125,7 +125,8 @@ pub struct State {
     pub handle: Option<AppHandle<State>>,
     pub wake: rune::Waker,
     pub headless: bool,
-    pub hotkey_fields: Vec<TextEdit>,
+    shortcut_drafts: [String; 7],
+    binding_row: Option<usize>,
     #[cfg(windows)]
     pub capture: crate::rune_capture::State,
     #[cfg(windows)]
@@ -148,7 +149,7 @@ impl State {
         if !headless {
             recordings::set_root(preferences.folder.clone());
         }
-        let hotkey_fields = preferences.hotkeys.iter().map(TextEdit::new).collect();
+        let shortcut_drafts = preferences.hotkeys.clone();
         let cloud = crate::rune_cloud::State::new(&preferences, !headless);
         Self {
             page: Page::Library,
@@ -184,7 +185,8 @@ impl State {
             handle: None,
             wake: std::sync::Arc::new(|| {}),
             headless,
-            hotkey_fields,
+            shortcut_drafts,
+            binding_row: None,
             #[cfg(windows)]
             capture: Default::default(),
             #[cfg(windows)]
@@ -318,8 +320,31 @@ impl State {
             Err(e) => self.notice = e.to_string(),
         }
     }
+    fn set_binding_row(&mut self, row: Option<usize>) {
+        self.binding_row = None;
+        #[cfg(windows)]
+        if let Some(hotkeys) = &self.hotkeys {
+            match hotkeys.capture_binding(row) {
+                Ok(()) => {
+                    self.binding_row = row;
+                    return;
+                }
+                Err(error) => {
+                    self.notify(NoticeKind::Error, format!("Could not listen for shortcut: {error}"));
+                    return;
+                }
+            }
+        }
+        if row.is_some() {
+            self.notify(NoticeKind::Error, "Shortcut capture is unavailable.");
+        }
+    }
+
     /// Go to a rail section (Library, Capture, Tools, Settings).
     pub fn go(&mut self, page: Page) {
+        if page != Page::Settings && self.binding_row.is_some() {
+            self.set_binding_row(None);
+        }
         self.page = page;
         if matches!(
             page,
@@ -542,6 +567,10 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         .collect();
     s.thumbs.sync(&visible, &s.wake);
     changed |= s.thumbs.poll();
+    if s.binding_row.is_some() && (s.page != Page::Settings || s.settings_tab != 2) {
+        s.set_binding_row(None);
+        changed = true;
+    }
     changed |= s.expire_notice();
     changed |= s.tools.poll();
     changed |= s.disk.poll();
@@ -578,6 +607,16 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
                 Event::ToggleQuickRecord => s.capture.quick(&s.preferences, &mut s.notice),
                 Event::Screenshot(target) => crate::rune_tools::screenshot(s, target),
                 Event::Notice(v) => s.notify(NoticeKind::Error, v),
+                Event::BindingCaptured(row, result) => {
+                    if s.binding_row == Some(row) {
+                        s.binding_row = None;
+                        match result {
+                            Ok(Some(binding)) => s.shortcut_drafts[row] = binding,
+                            Ok(None) => {}
+                            Err(error) => s.notify(NoticeKind::Error, error),
+                        }
+                    }
+                }
             }
         }
         let events: Vec<_> = s
@@ -1635,7 +1674,10 @@ fn settings_audio(s: &State) -> El {
 }
 
 fn shortcut_status(s: &State, i: usize) -> Option<String> {
-    if s.hotkey_fields[i].text != s.preferences.hotkeys[i] {
+    if s.binding_row == Some(i) {
+        return Some("Press a shortcut. Esc cancels.".into());
+    }
+    if s.shortcut_drafts[i] != s.preferences.hotkeys[i] {
         return Some("Not applied".into());
     }
     #[cfg(windows)]
@@ -1695,33 +1737,46 @@ fn settings_shortcuts(s: &State) -> El {
     let restore = Btn::new("restore-hotkeys", "Restore defaults")
         .ghost()
         .on(|s, _| {
-            for (field, binding) in s
-                .hotkey_fields
-                .iter_mut()
-                .zip(crate::preferences::default_hotkeys())
-            {
-                *field = TextEdit::new(binding);
-            }
+            s.set_binding_row(None);
+            s.shortcut_drafts = crate::preferences::default_hotkeys();
         })
         .build();
     let mut section = col()
         .w_full()
         .child(settings_header("Shortcuts", Some(restore)));
-    for (i, edit) in s.hotkey_fields.iter().enumerate() {
-        section = section.child(theme::setting(
-            SHORTCUTS.get(i).copied().unwrap_or("Shortcut"),
-            shortcut_status(s, i).as_deref(),
-            theme::field_shell(
-                None,
-                theme::input(
-                    &format!("hotkey-{i}"),
-                    SHORTCUTS.get(i).copied().unwrap_or("Shortcut"),
-                    edit,
-                    move |s| &mut s.hotkey_fields[i],
-                )
-                .placeholder("Not set", theme::c(theme::T3)),
+    for (i, binding) in s.shortcut_drafts.iter().enumerate() {
+        let listening = s.binding_row == Some(i);
+        let button_label = if listening {
+            "Cancel"
+        } else if binding.is_empty() {
+            "Bind shortcut"
+        } else {
+            "Rebind"
+        };
+        let chord = if listening { String::new() } else { binding.replace('+', " + ") };
+        let controls = row()
+            .gap(8.0)
+            .center_y()
+            .child(
+                Btn::new(format!("bind-hotkey-{i}"), button_label)
+                    .hint(chord)
+                    .on(move |s, _| s.set_binding_row((s.binding_row != Some(i)).then_some(i)))
+                    .build(),
             )
-            .w(180.0),
+            .child(
+                Btn::new(format!("clear-hotkey-{i}"), "Clear")
+                    .ghost()
+                    .disabled(binding.is_empty() || listening)
+                    .on(move |s, _| {
+                        s.set_binding_row(None);
+                        s.shortcut_drafts[i].clear();
+                    })
+                    .build(),
+            );
+        section = section.child(theme::setting(
+            SHORTCUTS[i],
+            shortcut_status(s, i).as_deref(),
+            controls,
             false,
         ));
     }
@@ -1729,15 +1784,18 @@ fn settings_shortcuts(s: &State) -> El {
         row().pt(16.0).child(
             Btn::new("save-hotkeys", "Apply shortcuts")
                 .primary()
+                .disabled(s.binding_row.is_some())
                 .on(|s, _| {
-                    let bindings: [String; 7] =
-                        std::array::from_fn(|i| s.hotkey_fields[i].text.clone());
+                    let bindings = s.shortcut_drafts.clone();
                     #[cfg(windows)]
                     {
                         if let Err(e) = crate::hotkeys::validate(&bindings) {
                             s.notice = e;
                             return;
                         }
+                        let was_registered: [bool; 7] = std::array::from_fn(|i| {
+                            s.hotkeys.as_ref().is_some_and(|keys| keys.statuses[i].registered)
+                        });
                         s.hotkeys.take();
                         match crate::hotkeys::Hotkeys::start_with(&bindings) {
                             Ok(keys) => {
@@ -1745,8 +1803,9 @@ fn settings_shortcuts(s: &State) -> El {
                                     .statuses
                                     .iter()
                                     .enumerate()
-                                    .filter(|(_, status)| {
-                                        !status.registered && status.detail != "Disabled"
+                                    .filter(|(i, status)| {
+                                        !status.registered && !bindings[*i].trim().is_empty()
+                                            && (was_registered[*i] || bindings[*i] != s.preferences.hotkeys[*i])
                                     })
                                     .map(|(i, status)| {
                                         format!("{}: {}", SHORTCUTS[i], status.detail)
