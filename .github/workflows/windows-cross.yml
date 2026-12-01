@@ -2,13 +2,10 @@ name: Windows cross build (Linux + Wine)
 
 # Cross-compiles the Windows release on Linux with cargo-xwin (clang-cl, lld-link,
 # MSVC CRT and Windows SDK via xwin) and runs the Windows unit tests under Wine.
-# Faster feedback than the native Windows job; it does not replace it for packaging,
-# installer, GPU or capture checks, which need a real Windows session.
+# Run manually for Wine smoke tests and page renders. The native Windows
+# workflow builds, tests and publishes the installer.
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 permissions:
