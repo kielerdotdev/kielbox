@@ -233,7 +233,7 @@ fn ivf_recovery_notice(
     if let Some(events) = events {
         let _ = events.try_send(PipelineEvent::Notice(message.into()));
     } else {
-        eprintln!("{message}");
+        tracing::info!("{message}");
     }
     event == CaptureRecoveryEvent::Recovered
 }
@@ -311,7 +311,7 @@ fn run_ivf_proof(
     let writer_thread =
         thread::Builder::new()
             .name("disk".into())
-            .spawn(move || -> Result<()> {
+            .spawn_traced(move || -> Result<()> {
                 let mut writer = writer;
                 for packet in output_rx {
                     writer.packet(&packet)?;
@@ -674,3 +674,5 @@ mod cli_tests {
         }
     }
 }
+
+use telemetry::ThreadBuilderExt as _;

@@ -749,7 +749,7 @@ impl AudioWorkers {
             result.threads.push(
                 thread::Builder::new()
                     .name(format!("rcr-audio-{}", track.id))
-                    .spawn(move || {
+                    .spawn_traced(move || {
                         let mut ready_sent = false;
                         let mut run = || -> Result<()> {
                             let cancelled = || {
@@ -1278,3 +1278,5 @@ mod tests {
         assert!(AudioWorkers::start_cancellable(&[], 0, stop).is_err());
     }
 }
+
+use telemetry::ThreadBuilderExt as _;

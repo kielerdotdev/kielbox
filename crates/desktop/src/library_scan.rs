@@ -18,6 +18,7 @@ pub struct ScanRequest {
 }
 
 struct Pending {
+    span: tracing::Span,
     revision: u64,
     request: ScanRequest,
 }
@@ -69,13 +70,13 @@ impl LibraryScanner {
         let worker_result = result.clone();
         std::thread::Builder::new()
             .name("rcr-library-scan".into())
-            .spawn(move || {
+            .spawn_traced(move || {
                 while receiver.recv().is_ok() {
                     loop {
                         if worker_stopped.load(Ordering::Acquire) {
                             return;
                         }
-                        let Some(Pending { revision, request }) =
+                        let Some(Pending { revision, request, span }) =
                             worker_pending.lock().unwrap().take()
                         else {
                             break;
@@ -84,7 +85,7 @@ impl LibraryScanner {
                             worker_stopped.load(Ordering::Acquire)
                                 || worker_latest.load(Ordering::Acquire) != revision
                         };
-                        if let Some(outcome) = scan(request, cancelled)
+                        if let Some(outcome) = span.in_scope(|| scan(request, cancelled))
                             && !cancelled()
                         {
                             *worker_result.lock().unwrap() = Some(ScanResult { revision, outcome });
@@ -110,6 +111,7 @@ impl LibraryScanner {
         if self.stopped.load(Ordering::Acquire) { return; }
         self.revision = self.latest.fetch_add(1, Ordering::AcqRel) + 1;
         *self.pending.lock().unwrap() = Some(Pending {
+            span: tracing::info_span!("library.scan.request"),
             revision: self.revision,
             request,
         });
@@ -147,6 +149,8 @@ impl Drop for LibraryScanner {
         self.cancel();
     }
 }
+
+#[tracing::instrument(skip_all, name = "desktop.scan") ]
 
 fn scan(request: ScanRequest, cancelled: impl Fn() -> bool) -> Option<ScanOutcome> {
     let (captures, root_error) = match recordings::scan_in(request.root, &cancelled)? {
@@ -372,3 +376,5 @@ mod tests {
         assert!(scanner.pending.lock().unwrap().is_none());
     }
 }
+
+use telemetry::ThreadBuilderExt as _;

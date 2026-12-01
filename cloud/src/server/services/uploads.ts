@@ -1,3 +1,4 @@
+import { tracedLog } from '../telemetry'
 import type { Identity } from '../auth/access'
 import type { Services } from '../context'
 import { extensionFor } from '../content_types'
@@ -97,7 +98,7 @@ export async function createUpload(svc: Services, who: Identity, input: CreateUp
     // Presigning failed: do not leave a pending row behind.
     await items.deleteItemAndShares(svc.db, id).catch(() => {})
     if (e instanceof HttpError) throw e
-    console.error('create upload failed', id, e instanceof StorageError ? e.code : 'error')
+    tracedLog('error', 'create upload failed', { code: e instanceof StorageError ? e.code : 'error' })
     throw new HttpError('internal', 'could not start the upload')
   }
 }
@@ -161,7 +162,7 @@ export async function completeUpload(
       // A retried request after a dropped response finds the upload already completed:
       // the head() check below decides.
       if (!(await svc.bucket.head(row.object_key))) {
-        console.error('complete multipart failed', id, e instanceof StorageError ? e.code : 'error')
+        tracedLog('error', 'complete multipart failed', { code: e instanceof StorageError ? e.code : 'error' })
         throw new HttpError('upload_incomplete', 'the storage service rejected the uploaded parts')
       }
     }

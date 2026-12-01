@@ -8,8 +8,9 @@ use std::{
 type Completion = Result<(), String>;
 pub type Receipt = async_channel::Receiver<Completion>;
 const MAX_REPORT_BYTES: usize = 256 * 1024;
+#[cfg(test)]
 const MAX_LOG_BYTES: usize = 16 * 1024;
-const MAX_LOG_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
 
 struct Job {
     path: PathBuf,
@@ -28,7 +29,7 @@ impl Writer {
         let (sender, receiver) = mpsc::sync_channel::<Job>(capacity);
         std::thread::Builder::new()
             .name(name.into())
-            .spawn(move || {
+            .spawn_traced(move || {
                 for job in receiver {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         write(&job.path, &job.bytes).map_err(|error| error.to_string())
@@ -68,6 +69,7 @@ pub fn write_report(path: PathBuf, bytes: Vec<u8>) -> Result<Receipt, String> {
         .submit(path, bytes)
 }
 
+#[cfg(test)]
 fn log_line(operation: &str, error: &str) -> Vec<u8> {
     let mut line = String::new();
     for part in [operation, ": ", error] {
@@ -86,22 +88,14 @@ fn log_line(operation: &str, error: &str) -> Vec<u8> {
     line.into_bytes()
 }
 
+#[tracing::instrument(skip_all, name = "editor.error")]
 pub fn log_editor_error(operation: &str, error: &str) {
-    static LOGS: OnceLock<Result<Writer, String>> = OnceLock::new();
-    let writer = LOGS.get_or_init(|| {
-        Writer::start("rcr-editor-log", 32, |path, bytes| append_log(path, bytes, MAX_LOG_FILE_BYTES))
-    });
-    if let Ok(writer) = writer {
-        // Same best-effort contract as the old log; UI error details remain intact.
-        let _ = writer.submit(
-            PathBuf::from("projects/editor-errors.log"),
-            log_line(operation, error),
-        );
-    }
+    tracing::error!(operation, error, "editor operation failed");
 }
 
 /// One worker owns both files. Keep the previous log, and never grow either
 /// file without a bound when a failing source repeatedly produces diagnostics.
+#[cfg(test)]
 fn append_log(path: &Path, bytes: &[u8], limit: u64) -> io::Result<()> {
     use io::Write;
     if bytes.len() as u64 > limit {
@@ -254,3 +248,5 @@ mod tests {
         assert!(line.len() <= MAX_LOG_BYTES + " [truncated]\n".len());
     }
 }
+
+use telemetry::ThreadBuilderExt as _;

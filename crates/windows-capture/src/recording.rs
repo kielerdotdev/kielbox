@@ -131,8 +131,8 @@ fn replay_notify(events: &Events, event: PipelineEvent) {
         None => Some(event),
     };
     match undelivered {
-        Some(PipelineEvent::Notice(message)) => eprintln!("{message}"),
-        Some(PipelineEvent::ReplaySaved(path)) => eprintln!("Replay saved: {}", path.display()),
+        Some(PipelineEvent::Notice(message)) => tracing::info!("{message}"),
+        Some(PipelineEvent::ReplaySaved(path)) => tracing::info!("Replay saved: {}", path.display()),
         _ => {}
     }
 }
@@ -393,7 +393,7 @@ fn start_save(
         worker: Some(
             thread::Builder::new()
                 .name("rcr-replay-save".into())
-                .spawn(move || {
+                .spawn_traced(move || {
                     // Offline CPU work must not compete with capture scheduling.
                     unsafe {
                         let _ = windows::Win32::System::Threading::SetThreadPriority(
@@ -446,6 +446,7 @@ fn finish_save(job: &mut SaveJob, stats: &mut PipelineStats, events: &Events, wa
     }
 }
 
+#[tracing::instrument(skip_all, name = "capture.recording")]
 pub fn run(
     options: RunOptions,
     stop: Arc<AtomicBool>,
@@ -557,7 +558,7 @@ pub fn run(
         let audio = options.audio.clone();
         let worker = thread::Builder::new()
             .name("rcr-matroska".into())
-            .spawn(move || writer(path, video, audio, rx, stats_rx))?;
+            .spawn_traced(move || writer(path, video, audio, rx, stats_rx))?;
         (
             Some(RecordingOutput {
                 sender: tx,
@@ -1244,3 +1245,5 @@ mod tests {
         assert!(!path.with_extension("mkv.partial").exists());
     }
 }
+
+use telemetry::ThreadBuilderExt as _;

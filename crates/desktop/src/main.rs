@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro))]
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod cloud;
 mod diagnostics_io;
@@ -42,6 +43,17 @@ mod update_handoff;
 mod updates;
 
 fn main() {
+    let mut telemetry_guard = telemetry::init("").expect("Install local tracing");
+    let session = tracing::info_span!("app.session");
+    let entered = session.enter();
+    run(&mut telemetry_guard);
+    drop(entered);
+    drop(session);
+    drop(telemetry_guard);
+}
+
+#[allow(clippy::print_stdout, reason = "--diagnose writes a requested report, not a log")]
+fn run(telemetry_guard: &mut telemetry::Guard) {
     let args: Vec<String> = std::env::args().collect();
     #[cfg(windows)]
     if args.iter().any(|a| {
@@ -51,7 +63,7 @@ fn main() {
         )
     }) {
         if let Err(e) = installer_smoke::run(&args) {
-            eprintln!("{e}");
+            tracing::error!("{e}");
             std::process::exit(1);
         }
         return;
@@ -64,7 +76,7 @@ fn main() {
                 "--ui-snapshot" | "--proof-seconds" | "--exit-after-proof"
             )
     }) {
-        eprintln!(
+        tracing::error!(
             "This retired desktop proof is unsupported. Use scripts/verify-rune.ps1 for Rune validation."
         );
         std::process::exit(2);
@@ -85,7 +97,7 @@ fn main() {
                 return;
             }
             Err(error) => {
-                eprintln!("{error}");
+                tracing::error!("{error}");
                 std::process::exit(1);
             }
         }
@@ -95,14 +107,21 @@ fn main() {
         let startup = (|| -> Result<(), String> {
             let version = updates::installed_version()?;
             if let Some(notice) = update_handoff::check_startup(version.as_deref())? {
-                eprintln!("{notice}");
+                tracing::error!("{notice}");
             }
             installation::initialize(version.is_some(), &args)?;
             Ok(())
         })();
         if let Err(error) = startup {
-            eprintln!("{error}");
+            tracing::error!("{error}");
             std::process::exit(1);
+        }
+    }
+    // Installation may change the workspace; load preferences only after that decision.
+    if !headless {
+        let endpoint = preferences::Preferences::load().otel_url;
+        if telemetry_guard.configure(&endpoint).is_err() {
+            tracing::warn!("Tracing unavailable; check the OTEL collector URL in Settings");
         }
     }
     if args.iter().any(|a| a == "--diagnose") {
@@ -195,7 +214,7 @@ fn main() {
     })
     .run();
     if let Err(error) = preferences::finish_pending() {
-        eprintln!("Settings shutdown: {error}");
+        tracing::error!("Settings shutdown: {error}");
         return;
     }
     #[cfg(windows)]
@@ -205,7 +224,7 @@ fn main() {
         .take()
     {
         if let Err(error) = update.apply_after_shutdown(true, &root) {
-            eprintln!("Could not apply update: {error}");
+            tracing::error!("Could not apply update: {error}");
         }
     }
 }
@@ -226,7 +245,7 @@ impl rune::Compositor<rune_ui::State> for DesktopCompositor {
 impl Drop for DesktopCompositor {
     fn drop(&mut self) {
         if let Some(surface) = &self.surface {
-            eprintln!(
+            tracing::error!(
                 "Kielbox native surface proof: {:?}; error={:?}",
                 surface.counts(),
                 surface.last_error()

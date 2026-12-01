@@ -19,7 +19,8 @@ pub fn with_pool<T: Send>(work: impl FnOnce() -> T + Send) -> Result<T> {
         .num_threads(2)
         .thread_name(|i| format!("rcr-utility-render-{i}"))
         .build()?;
-    Ok(pool.install(work))
+    let span = tracing::Span::current();
+    Ok(pool.install(|| span.in_scope(work)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

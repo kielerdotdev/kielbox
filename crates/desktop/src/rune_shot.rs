@@ -279,7 +279,7 @@ pub fn run_fixture() {
             s.patient = true;
             let path = std::env::var_os("KIELBOX_SHOT_FRAME").map(PathBuf::from);
             let Some(image) = path.and_then(|p| image::open(p).ok()) else {
-                eprintln!("Set KIELBOX_SHOT_FRAME to a PNG.");
+                tracing::error!("Set KIELBOX_SHOT_FRAME to a PNG.");
                 return;
             };
             let rgba = image.to_rgba8();
@@ -472,7 +472,7 @@ fn poll(s: &mut Shot, _: f64, tx: &mut Tx) -> bool {
             let path = session.output_path.clone();
             match std::thread::Builder::new()
                 .name("kielbox-screenshot-delivery".into())
-                .spawn(move || deliver(frame, how, folder, path))
+                .spawn_traced(move || deliver(frame, how, folder, path))
             {
                 Ok(worker) => s.worker = Some(DeliveryWorker(worker)),
                 Err(e) => {
@@ -1267,3 +1267,5 @@ mod tests {
         assert!(done.load(Ordering::Acquire));
     }
 }
+
+use telemetry::ThreadBuilderExt as _;

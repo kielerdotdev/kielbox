@@ -34,7 +34,7 @@ impl HistorySearch {
     pub(super) fn waiting() -> Result<Self> {
         let shared = Shared::default();
         let worker = shared.clone();
-        thread::Builder::new().name("rcr-history-search".into()).spawn(move || search_loop(worker))?;
+        thread::Builder::new().name("rcr-history-search".into()).spawn_traced(move || search_loop(worker))?;
         Ok(Self { shared })
     }
     pub(super) fn initializer(&self) -> impl FnOnce(Result<Arc<History>, String>) + Send + 'static {
@@ -184,3 +184,5 @@ mod tests {
         assert_eq!(page.entries[0].id, 1);
     }
 }
+
+use telemetry::ThreadBuilderExt as _;

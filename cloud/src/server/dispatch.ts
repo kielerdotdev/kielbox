@@ -1,3 +1,4 @@
+import { tracedLog, withTrace } from './telemetry'
 /**
  * Hostname dispatch and the gate in front of everything (plans/cloud.md section 5.3).
  * Framework-free: the TanStack Start handler is injected so tests need no Start build.
@@ -35,7 +36,7 @@ function notFound(): Response {
 
 function misconfigured(e: unknown): Response {
   // Names of missing variables only, never values.
-  console.error(e instanceof ConfigError ? e.message : 'configuration error')
+  tracedLog('error', 'configuration error', { kind: e instanceof ConfigError ? 'ConfigError' : 'unknown' })
   return new Response('server misconfigured', { status: 500, headers: { 'cache-control': 'no-store' } })
 }
 
@@ -51,7 +52,7 @@ function withExplorerHeaders(response: Response): Response {
   return out
 }
 
-export async function dispatch(
+async function dispatchInner(
   request: Request,
   env: AppEnv,
   exec: ExecutionContext,
@@ -106,9 +107,21 @@ export async function dispatch(
 }
 
 /** Cron body. */
+export async function dispatch(request: Request, env: AppEnv, exec: ExecutionContext, deps: DispatchDeps): Promise<Response> {
+  return withTrace('cloud.request', env.OTEL_URL, request.headers.get('traceparent'),
+    (promise) => exec.waitUntil(promise), () => dispatchInner(request, env, exec, deps))
+}
+
 export async function runScheduled(env: AppEnv): Promise<void> {
+  // The cron caller already holds this promise with waitUntil.
+  const pending: Promise<unknown>[] = []
+  try { await withTrace('cloud.cleanup', env.OTEL_URL, null, (p) => pending.push(p), () => cleanup(env)) }
+  finally { await Promise.allSettled(pending) }
+}
+
+async function cleanup(env: AppEnv): Promise<void> {
   const config = loadConfig(env)
   const services = buildServices(env, new URL(`https://${config.appHost}/`), config)
   const result = await runCleanup(services)
-  console.log('cleanup', JSON.stringify(result))
+  tracedLog('info', 'cleanup completed', { result: JSON.stringify(result) })
 }

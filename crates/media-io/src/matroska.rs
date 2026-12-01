@@ -228,6 +228,7 @@ pub struct MatroskaWriter {
 }
 
 impl MatroskaWriter {
+    #[tracing::instrument(skip_all, name = "media-io.create") ]
     pub fn create(
         path: &Path,
         video: &VideoConfig,
@@ -422,6 +423,7 @@ impl MatroskaWriter {
     }
     /// Add capture/replay statistics before publishing the completed file. Mux
     /// facts remain authoritative; caller data lives under the `session` key.
+    #[tracing::instrument(skip_all, name = "media-io.finish_with_metadata") ]
     pub fn finish_with_metadata(self, metadata: &serde_json::Value) -> Result<PathBuf> {
         self.finish_inner("recording", Some(metadata))
     }
@@ -553,6 +555,7 @@ impl MatroskaWriter {
     }
 }
 
+#[tracing::instrument(skip_all, name = "media-io.save_snapshot") ]
 pub fn save_snapshot(
     path: &Path,
     config: &VideoConfig,

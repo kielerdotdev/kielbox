@@ -54,6 +54,7 @@ pub struct Worker {
 pub(crate) type SourceSet = (Box<dyn FrameSource>, Vec<Box<dyn AudioSource>>);
 pub(crate) type SourceFactory = Box<dyn FnOnce(&Options, Fps) -> Result<SourceSet> + Send>;
 impl Worker {
+    #[tracing::instrument(skip_all, name = "desktop.start") ]
     pub fn start(options: Options) -> Result<Self> {
         Self::start_with_sources(
             options,
@@ -71,6 +72,7 @@ impl Worker {
             }),
         )
     }
+    #[tracing::instrument(skip_all, name = "desktop.start_with_sources") ]
     pub(crate) fn start_with_sources(options: Options, factory: SourceFactory) -> Result<Self> {
         let (tx, events) = mpsc::sync_channel(16);
         let stop = Arc::new(AtomicBool::new(false));
@@ -79,7 +81,7 @@ impl Worker {
         let (s, a, p) = (stop.clone(), abort.clone(), paused.clone());
         let thread = thread::Builder::new()
             .name("rcr-quick-recorder".into())
-            .spawn(move || {
+            .spawn_traced(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     run(options, &s, &a, &p, &tx, factory)
                 }))
@@ -282,7 +284,7 @@ impl Process {
         let child = Arc::new(Mutex::new(child));
         let tail = Arc::new(Mutex::new(Vec::new()));
         let collected = tail.clone();
-        let reader = thread::spawn(move || {
+        let reader = thread::Builder::new().spawn_traced(move || {
             let mut buffer = [0; 2048];
             while let Ok(n) = stderr.read(&mut buffer) {
                 if n == 0 {
@@ -293,11 +295,11 @@ impl Process {
                 let excess = tail.len().saturating_sub(8192);
                 tail.drain(..excess);
             }
-        });
+        }).expect("start encoder stderr reader");
         let deadline = Arc::new(Mutex::new(None::<Instant>));
         let done = Arc::new(AtomicBool::new(false));
         let (d, c, stopped) = (deadline.clone(), child.clone(), done.clone());
-        let watchdog = thread::spawn(move || {
+        let watchdog = thread::Builder::new().spawn_traced(move || {
             while !stopped.load(Ordering::Acquire) {
                 if d.lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -307,7 +309,7 @@ impl Process {
                 }
                 thread::park_timeout(Duration::from_millis(50));
             }
-        });
+        }).expect("start encoder watchdog");
         Ok(Self {
             child,
             input,
@@ -552,7 +554,7 @@ impl Encoder for ExternalEncoder {
             if let Some(mut audio) = self.audio.take()
                 && let Err(error) = audio.wait(Duration::from_secs(30)) {
                 self.audio_failed = true;
-                eprintln!("Audio finalization failed; preserving video: {error:#}");
+                tracing::error!("Audio finalization failed; preserving video: {error:#}");
             }
             let has_audio = self.spec.audio.is_some() && !self.audio_failed;
             if self.spec.audio.is_none() {
@@ -848,8 +850,8 @@ mod tests {
                     let amplitude = 2. * re.hypot(im) / samples.len() as f64;
                     if amplitude <= 0.04 {
                         match preserve_audio_failure(&path, &result, sources, &samples, &info) {
-                            Ok(path) => eprintln!("Failed recording, complete statistics and spectral windows preserved: {}", path.display()),
-                            Err(error) => eprintln!("Could not preserve audio regression artifacts: {error:#}"),
+                            Ok(path) => tracing::error!("Failed recording, complete statistics and spectral windows preserved: {}", path.display()),
+                            Err(error) => tracing::error!("Could not preserve audio regression artifacts: {error:#}"),
                         }
                     }
                     assert!(amplitude > 0.04,
@@ -966,3 +968,5 @@ mod tests {
         );
     }
 }
+
+use telemetry::ThreadBuilderExt as _;

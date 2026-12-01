@@ -71,7 +71,7 @@ impl SaveWorker {
         let (tx, results) = mpsc::channel();
         let worker = std::thread::Builder::new()
             .name("kielbox-edit-save".into())
-            .spawn(move || {
+            .spawn_traced(move || {
                 while rx.recv().is_ok() {
                     loop {
                         let Some((revision, project)) = jobs.lock().unwrap().take() else {
@@ -106,6 +106,7 @@ impl Drop for SaveWorker {
     }
 }
 impl State {
+    #[tracing::instrument(skip_all, name = "desktop.open") ]
     pub fn open(&mut self, path: PathBuf, wake: rune::Waker) {
         if !self.prepare_to_leave() {
             return;
@@ -123,7 +124,7 @@ impl State {
         self.annotation = None;
         if let Err(e) = std::thread::Builder::new()
             .name("kielbox-open-media".into())
-            .spawn(move || {
+            .spawn_traced(move || {
                 let result = (|| -> anyhow::Result<Opened> {
                     let loaded = if recordings::is_image(&path) {
                         let recovery = image_recovery_path(&path);
@@ -191,6 +192,7 @@ impl State {
             p.stop();
         }
     }
+    #[tracing::instrument(skip_all, name = "desktop.seek") ]
     pub fn seek(&mut self, frame: u64) {
         self.stop();
         self.position = self
@@ -201,6 +203,7 @@ impl State {
             s.request_exact(self.position);
         }
     }
+    #[tracing::instrument(skip_all, name = "desktop.play") ]
     pub fn play(&mut self) {
         if self.playback.is_some() {
             self.stop();
@@ -221,6 +224,7 @@ impl State {
             }
         }
     }
+    #[tracing::instrument(skip_all, name = "desktop.execute") ]
     pub fn execute(&mut self, edit: Edit) {
         self.stop();
         if let Some(e) = &mut self.editor {
@@ -393,6 +397,7 @@ impl State {
         }
         true
     }
+    #[tracing::instrument(skip_all, name = "desktop.export") ]
     pub fn export(&mut self, path: PathBuf, wake: rune::Waker) {
         if self.export.is_some() {
             return;
@@ -406,7 +411,7 @@ impl State {
         let (tx, rx) = mpsc::sync_channel(1);
         match std::thread::Builder::new()
             .name("kielbox-export".into())
-            .spawn(move || {
+            .spawn_traced(move || {
                 let options = core::ExportOptions {
                     output: path,
                     start: 0,
@@ -1236,3 +1241,5 @@ mod rune_tests {
         assert_eq!(core::pieces(&Project::load(&path).unwrap()).len(), 1);
     }
 }
+
+use telemetry::ThreadBuilderExt as _;

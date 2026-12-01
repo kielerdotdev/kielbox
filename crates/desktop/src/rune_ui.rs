@@ -103,6 +103,7 @@ pub struct State {
     pub settings_tab: usize,
     pub palette: Option<crate::rune_palette::Palette>,
     pub preferences: Preferences,
+    pub otel_url: TextEdit,
     pub notice: String,
     notice_kind: NoticeKind,
     notice_explicit: String,
@@ -163,6 +164,7 @@ impl State {
             library_width: 0.0,
             settings_tab: 0,
             palette: None,
+            otel_url: TextEdit::new(&preferences.otel_url),
             preferences,
             notice: String::new(),
             notice_kind: NoticeKind::Error,
@@ -309,7 +311,7 @@ impl State {
         let wake = self.wake.clone();
         match std::thread::Builder::new()
             .name("kielbox-file-job".into())
-            .spawn(move || {
+            .spawn_traced(move || {
                 let _ = tx.send(work());
                 wake();
             }) {
@@ -1941,6 +1943,28 @@ fn settings_app(s: &State) -> El {
             ),
             true,
         ));
+    section = section
+        .child(el().h(36.0))
+        .child(settings_header("Performance tracing", None))
+        .child(theme::setting(
+            "OTEL collector URL",
+            Some("Optional. Leave blank to disable. Sends operation timings and diagnostic events to your collector. Restart Kielbox after saving."),
+            col().gap(8.0).w(320.0)
+                .child(theme::field_shell(None, theme::input(
+                    "otel-url", "OTEL collector URL", &s.otel_url, |s| &mut s.otel_url)))
+                .child(Btn::new("otel-save", "Save tracing settings").on(|s, _| {
+                    let url = s.otel_url.text.trim().to_owned();
+                    if let Err(message) = telemetry::endpoint(&url) {
+                        s.notify(NoticeKind::Error, message);
+                        return;
+                    }
+                    s.preferences.otel_url = url;
+                    if s.save_preferences() {
+                        s.notify(NoticeKind::Success, "Tracing settings saved. Restart Kielbox to apply.");
+                    }
+                }).build()),
+            true,
+        ));
     #[cfg(windows)]
     if let Some(updates) = &s.updates {
         let status = match updates.status() {
@@ -2177,3 +2201,5 @@ mod rune_tests {
         assert_eq!(state.notice_queue.len(), 1);
     }
 }
+
+use telemetry::ThreadBuilderExt as _;

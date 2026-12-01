@@ -1,3 +1,4 @@
+import { tracedLog } from './telemetry'
 import type { Services } from './context'
 import * as items from './db/items'
 
@@ -17,7 +18,7 @@ export async function runCleanup(svc: Services): Promise<{ removed: number; fail
       removed++
     } catch {
       failed++
-      console.error('cleanup failed for', row.id)
+      tracedLog('error', 'cleanup failed')
     }
   }
   return { removed, failed }

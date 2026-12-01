@@ -361,7 +361,7 @@ impl Worker {
         let quitting = shutdown.clone();
         thread::Builder::new()
             .name("toolkit-workflows".into())
-            .spawn(move || {
+            .spawn_traced(move || {
                 let mut state = match State::new(paths, save_dir, events.clone()) {
                     Ok(state) => state,
                     Err(error) => {
@@ -1087,3 +1087,5 @@ mod tests {
         assert!(report.urls().is_empty());
     }
 }
+
+use telemetry::ThreadBuilderExt as _;

@@ -65,7 +65,7 @@ fn cancellable_output(command: &mut Command, cancelled: impl Fn() -> bool) -> Re
     let output_failed = failed.clone();
     let output = thread::Builder::new()
         .name("rcr-tool-output".into())
-        .spawn(move || {
+        .spawn_traced(move || {
             let result = bounded_pipe(stdout, 4 * 1024 * 1024);
             if result.is_err() {
                 output_failed.store(true, Ordering::Release);
@@ -75,7 +75,7 @@ fn cancellable_output(command: &mut Command, cancelled: impl Fn() -> bool) -> Re
     let error_failed = failed.clone();
     let errors = match thread::Builder::new()
         .name("rcr-tool-errors".into())
-        .spawn(move || {
+        .spawn_traced(move || {
             let result = bounded_pipe(stderr, 1024 * 1024);
             if result.is_err() {
                 error_failed.store(true, Ordering::Release);
@@ -138,7 +138,7 @@ pub(crate) fn stream_media_output(
     let (tx, rx) = mpsc::sync_channel(2);
     let reader = thread::Builder::new()
         .name("rcr-media-stream".into())
-        .spawn(move || {
+        .spawn_traced(move || {
             let read = (|| -> Result<()> {
                 loop {
                     let mut bytes = vec![0; chunk_bytes];
@@ -501,7 +501,7 @@ pub fn waveform_cancellable(
     let (tx, rx) = mpsc::sync_channel(2);
     let reader = thread::Builder::new()
         .name("rcr-waveform-pipe".into())
-        .spawn(move || {
+        .spawn_traced(move || {
             let result = (|| -> Result<()> {
                 let mut bytes = [0; 4 * 480];
                 loop {
@@ -706,3 +706,5 @@ mod cancellation_tests {
             .contains("cancelled"));
     }
 }
+
+use telemetry::ThreadBuilderExt as _;

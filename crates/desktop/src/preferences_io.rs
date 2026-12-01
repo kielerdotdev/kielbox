@@ -52,7 +52,7 @@ impl PreferenceWriter {
             closed: false,
         }), Condvar::new()));
         let worker_state = Arc::clone(&state);
-        std::thread::Builder::new().name("rcr-preferences".into()).spawn(move || {
+        std::thread::Builder::new().name("rcr-preferences".into()).spawn_traced(move || {
             let (lock, wake) = &*worker_state;
             loop {
                 let (candidate, revision, reply) = {
@@ -393,3 +393,5 @@ mod tests {
         assert_eq!(writer.finish_pending(Duration::from_secs(3)), Ok(()));
     }
 }
+
+use telemetry::ThreadBuilderExt as _;

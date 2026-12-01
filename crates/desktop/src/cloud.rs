@@ -407,7 +407,7 @@ impl WorkerConfig {
 
 /// UI-side end of the worker.
 pub struct Handle {
-    commands: tmpsc::UnboundedSender<Command>,
+    commands: tmpsc::UnboundedSender<(tracing::Span, Command)>,
     events: mpsc::Receiver<Event>,
     thread: Option<std::thread::JoinHandle<()>>,
     finished: mpsc::Receiver<()>,
@@ -422,7 +422,7 @@ impl Handle {
         let grace = config.grace;
         let thread = std::thread::Builder::new()
             .name("kielbox-cloud".into())
-            .spawn(move || {
+            .spawn_traced(move || {
                 match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -447,7 +447,7 @@ impl Handle {
 
     /// False when the worker has already stopped.
     pub fn send(&self, command: Command) -> bool {
-        self.commands.send(command).is_ok()
+        self.commands.send((tracing::info_span!("cloud.command"), command)).is_ok()
     }
 
     pub fn poll(&self) -> Vec<Event> {
@@ -461,7 +461,7 @@ impl Handle {
         let Some(thread) = self.thread.take() else {
             return true;
         };
-        let _ = self.commands.send(Command::Shutdown);
+        let _ = self.commands.send((tracing::Span::current(), Command::Shutdown));
         let stopped = matches!(
             self.finished
                 .recv_timeout(self.grace + Duration::from_secs(1)),
@@ -522,6 +522,7 @@ struct Worker {
     grace: Duration,
     state: StateFile,
     queue: Queue,
+    queued_spans: std::collections::HashMap<PathBuf, tracing::Span>,
     settings: Settings,
     client: Option<Arc<CloudClient>>,
     cancel: Option<CancellationToken>,
@@ -531,7 +532,7 @@ struct Worker {
 
 async fn run(
     config: WorkerConfig,
-    mut commands: tmpsc::UnboundedReceiver<Command>,
+    mut commands: tmpsc::UnboundedReceiver<(tracing::Span, Command)>,
     events: mpsc::Sender<Event>,
 ) {
     let secrets = Arc::new((config.secrets)());
@@ -546,6 +547,7 @@ async fn run(
         grace: config.grace,
         state,
         queue: Queue::default(),
+        queued_spans: Default::default(),
         settings: Settings {
             url: String::new(),
             share_days: 7,
@@ -565,8 +567,8 @@ async fn run(
         worker.start_next();
         tokio::select! {
             command = commands.recv() => match command {
-                None | Some(Command::Shutdown) => break,
-                Some(command) => worker.command(command),
+                None | Some((_, Command::Shutdown)) => break,
+                Some((span, command)) => span.in_scope(|| worker.command(command)),
             },
             Some(done) = done_rx.recv() => worker.finished(done),
             Some(_) = worker.tasks.join_next(), if !worker.tasks.is_empty() => {}
@@ -606,10 +608,11 @@ impl Worker {
             }
             Command::Test { url, credentials } => self.test(&url, credentials),
             Command::Upload(path) => {
+                self.queued_spans.entry(path.clone()).or_insert_with(tracing::Span::current);
                 self.queue.enqueue(path);
             }
             Command::Cancel(path) => match self.queue.cancel(&path) {
-                Removed::Waiting => self.emit(Event::Cancelled { path }),
+                Removed::Waiting => { self.queued_spans.remove(&path); self.emit(Event::Cancelled { path }); },
                 Removed::Active => {
                     if let Some(token) = &self.cancel {
                         token.cancel();
@@ -653,6 +656,8 @@ impl Worker {
 
     fn start_next(&mut self) {
         while let Some(path) = self.queue.next() {
+            let span = self.queued_spans.remove(&path).unwrap_or_else(tracing::Span::current);
+            let _entered = span.enter();
             match self.client() {
                 Ok(client) => {
                     let token = CancellationToken::new();
@@ -665,7 +670,7 @@ impl Worker {
                     });
                     let done = self.done.clone();
                     self.tasks
-                        .spawn(upload_task(client, path, sink, token, done));
+                        .spawn(upload_task(client, path, sink, token, done).in_current_span());
                     return;
                 }
                 Err(message) => {
@@ -726,7 +731,7 @@ impl Worker {
                 Err(message) => (Err(message), false),
             };
             let _ = done.send(Done::Test { result, saved });
-        });
+        }.in_current_span());
     }
 
     fn share(&mut self, path: PathBuf) {
@@ -780,7 +785,7 @@ impl Worker {
                 item_id,
                 result,
             });
-        });
+        }.in_current_span());
     }
 
     fn revoke(&mut self, path: PathBuf) {
@@ -804,7 +809,7 @@ impl Worker {
         self.tasks.spawn(async move {
             let result = client.revoke_share(&share.id).await;
             let _ = done.send(Done::Revoke { path, result });
-        });
+        }.in_current_span());
     }
 
     fn finished(&mut self, done: Done) {
@@ -1024,3 +1029,7 @@ pub fn encode_jpeg(width: u32, height: u32, rgba: &[u8]) -> Option<Bytes> {
 #[cfg(test)]
 #[path = "cloud_tests.rs"]
 mod tests;
+
+use telemetry::ThreadBuilderExt as _;
+
+use tracing::Instrument as _;

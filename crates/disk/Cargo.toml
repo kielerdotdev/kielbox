@@ -6,6 +6,8 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 
 [dependencies]
+tracing.workspace = true
+telemetry = { path = "../telemetry" }
 workflows.workspace = true
 
 [target.'cfg(windows)'.dependencies]
