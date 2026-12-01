@@ -3,8 +3,10 @@
 ## Rune
 
 The desktop uses [Anomaly's Rune](https://github.com/anomalyco/rune), pinned to
-`a9da7e3ebf5a8ab9bf19c3015032674b6e042df2` in Cargo.toml and Cargo.lock.
-Rune and its motion, staging, and layout crates use the MIT license, retained
+`5aeff50b6f12fa250a6658939ac82fab9c7cfb10` in Cargo.toml and Cargo.lock.
+The workspace also pins Rune's required renderer, windowing, text and accessibility
+patches to the same revision.
+Rune and its supporting crates use the MIT license, retained
 in `assets/licenses/Rune-MIT.txt`. Rune embeds Inter and IBM Plex Mono under
 the SIL Open Font License; their complete notices are retained alongside it.
 
