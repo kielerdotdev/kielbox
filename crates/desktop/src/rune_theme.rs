@@ -351,7 +351,10 @@ impl Btn {
         if self.disabled {
             b = b.disabled(true).opacity(0.45);
         } else if let Some(action) = self.action {
-            b = b.on_press_tx(move |s: &mut State, tx| action(s, tx));
+            b = b.on_press_tx(move |s: &mut State, tx| {
+                let span = tracing::info_span!(parent: None, "ui.action");
+                span.in_scope(|| action(s, tx));
+            });
         }
         b
     }
@@ -373,7 +376,10 @@ pub fn switch(
         .size(30.0, 18.0)
         .radius(9.0)
         .fill(if on { c(ACCENT) } else { white(0.08) })
-        .on_press_tx(action)
+        .on_press_tx(move |s: &mut State, tx| {
+            let span = tracing::info_span!(parent: None, "ui.setting");
+            span.in_scope(|| action(s, tx));
+        })
         .child(
             el().key("knob")
                 .size(14.0, 14.0)
@@ -428,7 +434,10 @@ pub fn segmented(
             .px(10.0)
             .center_y()
             .radius(6.0)
-            .on_press(move |s: &mut State| pick(s, i))
+            .on_press(move |s: &mut State| {
+                let span = tracing::info_span!(parent: None, "ui.select");
+                span.in_scope(|| pick(s, i));
+            })
             .child(
                 text(title)
                     .font(UI)
@@ -466,7 +475,10 @@ pub fn chips(
             .px(10.0)
             .center_y()
             .radius(6.0)
-            .on_press(move |s: &mut State| pick(s, i))
+            .on_press(move |s: &mut State| {
+                let span = tracing::info_span!(parent: None, "ui.select");
+                span.in_scope(|| pick(s, i));
+            })
             .child(
                 text(title.to_string())
                     .font(UI)
@@ -578,7 +590,10 @@ pub fn rail_item(
         .gap(4.0)
         .items_center()
         .radius(8.0)
-        .on_press_tx(action)
+        .on_press_tx(move |s: &mut State, tx| {
+            let span = tracing::info_span!(parent: None, "ui.setting");
+            span.in_scope(|| action(s, tx));
+        })
         .child(glyph(i, 20.0, fg))
         .child(text(title.to_string()).font(RAIL).color(fg).single_line());
     item = if on {

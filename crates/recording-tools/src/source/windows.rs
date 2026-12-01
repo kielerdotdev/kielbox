@@ -233,7 +233,7 @@ impl FrameSource for WgcSource {
         let events = tx.clone();
         let worker = std::thread::Builder::new()
             .name("ssx-wgc".into())
-            .spawn(move || run(&setup, clock, &mailbox, &rx, &events, &ready_tx))
+            .spawn_traced(move || run(&setup, clock, &mailbox, &rx, &events, &ready_tx))
             .map_err(|e| SourceError::backend("wgc", format!("cannot start the worker: {e}")))?;
         match ready_rx.recv_timeout(FIRST_FRAME_TIMEOUT + Duration::from_secs(5)) {
             Ok(Ok(info)) => {
@@ -772,3 +772,5 @@ mod tests {
         assert!(frames >= 1, "at least the first frame arrives");
     }
 }
+
+use telemetry::ThreadBuilderExt as _;

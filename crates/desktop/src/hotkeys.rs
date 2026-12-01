@@ -301,7 +301,7 @@ impl Hotkeys {
         let (ready, initialized) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("hotkeys".into())
-            .spawn(move || unsafe {
+            .spawn_traced(move || unsafe {
                 // Create the message queue before publishing this thread's ID.
                 let mut message = MSG::default();
                 let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
@@ -495,3 +495,5 @@ mod tests {
         );
     }
 }
+
+use telemetry::ThreadBuilderExt as _;

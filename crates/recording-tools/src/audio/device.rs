@@ -399,7 +399,7 @@ impl AudioSource for CpalSource {
         let dropped = Arc::clone(&self.dropped);
         let thread = std::thread::Builder::new()
             .name("ssx-audio-capture".into())
-            .spawn(move || {
+            .spawn_traced(move || {
                 worker(Job { kind, sel, clock, tx, failure, dropped }, &ready_tx, &stop_rx);
             })
             .map_err(|e| AudioError::Backend { backend: "cpal", message: e.to_string() })?;
@@ -448,3 +448,5 @@ impl Drop for CpalSource {
         self.stop();
     }
 }
+
+use telemetry::ThreadBuilderExt as _;

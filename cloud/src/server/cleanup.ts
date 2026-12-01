@@ -1,3 +1,4 @@
+import { tracedLog } from './telemetry'
 import type { Services } from './context'
 import * as items from './db/items'
 import { StorageError } from './storage/signer'
@@ -33,7 +34,7 @@ export async function runCleanup(svc: Services): Promise<{ removed: number; fail
       if (await cleanUpload(svc, row.id, cutoff)) removed++
     } catch {
       failed++
-      console.error('cleanup failed for', row.id)
+      tracedLog('error', 'cleanup failed')
     }
   }
   return { removed, failed }

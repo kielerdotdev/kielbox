@@ -69,26 +69,26 @@ struct TrimDrag {
     max: i64,
 }
 struct SaveWorker {
-    pending: Arc<Mutex<Option<(u64, Project)>>>,
+    pending: Arc<Mutex<Option<(u64, Project, tracing::Span)>>>,
     wake: Option<mpsc::SyncSender<()>>,
     worker: Option<std::thread::JoinHandle<()>>,
     results: mpsc::Receiver<(u64, Result<(), String>)>,
 }
 impl SaveWorker {
     fn new(path: PathBuf) -> Result<Self, String> {
-        let pending = Arc::new(Mutex::new(None::<(u64, Project)>));
+        let pending = Arc::new(Mutex::new(None::<(u64, Project, tracing::Span)>));
         let jobs = pending.clone();
         let (wake, rx) = mpsc::sync_channel(1);
         let (tx, results) = mpsc::channel();
         let worker = std::thread::Builder::new()
             .name("kielbox-edit-save".into())
-            .spawn(move || {
+            .spawn_traced(move || {
                 while rx.recv().is_ok() {
                     loop {
-                        let Some((revision, project)) = jobs.lock().unwrap().take() else {
+                        let Some((revision, project, span)) = jobs.lock().unwrap().take() else {
                             break;
                         };
-                        let result = project.save(&path).map_err(|e| format!("{e:#}"));
+                        let result = span.in_scope(|| project.save(&path)).map_err(|e| format!("{e:#}"));
                         let _ = tx.send((revision, result));
                     }
                 }
@@ -102,7 +102,7 @@ impl SaveWorker {
         })
     }
     fn submit(&self, revision: u64, project: Project) {
-        *self.pending.lock().unwrap() = Some((revision, project));
+        *self.pending.lock().unwrap() = Some((revision, project, tracing::info_span!("editor.save")));
         if let Some(wake) = &self.wake {
             let _ = wake.try_send(());
         }
@@ -117,6 +117,7 @@ impl Drop for SaveWorker {
     }
 }
 impl State {
+    #[tracing::instrument(skip_all, name = "desktop.open") ]
     pub fn open(&mut self, path: PathBuf, wake: rune::Waker) {
         if !self.prepare_to_leave() {
             return;
@@ -135,7 +136,7 @@ impl State {
         self.annotation = None;
         if let Err(e) = std::thread::Builder::new()
             .name("kielbox-open-media".into())
-            .spawn(move || {
+            .spawn_traced(move || {
                 let result = (|| -> anyhow::Result<Opened> {
                     let loaded = if recordings::is_image(&path) {
                         let recovery = image_recovery_path(&path);
@@ -205,6 +206,7 @@ impl State {
             p.stop();
         }
     }
+    #[tracing::instrument(skip_all, name = "desktop.seek") ]
     pub fn seek(&mut self, frame: u64) {
         self.stop();
         self.position = self
@@ -216,6 +218,7 @@ impl State {
         }
         self.prepare_playback_at = Some(Instant::now() + PLAYBACK_IDLE_DELAY);
     }
+    #[tracing::instrument(skip_all, name = "desktop.play") ]
     pub fn play(&mut self) {
         let requested = !self.playing;
         if requested && self.playback.is_none() {
@@ -247,6 +250,7 @@ impl State {
         }
         Ok(())
     }
+    #[tracing::instrument(skip_all, name = "desktop.execute") ]
     pub fn execute(&mut self, edit: Edit) {
         self.stop();
         if let Some(e) = &mut self.editor {
@@ -450,6 +454,7 @@ impl State {
         }
         true
     }
+    #[tracing::instrument(skip_all, name = "desktop.export") ]
     pub fn export(&mut self, path: PathBuf, wake: rune::Waker) {
         if self.export.is_some() {
             return;
@@ -464,7 +469,7 @@ impl State {
         let (tx, rx) = mpsc::sync_channel(1);
         match std::thread::Builder::new()
             .name("kielbox-export".into())
-            .spawn(move || {
+            .spawn_traced(move || {
                 let options = core::ExportOptions {
                     output: path,
                     start: 0,
@@ -1387,3 +1392,5 @@ mod rune_tests {
         assert_eq!(core::pieces(&Project::load(&path).unwrap()).len(), 1);
     }
 }
+
+use telemetry::ThreadBuilderExt as _;

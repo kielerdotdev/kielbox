@@ -470,6 +470,7 @@ impl Project {
         }
         Ok(())
     }
+    #[tracing::instrument(skip_all, name = "editor-core.save") ]
     pub fn save(&self, path: &Path) -> Result<()> {
         self.validate()?;
         let parent = path
@@ -484,6 +485,7 @@ impl Project {
         temporary.persist(path).map_err(|e| e.error)?;
         Ok(())
     }
+    #[tracing::instrument(skip_all, name = "editor-core.load") ]
     pub fn load(path: &Path) -> Result<Self> {
         ensure!(
             fs::metadata(path)?.len() < 32 * 1024 * 1024,

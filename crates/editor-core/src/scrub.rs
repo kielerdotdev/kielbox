@@ -86,8 +86,7 @@ impl Drop for MemoryWorker {
 /// before touching unbuffered stderr: direct Value Display writes every token
 /// separately and can stall Windows capture/paint threads for tens of ms.
 pub fn write_seek_trace(label: &str, value: serde_json::Value) {
-    let line = format!("{label}: {value}\n");
-    let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), line.as_bytes());
+    tracing::info!(stage = label, diagnostics = %value, "seek diagnostics");
 }
 /// Opt-in stage timestamps carried with actual decoded pixels to paint tracing.
 /// Timing stays outside identity metadata and never affects request acceptance.
@@ -114,6 +113,7 @@ pub struct ScrubFrame {
 }
 #[derive(Default)]
 struct State {
+    pending_span: Option<tracing::Span>,
     pending: Option<Request>,
     active: Option<(u64, Request)>,
     latest: Option<Request>,
@@ -152,6 +152,7 @@ impl State {
             self.exact_barrier = request.serial;
             self.result = None;
         }
+        self.pending_span = Some(tracing::info_span!("editor.seek", frame = at));
         self.pending = Some(request);
         self.latest = Some(request);
         request.serial
@@ -213,6 +214,7 @@ impl ScrubSession {
     pub fn new_for_viewer(project: Project, size: (u32, u32)) -> Result<Self> {
         Self::new_inner(project, size, false)
     }
+    #[tracing::instrument(skip_all, name = "editor-core.new_inner") ]
     fn new_inner(project: Project, size: (u32, u32), prepare_proxy: bool) -> Result<Self> {
         project.validate()?;
         ensure!(project.duration() > 0, "Cannot seek an empty timeline");
@@ -228,7 +230,7 @@ impl ScrubSession {
         let state = shared.clone();
         let worker = thread::Builder::new()
             .name("rcr-scrub".into())
-            .spawn(move || {
+            .spawn_traced(move || {
                 // Declared first, dropped last: zero means the worker's local
                 // frame cache, proxy and native readers have actually retired.
                 let _memory_worker = MemoryWorker::new();
@@ -327,6 +329,8 @@ impl ScrubSession {
                         break;
                     }
                     let request = slot.pending.take().unwrap();
+                    let span = slot.pending_span.take().unwrap_or_else(tracing::Span::current);
+                    let _entered = span.enter();
                     let started_at = request.queued_at.map(|_| Instant::now());
                     let at = request.at;
                     requested_at = Instant::now();
@@ -562,6 +566,7 @@ impl ScrubSession {
 /// Generic eligibility/decode failures may try another backend. A typed stop is
 /// terminal only for this request and must retain its type through proxy/native
 /// routing so it cannot start fresh work after the operation deadline.
+#[tracing::instrument(skip_all, name = "editor-core.seek_or_next") ]
 fn seek_or_next<T>(
     attempt: Result<Option<T>>,
     next: impl FnOnce() -> Result<Option<T>>,
@@ -948,3 +953,5 @@ mod tests {
         assert_eq!(cache.bytes, 24 * 16);
     }
 }
+
+use telemetry::ThreadBuilderExt as _;

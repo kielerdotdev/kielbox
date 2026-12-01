@@ -260,7 +260,7 @@ impl Actor {
         let latest = preview.clone();
         thread::Builder::new()
             .name("image-editor".into())
-            .spawn(move || {
+            .spawn_traced(move || {
                 render_pool.install(|| {
                     let result = (|| -> Result<()> {
                         let mut session = match source {
@@ -1951,3 +1951,5 @@ mod tests {
         assert!(queue.ui_waker.lock().unwrap().is_none(), "Closed actor retained its UI consumer");
     }
 }
+
+use telemetry::ThreadBuilderExt as _;

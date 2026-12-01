@@ -536,7 +536,7 @@ impl FrameSource for PortalSource {
         self.worker = Some(
             std::thread::Builder::new()
                 .name("ssx-pipewire".into())
-                .spawn(move || {
+                .spawn_traced(move || {
                     let job = PwJob { fd, node_id, fps, clock, shared: sh2, mailbox: mb2 };
                     run_pipewire(job, quit_rx, &ready_tx);
                 })
@@ -606,3 +606,5 @@ impl Drop for PortalSource {
         self.stop();
     }
 }
+
+use telemetry::ThreadBuilderExt as _;

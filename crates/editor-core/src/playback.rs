@@ -317,6 +317,7 @@ impl PlaybackSession {
     }
     /// Explicit opt-in; unsupported video uses the existing CPU composition path.
     #[cfg(windows)]
+    #[tracing::instrument(skip_all, name = "editor-core.new_with_gpu") ]
     pub fn new_with_gpu(
         project: Project,
         start: u64,
@@ -394,7 +395,7 @@ impl PlaybackSession {
             .push(
                 thread::Builder::new()
                     .name("rcr-play-video".into())
-                    .spawn(move || {
+                    .spawn_traced(move || {
                         state.startup.mark(&state.startup.worker);
                         match decode_selected_video(&video_project, start, size, &state) {
                             Err(e) if !state.cancel.load(Ordering::Acquire) => {
@@ -413,7 +414,7 @@ impl PlaybackSession {
             result.workers.push(
                 thread::Builder::new()
                     .name("rcr-play-audio-decode".into())
-                    .spawn(move || {
+                    .spawn_traced(move || {
                         match decode_audio(&project, start, id, &buffer, &state) {
                             Err(e) if !state.cancel.load(Ordering::Acquire) => {
                                 let _ = state.errors.send(format!("{e:#}"));
@@ -431,7 +432,7 @@ impl PlaybackSession {
             result.workers.push(
                 thread::Builder::new()
                     .name("rcr-play-audio-output".into())
-                    .spawn(move || match render_audio(&state, samples, output) {
+                    .spawn_traced(move || match render_audio(&state, samples, output) {
                         Err(e) if !state.cancel.load(Ordering::Acquire) => {
                             let _ = state.errors.send(format!("{e:#}"));
                             state.audio_failed();
@@ -798,6 +799,7 @@ impl Drop for VideoDecoder {
         let _ = self.child.finish(true);
     }
 }
+#[tracing::instrument(skip_all, name = "editor-core.open_video") ]
 fn open_video(
     project: &Project,
     start: u64,
@@ -1460,3 +1462,5 @@ mod tests {
         assert_eq!(due_frame(&mut queue, 12).0.unwrap().frame, 12);
     }
 }
+
+use telemetry::ThreadBuilderExt as _;

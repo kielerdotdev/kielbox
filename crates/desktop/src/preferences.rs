@@ -111,6 +111,8 @@ pub struct Preferences {
     /// Address of Kielbox Cloud; empty = off. The service token is never stored here: it lives
     /// in the OS credential store.
     pub cloud_url: String,
+    /// Optional OTLP/HTTP collector; empty disables export. Applied on restart.
+    pub otel_url: String,
     /// Upload new captures automatically. Existing files are never uploaded in bulk.
     pub cloud_auto_upload: bool,
     /// Days a new share link stays valid; 0 = never expires.
@@ -166,6 +168,7 @@ impl Default for Preferences {
             close_to_tray: true,
             hotkeys: default_hotkeys(),
             cloud_url: String::new(),
+            otel_url: String::new(),
             cloud_auto_upload: false,
             cloud_share_days: 7,
         }
@@ -218,9 +221,11 @@ impl Preferences {
         let _ = preference_writer(&p);
         p
     }
+    #[tracing::instrument(skip_all, name = "desktop.save") ]
     pub fn save(&self) -> anyhow::Result<()> {
         preference_writer(self)?.save_barrier(self).map_err(anyhow::Error::msg)
     }
+    #[tracing::instrument(skip_all, name = "desktop.save_to") ]
     pub(crate) fn save_to(&self, path: &Path) -> anyhow::Result<()> {
         atomic_write(path, |temp| {
             serde_json::to_writer_pretty(SettingsWriter { inner: temp, written: 0 }, self)?;
@@ -387,6 +392,7 @@ mod tests {
         let p: Preferences = serde_json::from_str(r#"{"height":1080,"fps":30}"#).unwrap();
         assert_eq!(p.height, 1080);
         assert!(p.cloud_url.is_empty());
+        assert!(p.otel_url.is_empty());
         assert!(!p.cloud_auto_upload);
         assert_eq!(p.cloud_share_days, 7);
     }
@@ -397,11 +403,13 @@ mod tests {
         let path = dir.path().join("preferences.json");
         let mut p = Preferences::default();
         p.cloud_url = "https://cloud.example.com".into();
+        p.otel_url = "http://localhost:4318".into();
         p.cloud_auto_upload = true;
         p.cloud_share_days = 0;
         p.save_to(&path).unwrap();
         let loaded: Preferences = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(loaded.cloud_url, "https://cloud.example.com");
+        assert_eq!(loaded.otel_url, "http://localhost:4318");
         assert!(loaded.cloud_auto_upload);
         assert_eq!(loaded.cloud_share_days, 0);
         let text = std::fs::read_to_string(&path).unwrap();

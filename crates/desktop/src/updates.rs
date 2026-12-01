@@ -818,7 +818,7 @@ impl Updates {
         let (sender, receiver) = mpsc::sync_channel(1);
         match std::thread::Builder::new()
             .name("kielbox-updates".into())
-            .spawn(move || {
+            .spawn_traced(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation))
                     .unwrap_or_else(|_| {
                         WorkResult::Failed(
@@ -1280,3 +1280,5 @@ fn normalized_windows_path(path: &Path) -> String {
 #[cfg(test)]
 #[path = "updates_tests.rs"]
 mod tests;
+
+use telemetry::ThreadBuilderExt as _;

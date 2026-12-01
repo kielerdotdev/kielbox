@@ -1,3 +1,5 @@
+import { trace } from '@opentelemetry/api'
+import { tracedLog } from './telemetry'
 import { Hono, type Context } from 'hono'
 import { ZodError, type ZodType } from 'zod'
 import type { RequestContext } from './context'
@@ -67,6 +69,8 @@ export function createApi() {
       }
     }
     await next()
+    // The registered route contains placeholders, never file IDs or signed query strings.
+    trace.getActiveSpan()?.setAttribute('http.route', c.req.routePath)
     // Responses of the authenticated API are never cacheable by shared caches.
     if (!c.res.headers.has('cache-control')) c.res.headers.set('cache-control', 'private, no-store')
     c.res.headers.set('x-content-type-options', 'nosniff')
@@ -80,7 +84,7 @@ export function createApi() {
       return errorResponse('invalid_request', `${where}${first?.message ?? 'invalid request'}`)
     }
     // Never echo internals; log only the error name.
-    console.error('unhandled api error', err instanceof Error ? err.name : typeof err)
+    tracedLog('error', 'unhandled api error', { kind: err instanceof Error ? err.name : typeof err })
     return errorResponse('internal', 'internal error')
   })
   api.notFound(() => errorResponse('not_found', 'not found'))

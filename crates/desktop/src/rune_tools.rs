@@ -56,6 +56,7 @@ impl Default for State {
     }
 }
 impl State {
+    #[tracing::instrument(skip_all, name = "desktop.run") ]
     fn run(&mut self, wake: rune::Waker) {
         self.run_frame(wake, None);
     }
@@ -105,7 +106,7 @@ impl State {
         let (tx, rx) = mpsc::sync_channel(1);
         match std::thread::Builder::new()
             .name("kielbox-utility".into())
-            .spawn(move || {
+            .spawn_traced(move || {
                 let result = util::with_pool(|| util::run_with_frame(request, frame, &cancel))
                     .and_then(|v| v)
                     .map_err(|e| format!("{e:#}"));
@@ -141,7 +142,7 @@ impl State {
         let (tx, rx) = mpsc::sync_channel(1);
         match std::thread::Builder::new()
             .name("utility-save".into())
-            .spawn(move || {
+            .spawn_traced(move || {
                 let result = (|| {
                     if let Some(frame) = &output.image {
                         util::save_image(&path, frame)?;
@@ -228,7 +229,7 @@ impl State {
             let (tx, rx) = mpsc::sync_channel(1);
             match std::thread::Builder::new()
                 .name("utility-region".into())
-                .spawn(move || {
+                .spawn_traced(move || {
                     let result = (|| -> Result<util::Output, String> {
                         let capturer = toolkit::services::ScreenCapturer::detect(
                             None,
@@ -372,7 +373,7 @@ impl Disk {
         let (tx, rx) = mpsc::sync_channel(1);
         match std::thread::Builder::new()
             .name("kielbox-disk-scan".into())
-            .spawn(move || {
+            .spawn_traced(move || {
                 let result = disk::disk_usage::scan(path, &cancel, |p| {
                     *progress.lock().unwrap() = Some(p);
                     wake();
@@ -1528,6 +1529,7 @@ pub fn disk_view(s: &AppState) -> El {
 }
 
 #[cfg(windows)]
+#[tracing::instrument(skip_all, name = "desktop.screenshot") ]
 pub fn screenshot(s: &mut AppState, target: toolkit::core::workflow::CaptureTarget) {
     use toolkit::core::workflow::CaptureTarget;
     let folder = s.preferences.folder.clone();
@@ -1578,6 +1580,8 @@ pub fn screenshot(s: &mut AppState, target: toolkit::core::workflow::CaptureTarg
         save_screenshot(&folder, &frame).map(|_| JobResult::Saved)
     });
 }
+
+#[tracing::instrument(skip_all, name = "desktop.save_screenshot") ]
 
 fn save_screenshot(
     folder: &std::path::Path,
@@ -1645,3 +1649,5 @@ mod utility_form_tests {
         assert_eq!(bytes(0), "0 B");
     }
 }
+
+use telemetry::ThreadBuilderExt as _;

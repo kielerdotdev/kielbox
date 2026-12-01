@@ -838,6 +838,7 @@ fn prepare_audio(
 }
 
 /// Blocks its worker, never the UI thread. Partial output is never published.
+#[tracing::instrument(skip_all, err, name = "editor-core.export")]
 pub fn export(
     project: &Project,
     options: &ExportOptions,
@@ -975,7 +976,7 @@ pub fn export(
         let failed = reader_failed.clone();
         let reader = thread::Builder::new()
             .name("rcr-export-progress".into())
-            .spawn(move || {
+            .spawn_traced(move || {
                 let result = (|| -> Result<()> {
                     for line in BufReader::new(stdout).lines() {
                         let line = line?;
@@ -1078,7 +1079,7 @@ impl PreviewJob {
         let worker_done = done.clone();
         thread::Builder::new()
             .name("rcr-editor-preview".into())
-            .spawn(move || {
+            .spawn_traced(move || {
                 let run = || -> Result<()> {
                     let (width, height) = size;
                     let fps = if play {
@@ -1237,7 +1238,7 @@ impl AudioPreviewJob {
         let worker_done = done.clone();
         thread::Builder::new()
             .name("rcr-editor-audio".into())
-            .spawn(move || {
+            .spawn_traced(move || {
                 let run = || -> Result<()> {
                     if !project.tracks.iter().any(|t| t.kind == TrackKind::Audio && !t.muted) {
                         return Ok(());
@@ -1503,3 +1504,5 @@ mod tests {
         assert!(expr.contains("0.500000000"));
     }
 }
+
+use telemetry::ThreadBuilderExt as _;

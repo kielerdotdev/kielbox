@@ -13,6 +13,7 @@ export default defineConfig(async () => {
           r2Buckets: ['BUCKET'],
           bindings: {
             TEST_MIGRATIONS: migrations,
+            MAPLE_E2E_ENDPOINT: process.env.KIELBOX_MAPLE_ENDPOINT ?? "",
             ENVIRONMENT: 'test',
             APP_HOST: 'localhost',
             SHARE_HOST: '127.0.0.1',

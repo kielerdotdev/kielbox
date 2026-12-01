@@ -103,6 +103,7 @@ pub struct State {
     pub settings_tab: usize,
     pub palette: Option<crate::rune_palette::Palette>,
     pub preferences: Preferences,
+    pub otel_url: TextEdit,
     pub notice: String,
     notice_kind: NoticeKind,
     notice_explicit: String,
@@ -163,6 +164,7 @@ impl State {
             library_width: 0.0,
             settings_tab: 0,
             palette: None,
+            otel_url: TextEdit::new(&preferences.otel_url),
             preferences,
             notice: String::new(),
             notice_kind: NoticeKind::Error,
@@ -309,7 +311,7 @@ impl State {
         let wake = self.wake.clone();
         match std::thread::Builder::new()
             .name("kielbox-file-job".into())
-            .spawn(move || {
+            .spawn_traced(move || {
                 let _ = tx.send(work());
                 wake();
             }) {
@@ -463,6 +465,7 @@ impl State {
         );
     }
 }
+#[tracing::instrument(skip_all, name = "app.setup")]
 pub fn setup(s: &mut State, wake: rune::Waker) {
     s.wake = wake;
     if s.headless {
@@ -605,6 +608,8 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
             .map(|h| h.events.try_iter().collect())
             .unwrap_or_default();
         for event in events {
+            let span = tracing::info_span!(parent: None, "desktop.command");
+            let _entered = span.enter();
             changed = true;
             use crate::hotkeys::Event;
             match event {
@@ -637,6 +642,8 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
             .map(|t| t.events.try_iter().collect())
             .unwrap_or_default();
         for event in events {
+            let span = tracing::info_span!(parent: None, "desktop.command");
+            let _entered = span.enter();
             changed = true;
             match event.as_str() {
                 "quit" => s.request_quit(tx),
@@ -689,6 +696,7 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     }
     changed
 }
+#[tracing::instrument(skip_all, parent = None, name = "ui.keyboard")]
 pub fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     #[cfg(windows)]
     if let Some(row) = s.binding_row {
@@ -1974,6 +1982,29 @@ fn settings_app(s: &State) -> El {
             ),
             true,
         ));
+    section = section
+        .child(el().h(36.0))
+        .child(settings_header("Performance tracing", None))
+        .child(col().w_full().gap(10.0).py(12.0)
+            .child(theme::t1("OTEL collector URL"))
+            .child(theme::small("Optional. Leave blank to disable. Sends operation timings and diagnostic events to your collector.").max_w(560.0))
+            .child(theme::small("Save and restart Kielbox to apply changes."))
+            .child(
+            col().gap(8.0).w(320.0)
+                .child(theme::field_shell(None, theme::input(
+                    "otel-url", "OTEL collector URL", &s.otel_url, |s| &mut s.otel_url)))
+                .child(Btn::new("otel-save", "Save tracing settings").on(|s, _| {
+                    let url = s.otel_url.text.trim().to_owned();
+                    if let Err(message) = telemetry::endpoint(&url) {
+                        s.notify(NoticeKind::Error, message);
+                        return;
+                    }
+                    s.preferences.otel_url = url;
+                    if s.save_preferences() {
+                        s.notify(NoticeKind::Success, "Tracing settings saved. Restart Kielbox to apply.");
+                    }
+                }).build())
+            ));
     #[cfg(windows)]
     if let Some(updates) = &s.updates {
         let status = match updates.status() {
@@ -2154,6 +2185,24 @@ mod rune_tests {
         assert_eq!(rt.state.search.text, "日本語 clip");
     }
     #[test]
+    fn tracing_settings_validate_and_can_be_cleared_without_enabling_export() {
+        let mut rt = runtime();
+        rt.state.page = Page::Settings;
+        rt.state.settings_tab = 4;
+        rt.frame(0.0);
+        assert!(rt.find("otel-url").is_some());
+        rt.state.otel_url.text = "https://user:secret@collector".into();
+        click(&mut rt, "otel-save");
+        assert!(rt.state.preferences.otel_url.is_empty());
+        rt.state.otel_url.text = "http://localhost:4318".into();
+        click(&mut rt, "otel-save");
+        assert_eq!(rt.state.preferences.otel_url, "http://localhost:4318");
+        rt.state.otel_url.text.clear();
+        click(&mut rt, "otel-save");
+        assert!(rt.state.preferences.otel_url.is_empty());
+    }
+
+    #[test]
     fn settings_changes_do_not_write_user_preferences_in_headless_mode() {
         let mut rt = runtime();
         click(&mut rt, "nav-settings");
@@ -2225,3 +2274,5 @@ mod rune_tests {
         assert_eq!(state.notice_queue.len(), 1);
     }
 }
+
+use telemetry::ThreadBuilderExt as _;

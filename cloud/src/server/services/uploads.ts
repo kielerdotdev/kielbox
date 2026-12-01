@@ -1,3 +1,4 @@
+import { tracedLog } from '../telemetry'
 import type { Identity } from '../auth/access'
 import { cleanUpload } from '../cleanup'
 import type { Services } from '../context'
@@ -100,10 +101,10 @@ export async function createUpload(svc: Services, who: Identity, input: CreateUp
     try {
       await cleanUpload(svc, id, null, uploadId)
     } catch {
-      console.error('create upload cleanup deferred', id)
+      tracedLog('error', 'create upload cleanup deferred')
     }
     if (e instanceof HttpError) throw e
-    console.error('create upload failed', id, e instanceof StorageError ? e.code : 'error')
+    tracedLog('error', 'create upload failed', { code: e instanceof StorageError ? e.code : 'error' })
     throw new HttpError('internal', 'could not start the upload')
   }
 }
@@ -169,7 +170,7 @@ export async function completeUpload(
       // the head() check below decides.
       if (!(await svc.bucket.head(row.object_key))) {
         await completionRow(svc, id)
-        console.error('complete multipart failed', id, e instanceof StorageError ? e.code : 'error')
+        tracedLog('error', 'complete multipart failed', { code: e instanceof StorageError ? e.code : 'error' })
         throw new HttpError('upload_incomplete', 'the storage service rejected the uploaded parts')
       }
     }

@@ -85,6 +85,7 @@ impl State {
             Err(error) => self.preview_error = Some(format!("{error:#}")),
         }
     }
+    #[tracing::instrument(skip_all, name = "capture.toggle", fields(recording = recording, fps = prefs.fps, height = prefs.height, bitrate = prefs.bitrate))]
     pub fn toggle(
         &mut self,
         recording: bool,
@@ -145,7 +146,7 @@ impl State {
         let fail = tx.clone();
         match std::thread::Builder::new()
             .name("kielbox-native-capture".into())
-            .spawn(move || {
+            .spawn_traced(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     pipeline::run_controlled(options, worker_stop, Some(tx), Some(rx))
                 }));
@@ -177,6 +178,7 @@ impl State {
             Err(e) => *notice = e.to_string(),
         }
     }
+    #[tracing::instrument(skip_all, name = "desktop.save_replay") ]
     pub fn save_replay(&mut self, prefs: &Preferences, notice: &mut String) {
         if !self.active || self.stopping {
             *notice = "Start instant replay before saving a clip.".into();
@@ -192,6 +194,7 @@ impl State {
             _ => *notice = "Replay is busy. Try again after the current save finishes.".into(),
         }
     }
+    #[tracing::instrument(skip_all, name = "desktop.quick") ]
     pub fn quick(&mut self, prefs: &Preferences, notice: &mut String) {
         if let Some(worker) = &self.quick {
             worker.stop();
@@ -226,7 +229,7 @@ impl State {
             return;
         }
         let (tx, rx) = mpsc::channel();
-        match std::thread::Builder::new().name("capture-source-list".into()).spawn(move || {
+        match std::thread::Builder::new().name("capture-source-list".into()).spawn_traced(move || {
             let result = (|| {
                 use windows_capture::audio_endpoint::{enumerate_audio_endpoints, AudioEndpointKind};
                 let displays = windows_capture::display::enumerate()?;
@@ -249,6 +252,7 @@ impl State {
     pub fn quick_tray_state(&self) -> QuickState {
         self.quick_state
     }
+    #[tracing::instrument(skip_all, name = "desktop.pause_quick") ]
     pub fn pause_quick(&mut self) {
         if self.quick_state.can_pause() {
             self.quick_state = if self.quick_state == QuickState::Paused {
@@ -991,3 +995,5 @@ mod tests {
         assert!(matches!(state.status().0, ui::Status::Recording));
     }
 }
+
+use telemetry::ThreadBuilderExt as _;

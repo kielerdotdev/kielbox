@@ -429,6 +429,7 @@ impl RecordingSession {
 
     /// Like [`start`](Self::start) but with an explicit encoder factory (tests inject slow
     /// or failing encoders here).
+    #[tracing::instrument(skip_all, name = "recording-tools.start_with") ]
     pub fn start_with(
         cfg: RecordConfig,
         mut source: Box<dyn FrameSource>,
@@ -496,7 +497,7 @@ impl RecordingSession {
             };
             std::thread::Builder::new()
                 .name("ssx-encode".into())
-                .spawn(move || encoder_thread(ctx, factory, &ready_tx))
+                .spawn_traced(move || encoder_thread(ctx, factory, &ready_tx))
                 .map_err(|e| {
                     RecordError::Internal(format!("cannot start the encoder thread: {e}"))
                 })?
@@ -537,7 +538,7 @@ impl RecordingSession {
             };
             std::thread::Builder::new()
                 .name("ssx-convert".into())
-                .spawn(move || convert_thread(&sh, &q1, &q2, ccfg))
+                .spawn_traced(move || convert_thread(&sh, &q1, &q2, ccfg))
                 .map_err(|e| {
                     RecordError::Internal(format!("cannot start the convert thread: {e}"))
                 })?
@@ -554,7 +555,7 @@ impl RecordingSession {
             Some(
                 std::thread::Builder::new()
                     .name("ssx-audio".into())
-                    .spawn(move || audio_thread(&sh, &qa, audio_started, format, stall))
+                    .spawn_traced(move || audio_thread(&sh, &qa, audio_started, format, stall))
                     .map_err(|e| {
                         RecordError::Internal(format!("cannot start the audio thread: {e}"))
                     })?,
@@ -572,7 +573,7 @@ impl RecordingSession {
             };
             std::thread::Builder::new()
                 .name("screenshot".into())
-                .spawn(move || capture_thread(ctx, source))
+                .spawn_traced(move || capture_thread(ctx, source))
                 .map_err(|e| {
                     RecordError::Internal(format!("cannot start the capture thread: {e}"))
                 })?
@@ -701,6 +702,7 @@ impl RecordingSession {
     ///
     /// Errors: [`RecordError::Empty`] if no frame was captured (the file is deleted), or
     /// the encoder's error if it failed (the partial file is deleted).
+    #[tracing::instrument(skip_all, name = "recording-tools.stop") ]
     pub fn stop(mut self) -> Result<Recording> {
         self.done = true;
         let now = self.shared.clock.now();
@@ -814,6 +816,7 @@ fn emit(
     c.surplus_dropped.store(pacer.stats().surplus_dropped, Ordering::Relaxed);
 }
 
+#[tracing::instrument(skip_all, name = "recording-tools.capture_thread") ]
 fn capture_thread(ctx: CaptureCtx, mut source: Box<dyn FrameSource>) {
     let sh = &ctx.shared;
     let fps = ctx.fps;
@@ -906,6 +909,7 @@ fn capture_thread(ctx: CaptureCtx, mut source: Box<dyn FrameSource>) {
 
 // ---- convert stage --------------------------------------------------------------------
 
+#[tracing::instrument(skip_all, name = "recording-tools.convert_thread") ]
 fn convert_thread(
     sh: &Arc<Shared>,
     q1: &Queue<ConvItem>,
@@ -985,6 +989,7 @@ fn enqueue_audio(sh: &Shared, qa: &Queue<Vec<f32>>, samples: &[f32], channels: u
     true
 }
 
+#[tracing::instrument(skip_all, name = "recording-tools.audio_thread") ]
 fn audio_thread(
     sh: &Arc<Shared>,
     qa: &Queue<Vec<f32>>,
@@ -1044,6 +1049,7 @@ struct EncoderCtx {
     fps: Fps,
 }
 
+#[tracing::instrument(skip_all, name = "recording-tools.encoder_thread") ]
 fn encoder_thread(
     ctx: EncoderCtx,
     factory: EncoderFactory,
@@ -1242,3 +1248,5 @@ mod tests {
         assert!(RecordConfig::new("a.mp4").validate().is_ok());
     }
 }
+
+use telemetry::ThreadBuilderExt as _;

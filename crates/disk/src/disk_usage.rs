@@ -128,6 +128,7 @@ fn skip_metadata(metadata: &Metadata) -> bool {
 ///
 /// This portable traversal never intentionally follows links. As with ordinary
 /// filesystem tools, concurrent changes can produce an incomplete snapshot.
+#[tracing::instrument(skip_all, name = "disk.scan") ]
 pub fn scan(
     root: impl AsRef<Path>,
     cancel: &CancelToken,
@@ -160,6 +161,7 @@ pub fn scan(
 }
 
 /// Directory-only mode is also useful for measuring the fallback independently.
+#[tracing::instrument(skip_all, name = "disk.scan_directories") ]
 pub fn scan_directories(
     root: impl AsRef<Path>,
     cancel: &CancelToken,

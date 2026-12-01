@@ -3,6 +3,8 @@
 export type Environment = 'production' | 'dev' | 'test'
 
 export interface AppEnv {
+  /** Optional OTLP/HTTP collector; unset disables export. */
+  OTEL_URL?: string
   BUCKET: R2Bucket
   DB: D1Database
   ASSETS: Fetcher

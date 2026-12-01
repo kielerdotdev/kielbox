@@ -127,6 +127,7 @@ impl CloudClient {
 
     /// `GET /api/me`: who the credentials belong to and the server limits. This is the
     /// "test connection" call.
+    #[tracing::instrument(skip_all, name = "cloud.me") ]
     pub async fn me(&self) -> Result<Me, CloudError> {
         self.json(Method::GET, "api/me", None::<&()>, None).await
     }
@@ -137,6 +138,7 @@ impl CloudClient {
     /// parts, smaller ones as one `PUT`. `progress` receives monotonic `(sent, total)`
     /// counts over the whole file, also across retries. On failure or cancellation a
     /// best-effort `DELETE /api/uploads/:id` (at most 10 s) removes the half-finished item.
+    #[tracing::instrument(skip_all, name = "cloud.upload") ]
     pub async fn upload(
         &self,
         new: NewUpload,
@@ -191,6 +193,7 @@ impl CloudClient {
     }
 
     /// `GET /api/items`: one page of items, newest first.
+    #[tracing::instrument(skip_all, name = "cloud.list") ]
     pub async fn list(&self, query: &ListQuery) -> Result<Page, CloudError> {
         let mut pairs: Vec<(&str, String)> = Vec::new();
         if let Some(l) = query.limit {
@@ -219,6 +222,7 @@ impl CloudClient {
 
     /// `POST /api/items/:id/shares`: create a public link. `None` means it never expires.
     /// The returned [`Share::url`] is the only time the server reveals the link.
+    #[tracing::instrument(skip_all, name = "cloud.create_share") ]
     pub async fn create_share(
         &self,
         item_id: &str,
@@ -235,6 +239,7 @@ impl CloudClient {
     }
 
     /// `DELETE /api/shares/:id`: the link stops working immediately.
+    #[tracing::instrument(skip_all, name = "cloud.revoke_share") ]
     pub async fn revoke_share(&self, share_id: &str) -> Result<(), CloudError> {
         let url = self.endpoint(&format!("api/shares/{}", seg(share_id)))?;
         self.send_api(Method::DELETE, url, None, None)
@@ -243,6 +248,7 @@ impl CloudClient {
     }
 
     /// `DELETE /api/items/:id`: removes the media, thumbnail and its shares.
+    #[tracing::instrument(skip_all, name = "cloud.delete_item") ]
     pub async fn delete_item(&self, item_id: &str) -> Result<(), CloudError> {
         let url = self.endpoint(&format!("api/items/{}", seg(item_id)))?;
         self.send_api(Method::DELETE, url, None, None)
@@ -642,6 +648,7 @@ impl CloudClient {
 
     /// One API call with credentials attached. Only ever called with URLs built from
     /// `self.base`, so the service token cannot reach another origin.
+    #[tracing::instrument(skip_all, name = "cloud.send_api", fields(otel.kind = "client", http.request.method = %method, http.response.status_code = tracing::field::Empty, otel.status_code = tracing::field::Empty))]
     async fn send_api(
         &self,
         method: Method,
@@ -660,6 +667,9 @@ impl CloudClient {
         req = req
             .header("cf-access-client-id", id)
             .header("cf-access-client-secret", secret);
+        if let Some(parent) = telemetry::traceparent() {
+            req = req.header("traceparent", parent);
+        }
         for (k, v) in &self.extra_headers {
             req = req.header(k, v);
         }
@@ -668,6 +678,8 @@ impl CloudClient {
         }
         let mut resp = race(cancel, req.send()).await?;
         let status = resp.status();
+        tracing::Span::current().record("http.response.status_code", status.as_u16());
+        if !status.is_success() { tracing::Span::current().record("otel.status_code", "ERROR"); }
         if status.is_redirection() {
             return Err(CloudError::Auth {
                 message: "Cloudflare Access redirected to its login page: the service token was \

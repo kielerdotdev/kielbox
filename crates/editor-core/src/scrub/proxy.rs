@@ -651,7 +651,7 @@ impl Proxy {
             let encoder_lease = traced_encoder.as_ref().unwrap().clone();
             match thread::Builder::new()
                 .name("rcr-seek-encoder-stderr".into())
-                .spawn(move || {
+                .spawn_traced(move || {
                     read_stderr_tail(pipe, &tail);
                     drop(encoder_lease);
                 })
@@ -1069,3 +1069,5 @@ mod tests {
         assert_eq!(fs::read(cache.marker()).unwrap(), marker);
     }
 }
+
+use telemetry::ThreadBuilderExt as _;

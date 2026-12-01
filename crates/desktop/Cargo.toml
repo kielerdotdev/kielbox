@@ -5,6 +5,8 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 
 [dependencies]
+tracing.workspace = true
+telemetry = { path = "../telemetry" }
 anyhow.workspace = true
 async-channel = "2"
 serde_json.workspace = true

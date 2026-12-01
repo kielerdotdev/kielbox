@@ -103,7 +103,7 @@ impl GifEncoder {
         .map_err(|e| RecordError::encoder(NAME, e.to_string()))?;
         let handle = std::thread::Builder::new()
             .name("ssx-gifski-writer".into())
-            .spawn(move || {
+            .spawn_traced(move || {
                 let mut progress = gifski::progress::NoProgress {};
                 writer.write(sink, &mut progress).map_err(|e| e.to_string())
             })
@@ -260,3 +260,5 @@ impl Encoder for GifEncoder {
         let _ = std::fs::remove_file(&self.path);
     }
 }
+
+use telemetry::ThreadBuilderExt as _;

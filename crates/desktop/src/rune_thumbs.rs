@@ -71,14 +71,14 @@ impl Thumbs {
         let shared = queue.clone();
         let worker = std::thread::Builder::new()
             .name("kielbox-thumbnails".into())
-            .spawn(move || work(shared, tx, wake));
+            .spawn_traced(move || work(shared, tx, wake));
         match worker {
             Ok(worker) => {
                 self.worker = Some(worker);
                 self.queue = Some(queue);
                 self.results = Some(rx);
             }
-            Err(e) => eprintln!("Library thumbnails unavailable: {e}"),
+            Err(e) => tracing::error!("Library thumbnails unavailable: {e}"),
         }
     }
 
@@ -338,3 +338,5 @@ mod tests {
         assert!(queue.0.lock().unwrap().paths.is_empty());
     }
 }
+
+use telemetry::ThreadBuilderExt as _;

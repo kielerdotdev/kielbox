@@ -68,6 +68,7 @@ gpu = ["dep:image-gpu"]
 portal = ["dep:ashpd", "dep:pipewire", "dep:async-io", "dep:directories"]
 
 [dependencies]
+telemetry = { path = "../telemetry" }
 image-types.workspace = true
 screenshot.workspace = true
 hdr.workspace = true
