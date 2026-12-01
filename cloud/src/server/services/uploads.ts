@@ -99,7 +99,7 @@ export async function createUpload(svc: Services, who: Identity, input: CreateUp
   } catch (e) {
     // Keep the storage ID recoverable even if recording it was the failed write.
     try {
-      await cleanUpload(svc, id, null, uploadId)
+      await cleanUpload(svc, id, null, uploadId ? { key: objectKey, id: uploadId } : null)
     } catch {
       tracedLog('error', 'create upload cleanup deferred')
     }

@@ -6,18 +6,32 @@ import { StorageError } from './storage/signer'
 const STALE_MS = 24 * 60 * 60 * 1000
 const BATCH = 200
 
-export async function cleanUpload(
-  svc: Services, id: string, cutoff: number | null = null, uploadId: string | null = null,
-): Promise<boolean> {
-  const row = await items.claimUploadCleanup(svc.db, id, cutoff, uploadId)
-  if (!row) return false
-  if (row.upload_id) {
-    try {
-      await svc.signer.abortMultipart(row.object_key, row.upload_id)
-    } catch (error) {
-      if (!(error instanceof StorageError) || error.code !== 'NoSuchUpload') throw error
-    }
+async function abortMultipart(svc: Services, key: string, id: string): Promise<void> {
+  try {
+    await svc.signer.abortMultipart(key, id)
+  } catch (error) {
+    if (!(error instanceof StorageError) || error.code !== 'NoSuchUpload') throw error
   }
+}
+
+export async function cleanUpload(
+  svc: Services, id: string, cutoff: number | null = null,
+  created: { key: string; id: string } | null = null,
+): Promise<boolean> {
+  let row: items.ItemRow | null
+  try {
+    row = await items.claimUploadCleanup(svc.db, id, cutoff, created?.id ?? null)
+  } catch (error) {
+    // Creation has not returned signed URLs. If D1 cannot record the new ID, R2
+    // can still abort it directly while we have the ID in hand.
+    if (created) await abortMultipart(svc, created.key, created.id)
+    throw error
+  }
+  if (!row) {
+    if (created) await abortMultipart(svc, created.key, created.id)
+    return false
+  }
+  if (row.upload_id) await abortMultipart(svc, row.object_key, row.upload_id)
   await svc.bucket.delete([row.object_key, row.thumb_key ?? `u/${row.id}/thumb.jpg`])
   await items.deleteItemAndShares(svc.db, row.id)
   return true

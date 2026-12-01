@@ -143,3 +143,29 @@ it.each(['upload ID write', 'thumbnail signing'] as const)('retries cleanup afte
   expect(await svc.bucket.head(row.object_key)).toMatchObject({ size: input.size })
   expect(await getItem(svc.db, id)).toMatchObject({ status: 'ready' })
 })
+
+it('aborts a new multipart directly if D1 cannot record its ID or claim cleanup', async () => {
+  const svc = buildServices(baseEnv, new URL(APP))
+  const open = new Set<string>()
+  const signer = override(svc.signer, {
+    async createMultipart() {
+      open.add('unrecorded')
+      return 'unrecorded'
+    },
+    async abortMultipart(_key, uploadId) {
+      expect(open.delete(uploadId)).toBe(true)
+    },
+  })
+  const db = override(svc.db, {
+    prepare(sql) {
+      if (sql.includes('UPDATE items')) throw new Error('D1 unavailable after multipart creation')
+      return svc.db.prepare(sql)
+    },
+  })
+  await expect(createUpload({ ...svc, db, signer }, who, { ...input, size: 12 * MIB }))
+    .rejects.toMatchObject({ status: 500 })
+  expect(open.size).toBe(0)
+  await expect(runCleanup({ ...svc, signer, now: () => svc.now() + 2 * day }))
+    .resolves.toEqual({ removed: 1, failed: 0 })
+  expect((await svc.db.prepare('SELECT id FROM items').all()).results).toEqual([])
+})
