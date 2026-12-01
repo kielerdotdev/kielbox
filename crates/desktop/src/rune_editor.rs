@@ -11,7 +11,10 @@ use rune::{El, Key, KeyEvent, NativeSurface, SurfaceFit, TextStyle, col, el, row
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex, atomic::Ordering, mpsc},
+    time::{Duration, Instant},
 };
+const PLAYBACK_IDLE_DELAY: Duration = Duration::from_millis(150);
+
 enum Loaded {
     Video(Editor, ScrubSession),
     Image(crate::rune_annotation::Annotation),
@@ -27,6 +30,8 @@ pub struct State {
     loading: Option<mpsc::Receiver<Result<Opened, String>>>,
     scrub: Option<ScrubSession>,
     playback: Option<PlaybackSession>,
+    playing: bool,
+    prepare_playback_at: Option<Instant>,
     surface: NativeSurface,
     pub position: u64,
     selected: Option<core::Id>,
@@ -120,6 +125,7 @@ impl State {
         self.save = None;
         self.path = None;
         self.selected = None;
+        self.trim = None;
         self.annotation = None;
         if let Err(e) = std::thread::Builder::new()
             .name("kielbox-open-media".into())
@@ -176,17 +182,19 @@ impl State {
         self.split();
     }
     /// Wait for the preview to show the current position, for scripted fixtures.
-    pub(crate) fn settle(&mut self, timeout: std::time::Duration) {
-        let (seen, start) = (self.frames, std::time::Instant::now());
+    pub(crate) fn settle(&mut self, timeout: Duration) {
+        let (seen, start) = (self.frames, Instant::now());
         while self.frames == seen && start.elapsed() < timeout {
             self.poll();
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
     pub fn playing(&self) -> bool {
-        self.playback.is_some()
+        self.playing
     }
     fn stop(&mut self) {
+        self.playing = false;
+        self.prepare_playback_at = None;
         if let Some(p) = self.playback.take() {
             p.stop();
         }
@@ -200,26 +208,38 @@ impl State {
         if let Some(s) = &self.scrub {
             s.request_exact(self.position);
         }
+        self.prepare_playback_at = Some(Instant::now() + PLAYBACK_IDLE_DELAY);
     }
     pub fn play(&mut self) {
-        if self.playback.is_some() {
-            self.stop();
-            return;
+        let requested = !self.playing;
+        if requested && self.playback.is_none() {
+            if let Err(error) = self.prepare_playback() {
+                self.message = format!("{error:#}");
+                return;
+            }
         }
-        if let Some(e) = &self.editor {
-            match PlaybackSession::new(
+        if let Some(p) = &self.playback {
+            self.playing = requested;
+            if requested {
+                p.play();
+            } else {
+                p.pause();
+            }
+        }
+    }
+    fn prepare_playback(&mut self) -> anyhow::Result<()> {
+        self.prepare_playback_at = None;
+        if let Some(e) = &self.editor
+            && e.project.duration() > 0
+        {
+            self.playback = Some(PlaybackSession::new(
                 e.project.clone(),
                 self.position,
                 (1280, 720),
                 PlaybackOutput::Device,
-            ) {
-                Ok(p) => {
-                    p.play();
-                    self.playback = Some(p);
-                }
-                Err(e) => self.message = format!("{e:#}"),
-            }
+            )?);
         }
+        Ok(())
     }
     pub fn execute(&mut self, edit: Edit) {
         self.stop();
@@ -232,6 +252,8 @@ impl State {
     }
     fn changed(&mut self) {
         if let Some(e) = &self.editor {
+            self.position = self.position.min(e.project.duration().saturating_sub(1));
+            self.prepare_playback_at = Some(Instant::now() + PLAYBACK_IDLE_DELAY);
             self.save_revision += 1;
             if let Some(save) = &self.save {
                 save.submit(self.save_revision, e.project.clone());
@@ -240,7 +262,7 @@ impl State {
                 if let Err(error) = scrub.replace_project(e.project.clone(), (1280, 720)) {
                     self.message = error.to_string();
                 }
-                scrub.request_exact(self.position.min(e.project.duration().saturating_sub(1)));
+                scrub.request_exact(self.position);
             }
         }
     }
@@ -277,8 +299,8 @@ impl State {
     fn trim_limits(&self, id: core::Id) -> Option<(i64, i64)> {
         let project = &self.editor.as_ref()?.project;
         let clip = core::pieces(project).into_iter().find(|c| c.id == id)?;
-        let fps = f64::from(project.fps);
-        let frames = |ns: u64| (ns as f64 / 1e9 * fps / clip.speed.max(1e-6)).floor() as i64;
+        let ns_per_frame = 1e9 / f64::from(project.fps) * clip.speed;
+        let frames = |ns: u64| (ns as f64 / ns_per_frame).floor() as i64;
         let (before, after) = match clip.content {
             core::Content::Media { asset, .. } => {
                 let total = project
@@ -286,15 +308,33 @@ impl State {
                     .iter()
                     .find(|a| a.id == asset)
                     .map_or(0, |a| a.duration_ns);
-                let used = (clip.duration as f64 / fps * clip.speed * 1e9) as u64;
+                // Edits round source offsets to nanoseconds, so allow that rounding on rewind.
+                let before = ((clip.source_in_ns as f64 + 0.5) / ns_per_frame).ceil() as i64 - 1;
                 (
-                    frames(clip.source_in_ns),
-                    frames(total.saturating_sub(clip.source_in_ns + used)),
+                    before,
+                    (frames(total) - before - clip.duration as i64).max(0),
                 )
             }
             core::Content::Title { .. } => (0, i64::from(u32::MAX)),
         };
         Some((clip.start as i64 - before, clip.end() as i64 + after))
+    }
+    fn strip_bounds(&self, duration: u64) -> (i64, i64) {
+        let source = self.selected().and_then(|id| {
+            let clip = self
+                .editor
+                .as_ref()?
+                .project
+                .clips
+                .iter()
+                .find(|c| c.id == id)?;
+            match clip.content {
+                core::Content::Media { .. } => self.trim_limits(id),
+                core::Content::Title { .. } => None,
+            }
+        });
+        let (start, end) = source.unwrap_or((0, 0));
+        (start.min(0), end.max(duration.max(1) as i64))
     }
     /// Move one edge of a piece to `to` and ripple the pieces after it, as one undo step, so
     /// the timeline stays packed: cutting closes the gap, restoring makes room.
@@ -461,6 +501,7 @@ impl State {
                                 Loaded::Video(editor, scrub) => {
                                     self.editor = Some(editor);
                                     self.scrub = Some(scrub);
+                                    self.prepare_playback_at = Some(Instant::now());
                                     match SaveWorker::new(recordings::edit_path(&path)) {
                                         Ok(save) => self.save = Some(save),
                                         Err(e) => self.message = e,
@@ -490,7 +531,14 @@ impl State {
                 }
             }
         }
-        if let Some(p) = &self.playback {
+        if self.trim.is_none()
+            && self
+                .prepare_playback_at
+                .is_some_and(|at| at <= Instant::now())
+        {
+            let _ = self.prepare_playback();
+        }
+        if let Some(p) = self.playback.as_ref().filter(|_| self.playing) {
             self.position = p.position();
             changed = true;
             if let Some(frame) = p.frame() {
@@ -502,16 +550,21 @@ impl State {
                 self.message = e;
                 self.stop();
             } else if p.finished() {
+                self.position = self.position.saturating_sub(1);
                 self.stop();
             }
         } else if let Some(scrub) = &self.scrub {
-            if let Some(result) = scrub.frame() {
+            if let Some(result) = scrub.frame_with_metadata() {
                 changed = true;
                 match result {
-                    Ok(f) => match self.pixels(f.width, f.height, f.bgra, true) {
-                        Ok(()) => self.frames += 1,
-                        Err(e) => self.message = e,
-                    },
+                    Ok(f) if f.metadata.requested_frame == self.position => {
+                        let frame = f.frame;
+                        match self.pixels(frame.width, frame.height, frame.bgra, true) {
+                            Ok(()) => self.frames += 1,
+                            Err(e) => self.message = e,
+                        }
+                    }
+                    Ok(_) => {}
                     Err(e) => self.message = e,
                 }
             }
@@ -583,6 +636,7 @@ impl State {
         self.save = None;
         self.path = None;
         self.selected = None;
+        self.trim = None;
         self.annotation = None;
         self.message.clear();
         true
@@ -600,10 +654,12 @@ fn clock(seconds: f64) -> String {
 const STRIP_H: f32 = 68.0;
 
 /// Ruler labels: tenths of a second when the clip is short enough for whole seconds to repeat.
-fn tick(length: f64, step: u32) -> String {
-    let at = length * f64::from(step) / 4.0;
+fn tick(start: f64, length: f64, step: u32) -> String {
+    let at = start + length * f64::from(step) / 4.0;
     if length < 20.0 {
         format!("{at:.1} s")
+    } else if at < 0.0 {
+        format!("-{}", ui::clock(-at))
     } else {
         ui::clock(at)
     }
@@ -678,6 +734,7 @@ fn trim_grip(id: core::Id, left: bool, x: f32, value: i64, min: i64, max: i64) -
                     (piece.start as i64 + 1, max)
                 };
                 e.selected = Some(id);
+                e.stop();
                 e.trim = Some(TrimDrag {
                     id,
                     left,
@@ -691,13 +748,15 @@ fn trim_grip(id: core::Id, left: bool, x: f32, value: i64, min: i64, max: i64) -
                 let Some(total) = e.editor.as_ref().map(|e| e.project.duration().max(1)) else {
                     return;
                 };
-                let per_point = total as f32 / e.strip_width.max(1.0);
+                let (start, end) = e.strip_bounds(total);
+                let per_point = (end - start) as f32 / e.strip_width.max(1.0);
                 if let Some(t) = &mut e.trim {
                     t.to = (t.from + (d.dx * per_point).round() as i64).clamp(t.min, t.max);
                     // Show the frame the cut lands on.
                     let at = if t.left { t.to } else { t.to - 1 };
                     let t = *t;
-                    if (0..total as i64).contains(&at) {
+                    let restoring = if t.left { t.to < t.from } else { t.to > t.from };
+                    if !restoring && (0..total as i64).contains(&at) {
                         e.seek(at as u64);
                     }
                     e.trim = Some(t);
@@ -878,7 +937,9 @@ pub fn view(s: &AppState) -> El {
         // on the selected piece's edges to trim it.
         let selected = e.selected();
         let width = e.strip_width.max(1.0);
-        let x_of = |frame: i64| frame as f32 / duration as f32 * width;
+        let (strip_start, strip_end) = e.strip_bounds(duration);
+        let strip_length = strip_end - strip_start;
+        let x_of = |frame: i64| (frame - strip_start) as f32 / strip_length as f32 * width;
         let mut strip = el()
             .key("seek")
             .role("slider")
@@ -918,20 +979,25 @@ pub fn view(s: &AppState) -> El {
                     s.editor.strip_width = r[2];
                 }
             })
-            .on_drag(|s: &mut AppState, d, tx| {
+            .on_drag(move |s: &mut AppState, d, tx| {
                 tx.instant();
-                if let Some(editor) = &s.editor.editor {
-                    let total = editor.project.duration();
+                if !d.cancelled() {
                     let fraction = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
-                    s.editor.seek((total as f32 * fraction) as u64);
+                    let frame = strip_start + (strip_length as f32 * fraction) as i64;
+                    s.editor.seek(frame.max(0) as u64);
                 }
             });
-        for (i, piece) in core::pieces(project).iter().enumerate() {
+        let pieces = core::pieces(project);
+        for (i, piece) in pieces.iter().enumerate() {
             let id = piece.id;
             let at = piece.start;
             let on = selected == Some(id);
-            let left = x_of(piece.start as i64);
-            let right = x_of(piece.end() as i64);
+            let drag = e.trim.filter(|t| t.id == id);
+            let left = x_of(drag.filter(|t| t.left).map_or(piece.start as i64, |t| t.to));
+            let right = x_of(
+                drag.filter(|t| !t.left)
+                    .map_or(piece.end() as i64, |t| t.to),
+            );
             let segment = col()
                 .key(format!("piece-{id}"))
                 .role("button")
@@ -972,33 +1038,28 @@ pub fn view(s: &AppState) -> El {
             strip = strip.child(segment);
         }
         // The selected piece's grips, and the part a drag in progress would cut or restore.
-        if let Some(piece) = core::pieces(project)
-            .into_iter()
-            .find(|p| Some(p.id) == selected)
-        {
+        if let Some(piece) = pieces.iter().find(|p| Some(p.id) == selected) {
             let (start, end) = (piece.start as i64, piece.end() as i64);
             let drag = e.trim.filter(|t| t.id == piece.id);
             let shown_start = drag.filter(|t| t.left).map_or(start, |t| t.to);
             let shown_end = drag.filter(|t| !t.left).map_or(end, |t| t.to);
-            if let Some(t) = drag {
-                let (a, b) = if t.left {
-                    (t.to.min(start), t.to.max(start))
-                } else {
-                    (t.to.min(end), t.to.max(end))
-                };
-                let restoring = if t.left { t.to < start } else { t.to > end };
-                strip = strip.child(
-                    el().key("trim-preview")
-                        .w((x_of(b) - x_of(a)).max(1.0))
-                        .h(STRIP_H)
-                        .absolute(x_of(a).clamp(0.0, width), 0.0)
-                        .fill(if restoring {
-                            theme::white(0.12)
-                        } else {
-                            theme::black(0.6)
-                        })
-                        .a11y_hidden(),
-                );
+            let (min, max) = e.trim_limits(piece.id).unwrap_or((start, end));
+            if matches!(piece.content, core::Content::Media { .. }) {
+                for (key, a, b) in [
+                    ("trimmed-start", min, shown_start),
+                    ("trimmed-end", shown_end, max),
+                ] {
+                    if b > a {
+                        strip = strip.child(
+                            el().key(key)
+                                .w(x_of(b) - x_of(a))
+                                .h(STRIP_H)
+                                .absolute(x_of(a), 0.0)
+                                .fill(theme::white(0.08))
+                                .a11y_hidden(),
+                        );
+                    }
+                }
             }
             let frame = el()
                 .key("trim-frame")
@@ -1008,13 +1069,12 @@ pub fn view(s: &AppState) -> El {
                 .radius(6.0)
                 .border(2.0, c(theme::T1))
                 .a11y_hidden();
-            let (min, max) = e.trim_limits(piece.id).unwrap_or((start, end));
             strip = strip
                 .child(frame)
                 .child(trim_grip(
                     piece.id,
                     true,
-                    x_of(shown_start),
+                    x_of(shown_start).clamp(0.0, width),
                     shown_start,
                     min,
                     end - 1,
@@ -1022,7 +1082,7 @@ pub fn view(s: &AppState) -> El {
                 .child(trim_grip(
                     piece.id,
                     false,
-                    x_of(shown_end),
+                    x_of(shown_end).clamp(0.0, width),
                     shown_end,
                     start + 1,
                     max,
@@ -1032,9 +1092,17 @@ pub fn view(s: &AppState) -> El {
         let mut ticks = row().w_full().justify_between();
         for step in 0..=4 {
             ticks = ticks.child(
-                rune::text(tick(project.seconds(duration), step))
-                    .font(TextStyle::new(11.5, 440.0).lh(14.0).features("'tnum' 1"))
-                    .color(c(theme::T2)),
+                rune::text(tick(
+                    if pieces.len() == 1 {
+                        0.0
+                    } else {
+                        strip_start as f64 / f64::from(project.fps)
+                    },
+                    project.seconds(strip_length as u64),
+                    step,
+                ))
+                .font(TextStyle::new(11.5, 440.0).lh(14.0).features("'tnum' 1"))
+                .color(c(theme::T2)),
             );
         }
         main = main.child(ticks.mt(-8.0).a11y_hidden());
@@ -1224,6 +1292,22 @@ mod rune_tests {
         // Each drag is one undo step.
         s.undo(false);
         assert_eq!(spans(&s), vec![(0, half - 15), (half - 15, total - 15)]);
+    }
+    #[test]
+    fn single_piece_trim_keeps_the_source_width_and_exposes_both_trimmed_edges() {
+        let mut s = editor();
+        let total = s.editor.as_ref().unwrap().project.duration();
+        let id = s.selected().unwrap();
+
+        s.trim(id, true, 10);
+        s.trim(id, false, total as i64 - 15);
+        assert_eq!(spans(&s), vec![(0, total - 15)]);
+        assert_eq!(s.strip_bounds(total - 15), (-10, total as i64 - 10));
+
+        s.trim(id, true, -10);
+        s.trim(id, false, total as i64);
+        assert_eq!(spans(&s), vec![(0, total)]);
+        assert_eq!(s.strip_bounds(total), (0, total as i64));
     }
     #[test]
     fn save_worker_drains_final_pending_edits_after_ui_owner_is_dropped() {
