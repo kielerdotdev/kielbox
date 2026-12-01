@@ -15,7 +15,7 @@ media-core = { path = "../media-core" }
 toolkit = { path = "../toolkit" }
 editor-core = { path = "../editor-core" }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
-rune = { git = "https://github.com/anomalyco/rune", rev = "a9da7e3ebf5a8ab9bf19c3015032674b6e042df2", default-features = false, features = ["accessibility", "native-file-dialog", "svg"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "5aeff50b6f12fa250a6658939ac82fab9c7cfb10", default-features = false, features = ["accessibility", "native-file-dialog", "svg"] }
 disk = { path = "../disk" }
 screenshot-overlay.workspace = true
 cloud.workspace = true

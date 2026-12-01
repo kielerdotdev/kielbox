@@ -124,3 +124,15 @@ needless_pass_by_value = "allow"
 missing_fields_in_debug = "allow"
 struct_excessive_bools = "allow"
 many_single_char_names = "allow"
+
+# Rune requires its upstream renderer, windowing, text and accessibility patches.
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "5aeff50b6f12fa250a6658939ac82fab9c7cfb10" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "5aeff50b6f12fa250a6658939ac82fab9c7cfb10" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "5aeff50b6f12fa250a6658939ac82fab9c7cfb10" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "5aeff50b6f12fa250a6658939ac82fab9c7cfb10" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "5aeff50b6f12fa250a6658939ac82fab9c7cfb10" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "5aeff50b6f12fa250a6658939ac82fab9c7cfb10" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "5aeff50b6f12fa250a6658939ac82fab9c7cfb10" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "5aeff50b6f12fa250a6658939ac82fab9c7cfb10" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "5aeff50b6f12fa250a6658939ac82fab9c7cfb10" }
