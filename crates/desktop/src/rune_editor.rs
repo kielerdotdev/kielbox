@@ -988,6 +988,21 @@ pub fn view(s: &AppState) -> El {
                 }
             });
         let pieces = core::pieces(project);
+        let selected_piece = pieces.iter().find(|p| Some(p.id) == selected);
+        if let Some(piece) = selected_piece
+            && matches!(piece.content, core::Content::Media { .. })
+            && let Some((min, max)) = e.trim_limits(piece.id)
+        {
+            strip = strip.child(
+                el().key("trim-source")
+                    .w(x_of(max) - x_of(min))
+                    .h(STRIP_H)
+                    .absolute(x_of(min), 0.0)
+                    .radius(6.0)
+                    .fill(theme::white(0.08))
+                    .a11y_hidden(),
+            );
+        }
         for (i, piece) in pieces.iter().enumerate() {
             let id = piece.id;
             let at = piece.start;
@@ -1037,30 +1052,13 @@ pub fn view(s: &AppState) -> El {
                 );
             strip = strip.child(segment);
         }
-        // The selected piece's grips, and the part a drag in progress would cut or restore.
-        if let Some(piece) = pieces.iter().find(|p| Some(p.id) == selected) {
+        // The selection and its grips move within the source strip.
+        if let Some(piece) = selected_piece {
             let (start, end) = (piece.start as i64, piece.end() as i64);
             let drag = e.trim.filter(|t| t.id == piece.id);
             let shown_start = drag.filter(|t| t.left).map_or(start, |t| t.to);
             let shown_end = drag.filter(|t| !t.left).map_or(end, |t| t.to);
             let (min, max) = e.trim_limits(piece.id).unwrap_or((start, end));
-            if matches!(piece.content, core::Content::Media { .. }) {
-                for (key, a, b) in [
-                    ("trimmed-start", min, shown_start),
-                    ("trimmed-end", shown_end, max),
-                ] {
-                    if b > a {
-                        strip = strip.child(
-                            el().key(key)
-                                .w(x_of(b) - x_of(a))
-                                .h(STRIP_H)
-                                .absolute(x_of(a), 0.0)
-                                .fill(theme::white(0.08))
-                                .a11y_hidden(),
-                        );
-                    }
-                }
-            }
             let frame = el()
                 .key("trim-frame")
                 .w((x_of(shown_end) - x_of(shown_start)).max(2.0))
