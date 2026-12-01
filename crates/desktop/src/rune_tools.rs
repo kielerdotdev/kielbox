@@ -652,7 +652,7 @@ fn capture_utility(s: &mut AppState) {
         s.job(move || {
             let capturer = toolkit::services::ScreenCapturer::detect(None, toolkit::services::LastRegionStore::none());
             let frame = capturer.with(|source| source.capture_desktop(&Default::default())).map_err(|e| e.to_string())?;
-            let frame = crate::rune_shot::monitor_under_pointer().and_then(|(_, r)| frame.crop_desktop(r).ok()).unwrap_or(frame);
+            let frame = crate::rune_shot::monitor_under_pointer().and_then(|monitor| frame.crop_desktop(monitor.bounds).ok()).unwrap_or(frame);
             crate::rune_shot::begin_for_utility(&overlay, frame, folder, move |s, path| {
                 if !s.tools.open || s.tools.capture_ticket() != ticket || s.tools.job.is_some() {
                     return Err("The originating utility changed. Open the saved image in the intended tool.".into());
@@ -1556,9 +1556,9 @@ pub fn screenshot(s: &mut AppState, target: toolkit::core::workflow::CaptureTarg
             #[cfg(windows)]
             if let Some(overlay) = overlay {
                 let monitor = crate::rune_shot::monitor_under_pointer()
-                    .and_then(|(name, bounds)| frame.crop_desktop(bounds).ok().map(|frame| (frame, name)));
-                let (frame, device) = monitor.unwrap_or((frame, None));
-                crate::rune_shot::begin(&overlay, frame, folder, device);
+                    .and_then(|monitor| frame.crop_desktop(monitor.bounds).ok().map(|frame| (frame, Some(monitor))));
+                let (frame, monitor) = monitor.unwrap_or((frame, None));
+                crate::rune_shot::begin(&overlay, frame, folder, monitor);
                 return Ok(JobResult::Quiet);
             }
             let input = screenshot_overlay::OverlayInput {

@@ -162,9 +162,15 @@ pub fn install(app: &mut rune::App<AppState>) -> OverlayHandle<Shot> {
     overlay
 }
 
+pub struct CaptureMonitor {
+    pub bounds: Rect,
+    device: Option<String>,
+    display: rune::NativeDisplayId,
+}
+
 /// The monitor under the pointer, in desktop pixels.
 #[cfg(windows)]
-pub fn monitor_under_pointer() -> Option<(Option<String>, Rect)> {
+pub fn monitor_under_pointer() -> Option<CaptureMonitor> {
     use windows::Win32::{
         Foundation::POINT,
         Graphics::Gdi::{
@@ -204,20 +210,26 @@ pub fn monitor_under_pointer() -> Option<(Option<String>, Rect)> {
             None
         };
         let r = info.monitorInfo.rcMonitor;
-        Some((
-            device,
-            Rect::new(
+        Some(CaptureMonitor {
+            bounds: Rect::new(
                 r.left,
                 r.top,
                 (r.right - r.left).max(1) as u32,
                 (r.bottom - r.top).max(1) as u32,
             ),
-        ))
+            device,
+            display: rune::NativeDisplayId::Windows(monitor.0 as isize),
+        })
     }
 }
 
 /// Freeze `frame` (the monitor under the pointer) and start selecting. Any thread.
-pub fn begin(handle: &OverlayHandle<Shot>, frame: Frame, folder: PathBuf, monitor: Option<String>) {
+pub fn begin(
+    handle: &OverlayHandle<Shot>,
+    frame: Frame,
+    folder: PathBuf,
+    monitor: Option<CaptureMonitor>,
+) {
     begin_with_destination(handle, frame, folder, monitor, CaptureDestination::Library);
 }
 
@@ -240,7 +252,7 @@ fn begin_with_destination(
     handle: &OverlayHandle<Shot>,
     frame: Frame,
     folder: PathBuf,
-    monitor: Option<String>,
+    monitor: Option<CaptureMonitor>,
     destination: CaptureDestination,
 ) {
     let rgba = frame
@@ -249,8 +261,13 @@ fn begin_with_destination(
         .map(|f| (f.width(), f.height(), f.data().to_vec()));
     let show = handle.clone();
     handle.update(move |s, tx| {
+        let (display, monitor) = match monitor {
+            Some(monitor) => (DisplayTarget::Native(monitor.display), monitor.device),
+            None => (DisplayTarget::UnderPointer, None),
+        };
         if start(s, frame, rgba.ok(), folder, monitor) {
             s.session.as_mut().unwrap().destination = destination;
+            show.set_display(display);
             show.show();
             show.request_keys();
             tx.instant();
