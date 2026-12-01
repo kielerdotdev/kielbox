@@ -164,13 +164,14 @@ pub fn install(app: &mut rune::App<AppState>) -> OverlayHandle<Shot> {
 
 /// The monitor under the pointer, in desktop pixels.
 #[cfg(windows)]
-pub fn monitor_under_pointer() -> Option<(String, Rect)> {
+pub fn monitor_under_pointer() -> Option<(Option<String>, Rect)> {
     use windows::Win32::{
         Foundation::POINT,
         Graphics::Gdi::{
-            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromPoint,
+            DISPLAY_DEVICEW, EnumDisplayDevicesW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
+            MONITORINFOEXW, MonitorFromPoint,
         },
-        UI::WindowsAndMessaging::GetCursorPos,
+        UI::WindowsAndMessaging::{EDD_GET_DEVICE_INTERFACE_NAME, GetCursorPos},
     };
     unsafe {
         let mut point = POINT::default();
@@ -181,12 +182,27 @@ pub fn monitor_under_pointer() -> Option<(String, Rect)> {
         if !GetMonitorInfoW(monitor, &mut info.monitorInfo).as_bool() {
             return None;
         }
-        let name_end = info
-            .szDevice
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(info.szDevice.len());
-        let device = String::from_utf16_lossy(&info.szDevice[..name_end]);
+        let mut display = DISPLAY_DEVICEW {
+            cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        let device = if EnumDisplayDevicesW(
+            windows::core::PCWSTR(info.szDevice.as_ptr()),
+            0,
+            &mut display,
+            EDD_GET_DEVICE_INTERFACE_NAME,
+        )
+        .as_bool()
+        {
+            let end = display
+                .DeviceID
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(display.DeviceID.len());
+            (end > 0).then(|| String::from_utf16_lossy(&display.DeviceID[..end]))
+        } else {
+            None
+        };
         let r = info.monitorInfo.rcMonitor;
         Some((
             device,

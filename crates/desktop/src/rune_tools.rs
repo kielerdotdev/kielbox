@@ -1556,7 +1556,7 @@ pub fn screenshot(s: &mut AppState, target: toolkit::core::workflow::CaptureTarg
             #[cfg(windows)]
             if let Some(overlay) = overlay {
                 let monitor = crate::rune_shot::monitor_under_pointer()
-                    .and_then(|(name, bounds)| frame.crop_desktop(bounds).ok().map(|frame| (frame, Some(name))));
+                    .and_then(|(name, bounds)| frame.crop_desktop(bounds).ok().map(|frame| (frame, name)));
                 let (frame, device) = monitor.unwrap_or((frame, None));
                 crate::rune_shot::begin(&overlay, frame, folder, device);
                 return Ok(JobResult::Quiet);
