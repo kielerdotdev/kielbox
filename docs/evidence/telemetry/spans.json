@@ -1,0 +1,170 @@
+[
+  {
+    "ServiceName": "kielbox",
+    "SpanName": "app.session",
+    "n": 4,
+    "errors": 0,
+    "max_ms": 103245.127031
+  },
+  {
+    "ServiceName": "kielbox",
+    "SpanName": "app.setup",
+    "n": 4,
+    "errors": 0,
+    "max_ms": 103207.620929
+  },
+  {
+    "ServiceName": "kielbox",
+    "SpanName": "desktop.export",
+    "n": 3,
+    "errors": 0,
+    "max_ms": 51.40007
+  },
+  {
+    "ServiceName": "kielbox",
+    "SpanName": "desktop.open",
+    "n": 3,
+    "errors": 0,
+    "max_ms": 21.438149
+  },
+  {
+    "ServiceName": "kielbox",
+    "SpanName": "desktop.save",
+    "n": 2,
+    "errors": 0,
+    "max_ms": 4.829563
+  },
+  {
+    "ServiceName": "kielbox",
+    "SpanName": "desktop.save_to",
+    "n": 2,
+    "errors": 0,
+    "max_ms": 4.635977
+  },
+  {
+    "ServiceName": "kielbox",
+    "SpanName": "desktop.scan",
+    "n": 4,
+    "errors": 0,
+    "max_ms": 0.201972
+  },
+  {
+    "ServiceName": "kielbox",
+    "SpanName": "desktop.seek",
+    "n": 1,
+    "errors": 0,
+    "max_ms": 0.094428
+  },
+  {
+    "ServiceName": "kielbox",
+    "SpanName": "disk.scan",
+    "n": 1,
+    "errors": 0,
+    "max_ms": 0.153851
+  },
+  {
+    "ServiceName": "kielbox",
+    "SpanName": "disk.scan_directories",
+    "n": 1,
+    "errors": 0,
+    "max_ms": 0.101482
+  },
+  {
+    "ServiceName": "kielbox",
+    "SpanName": "editor-core.export",
+    "n": 3,
+    "errors": 1,
+    "max_ms": 104.102491
+  },
+  {
+    "ServiceName": "kielbox",
+    "SpanName": "editor-core.new_inner",
+    "n": 3,
+    "errors": 0,
+    "max_ms": 87885.656547
+  },
+  {
+    "ServiceName": "kielbox",
+    "SpanName": "editor-core.seek_or_next",
+    "n": 3,
+    "errors": 0,
+    "max_ms": 43.953764
+  },
+  {
+    "ServiceName": "kielbox",
+    "SpanName": "editor.seek",
+    "n": 4,
+    "errors": 0,
+    "max_ms": 44.890903
+  },
+  {
+    "ServiceName": "kielbox",
+    "SpanName": "library.scan.request",
+    "n": 4,
+    "errors": 0,
+    "max_ms": 2.598548
+  },
+  {
+    "ServiceName": "kielbox",
+    "SpanName": "read_command",
+    "n": 2,
+    "errors": 0,
+    "max_ms": 0.125818
+  },
+  {
+    "ServiceName": "kielbox",
+    "SpanName": "read_commands",
+    "n": 4,
+    "errors": 0,
+    "max_ms": 0.060093
+  },
+  {
+    "ServiceName": "kielbox",
+    "SpanName": "ui.action",
+    "n": 6,
+    "errors": 0,
+    "max_ms": 4.993814
+  },
+  {
+    "ServiceName": "kielbox",
+    "SpanName": "ui.keyboard",
+    "n": 111,
+    "errors": 0,
+    "max_ms": 0.069592
+  },
+  {
+    "ServiceName": "kielbox",
+    "SpanName": "ui.setting",
+    "n": 2,
+    "errors": 0,
+    "max_ms": 0.055515
+  },
+  {
+    "ServiceName": "kielbox",
+    "SpanName": "worker.execute",
+    "n": 33,
+    "errors": 0,
+    "max_ms": 103205.367823
+  },
+  {
+    "ServiceName": "kielbox",
+    "SpanName": "write_command",
+    "n": 2,
+    "errors": 0,
+    "max_ms": 1.608278
+  },
+  {
+    "ServiceName": "kielbox",
+    "SpanName": "write_commands",
+    "n": 4,
+    "errors": 0,
+    "max_ms": 0.144944
+  },
+  {
+    "ServiceName": "kielbox-cloud",
+    "SpanName": "cloud.request",
+    "n": 1,
+    "errors": 0,
+    "max_ms": 3
+  }
+]

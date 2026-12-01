@@ -1,0 +1,31 @@
+[
+  {
+    "ServiceName": "kielbox",
+    "SpanName": "editor-core.export",
+    "StatusCode": "Error",
+    "EventsName": [
+      "exception"
+    ],
+    "SpanAttributes": {
+      "code.file.path": "crates/editor-core/src/export.rs",
+      "code.module.name": "editor_core::export",
+      "code.line.number": "841",
+      "thread.id": "21",
+      "thread.name": "kielbox-export",
+      "target": "editor_core::export",
+      "busy_ns": "104099706",
+      "idle_ns": "12454"
+    }
+  },
+  {
+    "ServiceName": "kielbox-cloud",
+    "SpanName": "cloud.request",
+    "StatusCode": "Unset",
+    "EventsName": [],
+    "SpanAttributes": {
+      "http.request.method": "GET",
+      "http.route": "/api/me",
+      "http.response.status_code": "200"
+    }
+  }
+]

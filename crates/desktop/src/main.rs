@@ -43,6 +43,10 @@ mod update_handoff;
 mod updates;
 
 fn main() {
+    // Rune has an independent environment-triggered exporter. Kielbox owns consent
+    // and exports through its settings-controlled pipeline instead.
+    // SAFETY: this is the first action in main, before any application workers start.
+    unsafe { std::env::set_var("RUNE_PERF", "0"); }
     let startup_started = std::time::Instant::now();
     let args: Vec<String> = std::env::args().collect();
     #[cfg(windows)]

@@ -1952,9 +1952,11 @@ fn settings_app(s: &State) -> El {
     section = section
         .child(el().h(36.0))
         .child(settings_header("Performance tracing", None))
-        .child(theme::setting(
-            "OTEL collector URL",
-            Some("Optional. Leave blank to disable. Sends operation timings and diagnostic events to your collector. Restart Kielbox after saving."),
+        .child(col().w_full().gap(10.0).py(12.0)
+            .child(theme::t1("OTEL collector URL"))
+            .child(theme::small("Optional. Leave blank to disable. Sends operation timings and diagnostic events to your collector.").max_w(560.0))
+            .child(theme::small("Save and restart Kielbox to apply changes."))
+            .child(
             col().gap(8.0).w(320.0)
                 .child(theme::field_shell(None, theme::input(
                     "otel-url", "OTEL collector URL", &s.otel_url, |s| &mut s.otel_url)))
@@ -1968,9 +1970,8 @@ fn settings_app(s: &State) -> El {
                     if s.save_preferences() {
                         s.notify(NoticeKind::Success, "Tracing settings saved. Restart Kielbox to apply.");
                     }
-                }).build()),
-            true,
-        ));
+                }).build())
+            ));
     #[cfg(windows)]
     if let Some(updates) = &s.updates {
         let status = match updates.status() {

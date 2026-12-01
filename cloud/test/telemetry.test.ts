@@ -1,3 +1,5 @@
+import { env } from 'cloudflare:workers'
+import { app, call, envWith } from './helpers'
 import { afterEach, expect, it, vi } from 'vitest'
 import { trace } from '@opentelemetry/api'
 import { collectorEndpoint, tracedLog, withTrace } from '../src/server/telemetry'
@@ -55,4 +57,11 @@ it('rejects credential-bearing endpoint URLs and drops orphan logs', () => {
   const logs = vi.spyOn(console, 'log')
   tracedLog('info', 'orphan')
   expect(logs).not.toHaveBeenCalled()
+})
+
+const mapleEndpoint = (env as unknown as { MAPLE_E2E_ENDPOINT: string }).MAPLE_E2E_ENDPOINT
+it.skipIf(!mapleEndpoint)('exports a real cloud API request to the explicitly supplied Maple server', async () => {
+  const response = await call(app('/api/me'), { env: envWith({ OTEL_URL: mapleEndpoint }) })
+  expect(response.status).toBe(200)
+  expect((await response.json() as { identity: string }).identity).toBe('tester@example.com')
 })

@@ -84,7 +84,7 @@ pub fn init(url: &str) -> Result<Guard, String> {
         metadata.is_span() || Span::current().id().is_some()
     });
     let level = tracing_subscriber::EnvFilter::try_from_env("KIELBOX_LOG")
-        .unwrap_or_else(|_| "info".into());
+        .unwrap_or_else(|_| "info,zbus=warn,reqwest=warn,hyper=warn,h2=warn".into());
     let (writer, log_guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
         .buffered_lines_limit(1024)
         .lossy(true)
@@ -136,14 +136,17 @@ impl ThreadBuilderExt for Builder {
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
-        self.spawn(in_current(move || {
+        // A live tracing Span would keep its submitting operation open for the
+        // entire worker lifetime. Carry only the OTEL parent identity instead.
+        let parent = Span::current().context();
+        let origin = Span::current().id().map(|id| id.into_u64());
+        self.spawn(move || {
             let thread = std::thread::current();
-            let worker = tracing::info_span!(
-                "worker.execute",
-                thread.name = thread.name().unwrap_or("unnamed")
-            );
+            let worker = tracing::info_span!(parent: None, "worker.execute",
+                thread.name = thread.name().unwrap_or("unnamed"), origin.local_span_id = origin);
+            let _ = worker.set_parent(parent);
             worker.in_scope(work)
-        }))
+        })
     }
 }
 
@@ -166,6 +169,37 @@ pub fn traceparent() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn submitting_span_closes_while_its_worker_is_still_waiting() {
+        use tracing_subscriber::Layer;
+        struct Closed(std::sync::mpsc::Sender<()>);
+        impl<S: tracing::Subscriber> Layer<S> for Closed {
+            fn on_close(&self, _: tracing::span::Id, _: tracing_subscriber::layer::Context<'_, S>) {
+                let _ = self.0.send(());
+            }
+        }
+        let (closed, received) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let worker = tracing::subscriber::with_default(
+            tracing_subscriber::registry().with(Closed(closed)),
+            || {
+                let span = tracing::info_span!("short.operation");
+                let worker = span
+                    .in_scope(|| Builder::new().spawn_traced(move || gate.recv().unwrap()))
+                    .unwrap();
+                drop(span);
+                worker
+            },
+        );
+        let closed_before_worker = received.recv_timeout(Duration::from_secs(1)).is_ok();
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(
+            closed_before_worker,
+            "Worker retained and stretched the submitting span"
+        );
+    }
+
     #[test]
     fn endpoint_is_explicit_and_opt_in() {
         assert_eq!(endpoint(" \n"), Ok(None));

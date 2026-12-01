@@ -838,7 +838,7 @@ fn prepare_audio(
 }
 
 /// Blocks its worker, never the UI thread. Partial output is never published.
-#[tracing::instrument(skip_all, name = "editor-core.export") ]
+#[tracing::instrument(skip_all, err, name = "editor-core.export")]
 pub fn export(
     project: &Project,
     options: &ExportOptions,
