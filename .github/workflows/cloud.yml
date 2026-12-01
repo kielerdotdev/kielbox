@@ -9,6 +9,7 @@ on:
       - 'cloud/**'
       - 'crates/cloud/**'
       - 'crates/upload/**'
+      - 'crates/telemetry/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
