@@ -77,52 +77,61 @@ fn app_has_focus() -> bool {
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let key = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        if !key.flags.contains(LLKHF_INJECTED) {
-            if CONSUMED_KEY.get() == Some(key.vkCode) {
-                if key.flags.contains(LLKHF_UP) {
-                    CONSUMED_KEY.set(None);
-                    if SNIPPING_HOTKEY_ID.get() == 0 && BINDING_ROW.get() == 0 {
-                        let _ = unsafe {
-                            PostThreadMessageW(GetCurrentThreadId(), RELEASE_BINDING_HOOK, WPARAM(0), LPARAM(0))
-                        };
-                    }
-                }
-                return LRESULT(1);
+        let up = key.flags.contains(LLKHF_UP);
+        if CONSUMED_KEY.get() == Some(key.vkCode) {
+            if up {
+                CONSUMED_KEY.set(None);
+                release_capture_hook();
             }
-            if !key.flags.contains(LLKHF_UP) && CONSUMED_KEY.get().is_none() {
-                let row = BINDING_ROW.get();
-                let snipping_id = SNIPPING_HOTKEY_ID.get();
-                let message = if row != 0 && !is_modifier(key.vkCode) && app_has_focus() {
-                    let modifiers = current_modifiers();
-                    if key.vkCode == 0x09 && modifiers & (1 | 8) != 0 {
-                        None // Let Alt+Tab and Win+Tab switch away from Kielbox.
-                    } else {
-                        let packed = (modifiers << 16) | key.vkCode;
-                        Some((BINDING_CAPTURED, row, packed as isize))
-                    }
-                } else if snipping_id != 0 && key.vkCode == SNIPPING_SHORTCUT.key
-                    && current_modifiers() == SNIPPING_SHORTCUT.modifiers
-                {
-                    Some((WM_HOTKEY, snipping_id, 0))
-                } else {
-                    None
-                };
-                // Windows updates the async state after calling the hook. An already
-                // down key belongs to a press that started before we consumed it.
-                if let Some((message, id, data)) = message
-                    && unsafe { GetAsyncKeyState(key.vkCode as i32) >= 0 }
-                    && unsafe { PostThreadMessageW(GetCurrentThreadId(), message, WPARAM(id), LPARAM(data)) }.is_ok()
-                {
-                    if message == BINDING_CAPTURED {
-                        BINDING_ROW.set(0);
-                    }
-                    CONSUMED_KEY.set(Some(key.vkCode));
-                    return LRESULT(1);
-                }
+            return LRESULT(1);
+        }
+
+        let row = BINDING_ROW.get();
+        let snipping_id = SNIPPING_HOTKEY_ID.get();
+        // Some keyboards send only a release for Print Screen.
+        let capture = row != 0 && (!up || key.vkCode == 0x2c)
+            && !is_modifier(key.vkCode) && app_has_focus();
+        let message = if capture {
+            let modifiers = current_modifiers();
+            if key.vkCode == 0x09 && modifiers & (1 | 8) != 0 {
+                None // Let Alt+Tab and Win+Tab switch away from Kielbox.
+            } else {
+                let packed = (modifiers << 16) | key.vkCode;
+                Some((BINDING_CAPTURED, row, packed as isize))
             }
+        } else if !up && !key.flags.contains(LLKHF_INJECTED)
+            && snipping_id != 0 && key.vkCode == SNIPPING_SHORTCUT.key
+            && current_modifiers() == SNIPPING_SHORTCUT.modifiers
+        {
+            Some((WM_HOTKEY, snipping_id, 0))
+        } else {
+            None
+        };
+        if let Some((message, id, data)) = message
+            && CONSUMED_KEY.get().is_none()
+            && unsafe { PostThreadMessageW(GetCurrentThreadId(), message, WPARAM(id), LPARAM(data)) }.is_ok()
+        {
+            if message == BINDING_CAPTURED {
+                BINDING_ROW.set(0);
+            }
+            if up || key.vkCode == 0x13 {
+                // Pause can arrive without a matching key-up event.
+                release_capture_hook();
+            } else {
+                CONSUMED_KEY.set(Some(key.vkCode));
+            }
+            return LRESULT(1);
         }
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+fn release_capture_hook() {
+    if SNIPPING_HOTKEY_ID.get() == 0 && BINDING_ROW.get() == 0 {
+        let _ = unsafe {
+            PostThreadMessageW(GetCurrentThreadId(), RELEASE_BINDING_HOOK, WPARAM(0), LPARAM(0))
+        };
+    }
 }
 
 fn is_modifier(key: u32) -> bool {
@@ -225,15 +234,35 @@ fn captured_binding(key: u32, modifiers: u32) -> Result<Option<String>, String> 
             .map(|&(name, _)| name.to_owned())
             .ok_or("Choose a letter, number, function key or PrintScreen.")?,
     };
+    binding_from_name(&key, modifiers).map(Some)
+}
+
+fn binding_from_name(key: &str, modifiers: u32) -> Result<String, String> {
     let mut binding = String::new();
     for (flag, name) in [(8, "Win+"), (2, "Ctrl+"), (1, "Alt+"), (4, "Shift+")] {
         if modifiers & flag != 0 {
             binding.push_str(name);
         }
     }
-    binding.push_str(&key);
+    binding.push_str(key);
     parse(&binding)?;
-    Ok(Some(binding))
+    Ok(binding)
+}
+
+pub fn binding_from_event(event: &rune::KeyEvent) -> Result<String, String> {
+    let modifiers = u32::from(event.mods.alt)
+        | u32::from(event.mods.ctrl) << 1
+        | u32::from(event.mods.shift) << 2
+        | u32::from(event.mods.logo) << 3;
+    let key = match &event.key {
+        rune::Key::PrintScreen => "PrintScreen".into(),
+        rune::Key::Function(n) => format!("F{n}"),
+        rune::Key::Command(c) => c.to_ascii_uppercase().to_string(),
+        rune::Key::Text(text) if text == " " => "Space".into(),
+        rune::Key::Text(text) => text.to_ascii_uppercase(),
+        other => format!("{other:?}"),
+    };
+    binding_from_name(&key, modifiers)
 }
 pub enum Event {
     ToggleQuickRecord,
@@ -241,7 +270,6 @@ pub enum Event {
     SaveReplay,
     ToggleRecord,
     Screenshot(::toolkit::core::workflow::CaptureTarget),
-    Notice(String),
     BindingCaptured(usize, Result<Option<String>, String>),
 }
 pub struct Hotkeys {
@@ -308,18 +336,12 @@ impl Hotkeys {
                         Err(error) => statuses.push(Status {
                             registered: false,
                             detail: if error.code().0 as u32 == 0x8007_0581 {
-                                "In use by Windows or another app. Click to reassign."
+                                "In use by Windows or another app. Click Rebind to change it.".into()
                             } else {
-                                "Windows could not register this shortcut. Click to reassign."
-                            }.into(),
+                                format!("Windows could not register this shortcut: {error}")
+                            },
                         }),
                     }
-                }
-                let unavailable = statuses.iter().filter(|s| !s.registered && s.detail != "Disabled").count();
-                if unavailable > 0 {
-                    let _ = tx.try_send(Event::Notice(format!(
-                        "{unavailable} global shortcuts unavailable. Reassign them in Settings → Global shortcuts. Capture buttons still work."
-                    )));
                 }
                 if ready.send((GetCurrentThreadId(), statuses)).is_ok() {
                     loop {
@@ -438,6 +460,14 @@ mod tests {
         }
         assert_eq!(captured_binding(ESCAPE, 0).unwrap(), None);
         assert!(captured_binding(b'S'.into(), 0).is_err());
+    }
+    #[test]
+    fn window_input_can_record_win_shift_s() {
+        let binding = binding_from_event(&rune::KeyEvent {
+            key: rune::Key::Text("S".into()),
+            mods: rune::Mods { logo: true, shift: true, ..Default::default() },
+        }).unwrap();
+        assert_eq!(parse(&binding).unwrap(), Some(SNIPPING_SHORTCUT));
     }
     #[test]
     fn supported_keys_map_to_windows_values() {

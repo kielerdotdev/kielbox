@@ -486,7 +486,20 @@ pub fn setup(s: &mut State, wake: rune::Waker) {
         updates.settings = s.preferences.updates.clone();
         s.updates = Some(updates);
         match crate::hotkeys::Hotkeys::start_with(&s.preferences.hotkeys) {
-            Ok(keys) => s.hotkeys = Some(keys),
+            Ok(keys) => {
+                let conflicts = keys.statuses.iter().zip(&s.preferences.hotkeys)
+                    .enumerate()
+                    .filter(|(_, (status, binding))| !status.registered && !binding.trim().is_empty())
+                    .map(|(i, _)| SHORTCUTS[i])
+                    .collect::<Vec<_>>();
+                if !conflicts.is_empty() {
+                    s.notify(NoticeKind::Error, format!(
+                        "Unavailable shortcuts: {}. See Settings → Shortcuts.",
+                        conflicts.join(", "),
+                    ));
+                }
+                s.hotkeys = Some(keys);
+            }
             Err(e) => s.notice = e.to_string(),
         }
         match crate::tray::Tray::new() {
@@ -606,7 +619,6 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
                 Event::SaveReplay => s.capture.save_replay(&s.preferences, &mut s.notice),
                 Event::ToggleQuickRecord => s.capture.quick(&s.preferences, &mut s.notice),
                 Event::Screenshot(target) => crate::rune_tools::screenshot(s, target),
-                Event::Notice(v) => s.notify(NoticeKind::Error, v),
                 Event::BindingCaptured(row, result) => {
                     if s.binding_row == Some(row) {
                         s.binding_row = None;
@@ -678,6 +690,21 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     changed
 }
 pub fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    #[cfg(windows)]
+    if let Some(row) = s.binding_row {
+        match event.key {
+            Key::Modifier { .. } => {}
+            Key::Escape => s.set_binding_row(None),
+            _ => {
+                s.set_binding_row(None);
+                match crate::hotkeys::binding_from_event(event) {
+                    Ok(binding) => s.shortcut_drafts[row] = binding,
+                    Err(error) => s.notify(NoticeKind::Error, error),
+                }
+            }
+        }
+        return true;
+    }
     if matches!(event.key, Key::Command('k')) {
         crate::rune_palette::toggle(s);
         return true;
@@ -735,7 +762,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(content);
     if !s.notice.is_empty() {
         // Floats over the page's bottom-right corner; it never takes layout space.
-        card = card.child(notice(s).pin(None, None, Some(24.0), Some(16.0)));
+        card = card.child(
+            row()
+                .justify_end()
+                .pin(Some(24.0), None, Some(24.0), Some(16.0))
+                .child(notice(s)),
+        );
     }
     let mut root = col().w_full().h_full().fill(theme::c(theme::DEEP)).child(
         row().w_full().grow(1.0).min_h(0.0).child(rail(s)).child(
@@ -1012,7 +1044,7 @@ fn notice(s: &State) -> El {
             .key("notice")
             .role("status")
             .max_w(560.0)
-            .min_w(0.0)
+            .shrink()
             .pl(14.0)
             .pr(6.0)
             .py(6.0)
@@ -1033,7 +1065,8 @@ fn notice(s: &State) -> El {
             .font(theme::SMALL)
             .color(theme::c(theme::T1))
             .wrap()
-            .min_w(0.0),
+            .wrap_anywhere()
+            .shrink(),
     );
     if !s.removed.is_empty() {
         toast = toast.child(
@@ -2145,6 +2178,21 @@ mod rune_tests {
             &PathBuf::from("recording-700.mp4")
         );
     }
+    #[test]
+    fn long_notice_can_be_dismissed_at_wide_and_narrow_widths() {
+        for width in [1200.0, 640.0] {
+            let mut state = State::with_headless(true);
+            state.notify(NoticeKind::Error, "A long shortcut warning with several details. ".repeat(8));
+            state.notify(NoticeKind::Success, "Saved");
+            let mut rt = Runtime::new(state, view, (width, 800.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            let (x, y) = rt.find("dismiss-notice").expect("dismiss button");
+            assert!(x > 0.0 && x < width && y > 0.0 && y < 800.0, "button outside window: {x}, {y}");
+            click(&mut rt, "dismiss-notice");
+            assert_eq!(rt.state.notice, "Saved");
+        }
+    }
+
     #[test]
     fn notices_use_explicit_outcomes_and_retain_queued_errors() {
         let mut state = State::with_headless(true);
