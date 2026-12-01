@@ -12,6 +12,7 @@
 
 mod common;
 
+use std::io::{Seek, SeekFrom, Write};
 use std::sync::Arc;
 
 use cloud::{CloudClient, CloudConfig};
@@ -45,6 +46,16 @@ async fn seventy_mib_multipart_upload_reads_back_by_range() {
 
     let dir = tempfile::tempdir().expect("tempdir");
     let file = sparse_file(dir.path(), "e2e.mp4", SIZE);
+    // Distinct bytes on either side catch zero-filled or substituted parts.
+    let start = 32 * 1024 * 1024 - 16;
+    let expected = *b"first part ends!next part starts";
+    let mut fixture = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .expect("open fixture");
+    fixture.seek(SeekFrom::Start(start)).expect("seek fixture");
+    fixture.write_all(&expected).expect("write fixture marker");
+    drop(fixture);
     let item = client
         .upload(
             new_upload(file),
@@ -57,7 +68,6 @@ async fn seventy_mib_multipart_upload_reads_back_by_range() {
     assert_eq!(item.status, "ready");
 
     // Read 32 bytes across the first 32 MiB part boundary.
-    let start = 32 * 1024 * 1024 - 16;
     let http = upload::http::client_builder()
         .expect("builder")
         .no_proxy()
@@ -81,7 +91,7 @@ async fn seventy_mib_multipart_upload_reads_back_by_range() {
         Some(format!("bytes {start}-{}/{SIZE}", start + 31).as_str())
     );
     let bytes = resp.bytes().await.expect("body");
-    assert_eq!(bytes.as_ref(), &[0u8; 32]);
+    assert_eq!(bytes.as_ref(), &expected);
 
     client.delete_item(&item.id).await.expect("delete");
 }
