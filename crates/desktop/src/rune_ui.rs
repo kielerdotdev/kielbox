@@ -164,6 +164,7 @@ pub struct State {
     pub search: TextEdit,
     rename_path: Option<PathBuf>,
     rename_text: TextEdit,
+    rename_error: Option<&'static str>,
     pub files: Vec<PathBuf>,
     scanner: Option<LibraryScanner>,
     pub editor: crate::rune_editor::State,
@@ -230,6 +231,7 @@ impl State {
             search: TextEdit::new(""),
             rename_path: None,
             rename_text: TextEdit::new(""),
+            rename_error: None,
             files: vec![],
             scanner: None,
             editor: Default::default(),
@@ -279,10 +281,9 @@ impl State {
     }
     fn rename_clip(&mut self) {
         let Some(path) = self.rename_path.as_ref() else { return };
-        match self.preferences.set_display_name(path, &self.rename_text.text) {
-            Ok(()) if self.save_preferences() => self.rename_path = None,
-            Ok(()) => {}
-            Err(error) => self.notify(NoticeKind::Error, error),
+        self.rename_error = self.preferences.set_display_name(path, &self.rename_text.text).err();
+        if self.rename_error.is_none() && self.save_preferences() {
+            self.rename_path = None;
         }
     }
     pub fn save_preferences(&mut self) -> bool {
@@ -1458,9 +1459,11 @@ fn clip_card(s: &State, i: usize, path: &std::path::Path, title: String, stamp: 
         meta = meta.child(
             Btn::new(format!("rename-{i}"), "Rename")
                 .h(24.0)
-                .on(move |s, _| {
+                .on(move |s, tx| {
                     s.rename_path = Some(rename.clone());
                     s.rename_text = TextEdit::new(&rename_title);
+                    s.rename_error = None;
+                    tx.focus("clip-name", true);
                 })
                 .build(),
         );
@@ -1472,11 +1475,16 @@ fn clip_card(s: &State, i: usize, path: &std::path::Path, title: String, stamp: 
                 Key::Escape => { s.rename_path = None; true }
                 _ => false,
             });
-        row().gap(6.0).center_y().w_full()
+        let controls = row().gap(6.0).center_y().w_full()
             .child(theme::field_shell(None, input).grow(1.0).min_w(0.0))
             .child(Btn::new(format!("save-rename-{i}"), "Save name")
                 .on(|s, _| s.rename_clip())
-                .build())
+                .build());
+        let mut field = col().w_full().gap(4.0).child(controls);
+        if let Some(error) = s.rename_error {
+            field = field.child(theme::small(error).role("alert").color(theme::c(theme::REC_T)));
+        }
+        field
     });
     let mut card =    col()
         .key(format!("capture-{i}"))
@@ -2392,6 +2400,126 @@ mod rune_tests {
         click(&mut rt, "microphone");
         assert_ne!(rt.state.preferences.microphone, before);
     }
+    #[test]
+    fn library_card_rename_validates_cancels_and_round_trips_without_moving_media() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("capture.mp4");
+        let sidecar = dir.path().join("capture.project.json");
+        std::fs::write(&clip, b"recording").unwrap();
+        std::fs::write(&sidecar, b"project").unwrap();
+        let mut state = State::with_headless(true);
+        assert!(state.page == Page::Library);
+        state.files.push(clip.clone());
+        let mut rt = Runtime::new(state, view, (1200.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        click(&mut rt, "rename-0");
+        rt.state.rename_text = TextEdit::new("Discard this");
+        click(&mut rt, "cancel-rename-0");
+        assert_eq!(rt.state.preferences.custom_display_name(&clip), None);
+
+        click(&mut rt, "rename-0");
+        rt.state.rename_text = TextEdit::new("   ");
+        click(&mut rt, "save-rename-0");
+        assert!(rt.state.rename_path.is_some());
+        assert_eq!(rt.state.preferences.custom_display_name(&clip), None);
+
+        rt.state.rename_text = TextEdit::new("Match highlight");
+        click(&mut rt, "save-rename-0");
+        assert!(rt.state.rename_path.is_none());
+        rt.state.search = TextEdit::new("highlight");
+        rt.frame(0.0);
+        assert_eq!(&*library_matches(&rt.state), &[0]);
+
+        let preferences = dir.path().join("preferences.json");
+        rt.state.preferences.save_to(&preferences).unwrap();
+        let reloaded: Preferences = serde_json::from_slice(&std::fs::read(preferences).unwrap()).unwrap();
+        assert_eq!(reloaded.custom_display_name(&clip), Some("Match highlight"));
+        assert_eq!(std::fs::read(clip).unwrap(), b"recording");
+        assert_eq!(std::fs::read(sidecar).unwrap(), b"project");
+    }
+
+    #[test]
+    fn diagnostics_view_shows_an_actionable_error_and_unverified_gpu_and_supports_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("my captures");
+        let mut rt = runtime();
+        click(&mut rt, "nav-settings");
+        click(&mut rt, "settings-tab-6");
+        assert!(rt.find("run-setup-checks").is_some());
+
+        let mut config = diagnostics::Config::capture(folder.clone());
+        config.ffmpeg = dir.path().join("missing-ffmpeg.exe").into_os_string();
+        config.ffprobe = dir.path().join("missing-ffprobe.exe").into_os_string();
+        config.ffmpeg_override = true;
+        config.ffprobe_override = true;
+        rt.state.diagnostics.start(config, rt.state.wake.clone());
+        rt.frame(0.0);
+        assert!(rt.find("cancel-setup-checks").is_some());
+
+        let start = std::time::Instant::now();
+        while !rt.state.diagnostics.poll() {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let report = rt.state.diagnostics.report.as_ref().unwrap();
+        assert!(report.checks.iter().any(|c| c.id == "ffmpeg" && c.status == diagnostics::Status::Error && c.action.is_some()));
+        assert!(report.checks.iter().any(|c| c.id == "gpu_capture" && c.status == diagnostics::Status::NotVerified && !c.blocking));
+        assert!(report.checks.iter().any(|c| c.id == "recording_folder" && c.path.as_ref() == Some(&folder)));
+        rt.frame(0.0);
+        assert!(rt.find("setup-ffmpeg").is_some());
+        assert!(rt.find("setup-gpu_capture").is_some());
+
+        let cancel = CancelToken::new();
+        let (_tx, rx) = mpsc::sync_channel(1);
+        rt.state.diagnostics.running = Some((cancel.clone(), rx));
+        rt.frame(0.0);
+        click(&mut rt, "cancel-setup-checks");
+        assert!(cancel.is_cancelled());
+        assert!(!rt.state.diagnostics.poll());
+    }
+
+    #[test]
+    fn library_ten_thousand_paths_share_one_scan_and_only_queue_the_visible_page() {
+        use std::{hint::black_box, time::Instant};
+
+        let mut state = State::with_headless(true);
+        state.files = (0..10_000).map(|i| PathBuf::from(format!("recording-{i}.mp4"))).collect();
+        state.search = TextEdit::new("recording-");
+        state.library_page = 99;
+        let query = state.search.text.clone();
+        let start = Instant::now();
+        // Before K9, each of the view and thumbnail paths scanned for results and again for the offset.
+        for _ in 0..4 {
+            black_box(scan_library(&state, &query));
+        }
+        let before = start.elapsed();
+
+        let start = Instant::now();
+        let count = library_matches(&state).len();
+        let offset = library_offset(&state, count);
+        let cached = library_matches(&state).as_ptr();
+        let visible = visible_thumbnail_paths(&state);
+        assert_eq!(cached, library_matches(&state).as_ptr());
+        let after = start.elapsed();
+        println!("K9 (10,000 paths): 4 scans {before:?}, 1 scan {after:?}");
+        assert_eq!(visible, state.files[offset..]);
+        assert_eq!(visible.len(), LIBRARY_PAGE_SIZE);
+
+        state.search = TextEdit::new("special");
+        let renamed = state.files.last().unwrap().clone();
+        assert!(visible_thumbnail_paths(&state).is_empty());
+        state.rename_path = Some(renamed.clone());
+        state.rename_text = TextEdit::new("Special capture");
+        state.rename_clip();
+        assert_eq!(visible_thumbnail_paths(&state), [renamed]);
+        assert_eq!(library_offset(&state, library_matches(&state).len()), 0);
+
+        state.files.pop();
+        state.library_results.get_mut().take(); // LibraryScanner's replacement invalidates the indices.
+        assert!(visible_thumbnail_paths(&state).is_empty());
+        assert_eq!(library_offset(&state, library_matches(&state).len()), 0);
+    }
+
     #[test]
     fn library_paging_reaches_filtered_old_files_and_clamps_page() {
         let mut state = State::with_headless(true);

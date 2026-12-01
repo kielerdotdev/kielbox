@@ -88,7 +88,9 @@ impl SaveWorker {
                         let Some((revision, project, span)) = jobs.lock().unwrap().take() else {
                             break;
                         };
-                        let result = span.in_scope(|| project.save(&path)).map_err(|e| format!("{e:#}"));
+                        let result = span
+                            .in_scope(|| project.save(&path))
+                            .map_err(|e| format!("{e:#}"));
                         let _ = tx.send((revision, result));
                     }
                 }
@@ -102,7 +104,8 @@ impl SaveWorker {
         })
     }
     fn submit(&self, revision: u64, project: Project) {
-        *self.pending.lock().unwrap() = Some((revision, project, tracing::info_span!("editor.save")));
+        *self.pending.lock().unwrap() =
+            Some((revision, project, tracing::info_span!("editor.save")));
         if let Some(wake) = &self.wake {
             let _ = wake.try_send(());
         }
@@ -117,7 +120,7 @@ impl Drop for SaveWorker {
     }
 }
 impl State {
-    #[tracing::instrument(skip_all, name = "desktop.open") ]
+    #[tracing::instrument(skip_all, name = "desktop.open")]
     pub fn open(&mut self, path: PathBuf, wake: rune::Waker) {
         if !self.prepare_to_leave() {
             return;
@@ -206,7 +209,7 @@ impl State {
             p.stop();
         }
     }
-    #[tracing::instrument(skip_all, name = "desktop.seek") ]
+    #[tracing::instrument(skip_all, name = "desktop.seek")]
     pub fn seek(&mut self, frame: u64) {
         self.stop();
         self.position = self
@@ -218,7 +221,7 @@ impl State {
         }
         self.prepare_playback_at = Some(Instant::now() + PLAYBACK_IDLE_DELAY);
     }
-    #[tracing::instrument(skip_all, name = "desktop.play") ]
+    #[tracing::instrument(skip_all, name = "desktop.play")]
     pub fn play(&mut self) {
         let requested = !self.playing;
         if requested && self.playback.is_none() {
@@ -250,7 +253,7 @@ impl State {
         }
         Ok(())
     }
-    #[tracing::instrument(skip_all, name = "desktop.execute") ]
+    #[tracing::instrument(skip_all, name = "desktop.execute")]
     pub fn execute(&mut self, edit: Edit) {
         self.stop();
         if let Some(e) = &mut self.editor {
@@ -454,7 +457,7 @@ impl State {
         }
         true
     }
-    #[tracing::instrument(skip_all, name = "desktop.export") ]
+    #[tracing::instrument(skip_all, name = "desktop.export")]
     pub fn export(&mut self, path: PathBuf, wake: rune::Waker) {
         if self.export.is_some() {
             return;
@@ -1290,6 +1293,85 @@ mod rune_tests {
         let mut state = State::default();
         state.editor = Some(model);
         state
+    }
+    #[test]
+    fn editor_controls_choose_audio_and_apply_one_undoable_gain_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_path = dir.path().join("audio.project.json");
+        let mut state = AppState::with_headless(true);
+        state.page = ui::Page::Editor;
+        state.editor = editor();
+        let project = &mut state.editor.editor.as_mut().unwrap().project;
+        let mut asset = project.assets[0].clone();
+        asset.streams.extend([
+            core::MediaStream {
+                index: 1,
+                kind: core::TrackKind::Audio,
+                name: "Game".into(),
+            },
+            core::MediaStream {
+                index: 2,
+                kind: core::TrackKind::Audio,
+                name: "Microphone".into(),
+            },
+        ]);
+        let model = state.editor.editor.as_mut().unwrap();
+        model
+            .execute(Edit::Sequence(core::QuickEdit::Add(asset)))
+            .unwrap();
+        let piece = *core::pieces(&model.project).last().unwrap();
+        state.editor.selected = Some(piece.id);
+        let audio: Vec<_> = model
+            .project
+            .clips
+            .iter()
+            .filter(|clip| clip.group == piece.group && clip.id != piece.id)
+            .map(|clip| clip.id)
+            .collect();
+        state.editor.save = Some(SaveWorker::new(project_path.clone()).unwrap());
+        let mut rt =
+            rune::Runtime::new(state, ui::view, (1200.0, 800.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let click = |rt: &mut rune::Runtime<AppState>, key: &str| {
+            let (x, y) = rt
+                .find(key)
+                .unwrap_or_else(|| panic!("Missing control {key}"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+        };
+        assert_eq!(
+            AUDIO_EXPORT_MODES[rt.state.editor.export_audio].1,
+            core::AudioExport::Mix
+        );
+        click(&mut rt, "export-audio-1");
+        assert_eq!(
+            AUDIO_EXPORT_MODES[rt.state.editor.export_audio].1,
+            core::AudioExport::Separate
+        );
+        click(&mut rt, "export-audio-2");
+        assert_eq!(
+            AUDIO_EXPORT_MODES[rt.state.editor.export_audio].1,
+            core::AudioExport::MixAndSeparate
+        );
+        click(&mut rt, &format!("gain-down-{}", audio[0]));
+        let gain = |project: &Project, id| {
+            project
+                .clips
+                .iter()
+                .find(|clip| clip.id == id)
+                .unwrap()
+                .gain
+        };
+        let saved = rt.state.editor.save.take().unwrap();
+        drop(saved); // Drain the pending save the same way a closed editor does.
+        let loaded = Project::load(&project_path).unwrap();
+        assert_eq!(gain(&loaded, audio[0]), 0.9);
+        assert_eq!(gain(&loaded, audio[1]), 1.0);
+        click(&mut rt, "undo-edit");
+        let restored = &rt.state.editor.editor.as_ref().unwrap().project;
+        assert_eq!(gain(restored, audio[0]), 1.0);
+        assert_eq!(gain(restored, audio[1]), 1.0);
     }
     #[test]
     fn rune_shortcuts_edit_the_real_timeline_and_undo_restores_it() {
