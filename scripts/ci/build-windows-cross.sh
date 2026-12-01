@@ -5,7 +5,7 @@
 #
 # Usage: scripts/ci/build-windows-cross.sh [setup] [test] [build] [smoke] [render]
 #   setup  install apt packages, the pinned toolchain's Windows target and cargo-xwin
-#   test   cargo test the Windows build of disk, clean and desktop under Wine
+#   test   cargo test disk, clean, desktop and the CPU audio export fixture under Wine
 #   build  cargo build --release desktop and clean (static CRT)
 #   smoke  run the release desktop.exe under Wine (CLI paths that need no GPU)
 #   render draw each page of the release desktop.exe to target/wine-shots/*.png, through
@@ -104,6 +104,8 @@ xwin=(cargo xwin)
 if want test; then
   "${xwin[@]}" test --locked --no-fail-fast --target "$TARGET" -p disk -p clean -p desktop \
     -j "${CARGO_BUILD_JOBS:-2}"
+  "${xwin[@]}" test --locked --target "$TARGET" -p editor-core -j "${CARGO_BUILD_JOBS:-2}" \
+    export::fidelity_tests::export_audio_fidelity_matches_sample_reference -- --ignored --exact --nocapture
 fi
 
 if want build; then
