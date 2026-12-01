@@ -23,9 +23,10 @@ export interface ItemRow {
   favorite: number
   upload_id: string | null
   part_size: number | null
+  cleanup_requested: number
 }
 
-export type NewItem = Omit<ItemRow, 'thumb_key' | 'favorite' | 'status'>
+export type NewItem = Omit<ItemRow, 'thumb_key' | 'favorite' | 'status' | 'cleanup_requested'>
 
 export async function insertPending(db: D1Database, item: NewItem): Promise<void> {
   await db
@@ -62,12 +63,23 @@ export async function getItem(db: D1Database, id: string): Promise<ItemRow | nul
   return await db.prepare(`SELECT * FROM items WHERE id = ?`).bind(id).first<ItemRow>()
 }
 
-export async function markReady(db: D1Database, id: string, thumbKey: string | null): Promise<boolean> {
-  const r = await db
-    .prepare(`UPDATE items SET status = 'ready', upload_id = NULL, thumb_key = ? WHERE id = ? AND status = 'pending'`)
+export async function markReady(db: D1Database, id: string, thumbKey: string | null): Promise<ItemRow | null> {
+  return db
+    .prepare(`UPDATE items SET status = 'ready', upload_id = NULL, thumb_key = ?
+              WHERE id = ? AND status = 'pending' AND cleanup_requested = 0 RETURNING *`)
     .bind(thumbKey, id)
-    .run()
-  return (r.meta.changes ?? 0) > 0
+    .first<ItemRow>()
+}
+
+export async function claimUploadCleanup(
+  db: D1Database, id: string, cutoff: number | null, uploadId: string | null,
+): Promise<ItemRow | null> {
+  return db.prepare(`UPDATE items SET cleanup_requested = 1, upload_id = COALESCE(?, upload_id)
+                     WHERE id = ? AND status = 'pending'
+                       AND (? IS NULL OR cleanup_requested = 1 OR created_at < ?)
+                     RETURNING *`)
+    .bind(uploadId, id, cutoff, cutoff)
+    .first<ItemRow>()
 }
 
 export interface ListParams {
@@ -141,9 +153,10 @@ export async function deleteItemAndShares(db: D1Database, id: string): Promise<v
   ])
 }
 
-export async function listPendingOlderThan(db: D1Database, cutoffMs: number, limit: number): Promise<ItemRow[]> {
+export async function listCleanupCandidates(db: D1Database, cutoffMs: number, limit: number): Promise<ItemRow[]> {
   const r = await db
-    .prepare(`SELECT * FROM items WHERE status = 'pending' AND created_at < ? ORDER BY created_at LIMIT ?`)
+    .prepare(`SELECT * FROM items WHERE status = 'pending' AND (cleanup_requested = 1 OR created_at < ?)
+              ORDER BY created_at LIMIT ?`)
     .bind(cutoffMs, limit)
     .all<ItemRow>()
   return r.results
