@@ -169,3 +169,15 @@ it('aborts a new multipart directly if D1 cannot record its ID or claim cleanup'
     .resolves.toEqual({ removed: 1, failed: 0 })
   expect((await svc.db.prepare('SELECT id FROM items').all()).results).toEqual([])
 })
+
+it('retries object deletion after successfully aborting the local multipart', async () => {
+  const svc = buildServices(baseEnv, new URL(APP))
+  const { item_id: id } = await createUpload(svc, who, { ...input, size: 12 * MIB }) as { item_id: string }
+  const bucket = override(svc.bucket, {
+    delete: vi.fn().mockRejectedValueOnce(new Error('object deletion temporarily unavailable')),
+  })
+  await expect(abortUpload({ ...svc, bucket }, id)).rejects.toThrow('object deletion')
+  expect(await getItem(svc.db, id)).toMatchObject({ cleanup_requested: 1 })
+  await expect(runCleanup(svc)).resolves.toEqual({ removed: 1, failed: 0 })
+  expect(await getItem(svc.db, id)).toBeNull()
+})
