@@ -1,14 +1,17 @@
-//! Thread-owned Win32 global shortcuts; no hooks or input-thread work.
-use std::{collections::HashMap, sync::mpsc, thread};
+//! Thread-owned Win32 global shortcuts.
+use std::{cell::Cell, collections::HashMap, sync::mpsc, thread};
 use windows::Win32::{
-    Foundation::{LPARAM, WPARAM},
-    System::Threading::GetCurrentThreadId,
+    Foundation::{LPARAM, LRESULT, WPARAM},
+    System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
     UI::{
         Input::KeyboardAndMouse::{
-            HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+            GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+            VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
         },
         WindowsAndMessaging::{
-            GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, WM_HOTKEY, WM_QUIT,
+            CallNextHookEx, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_UP,
+            MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
+            UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_HOTKEY, WM_QUIT,
         },
     },
 };
@@ -32,6 +35,55 @@ struct Chord {
     modifiers: u32,
     key: u32,
 }
+const SNIPPING_SHORTCUT: Chord = Chord {
+    modifiers: 8 | 4,
+    key: b'S' as u32,
+};
+
+thread_local! {
+    static SNIPPING_HOTKEY_ID: Cell<usize> = const { Cell::new(0) };
+    static S_PRESS: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+// Windows already owns Win+Shift+S. Intercept only its S press and release,
+// then let the existing message loop dispatch the configured action.
+unsafe extern "system" fn snipping_shortcut_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let key = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        if key.vkCode == SNIPPING_SHORTCUT.key && !key.flags.contains(LLKHF_INJECTED) {
+            if key.flags.contains(LLKHF_UP) {
+                if S_PRESS.take() == Some(true) {
+                    return LRESULT(1);
+                }
+            } else if let Some(swallowed) = S_PRESS.get() {
+                if swallowed {
+                    return LRESULT(1);
+                }
+            } else {
+                let down = |key| unsafe { GetAsyncKeyState(key) < 0 };
+                let swallowed = (down(VK_LWIN.0.into()) || down(VK_RWIN.0.into()))
+                    && down(VK_SHIFT.0.into())
+                    && !down(VK_CONTROL.0.into())
+                    && !down(VK_MENU.0.into())
+                    && unsafe {
+                        PostThreadMessageW(
+                            GetCurrentThreadId(),
+                            WM_HOTKEY,
+                            WPARAM(SNIPPING_HOTKEY_ID.get()),
+                            LPARAM(0),
+                        )
+                    }
+                    .is_ok();
+                S_PRESS.set(Some(swallowed));
+                if swallowed {
+                    return LRESULT(1);
+                }
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
 fn parse(text: &str) -> Result<Option<Chord>, String> {
     if text.trim().is_empty() {
         return Ok(None);
@@ -172,6 +224,7 @@ impl Hotkeys {
                 let mut message = MSG::default();
                 let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
                 let mut registered = Vec::new();
+                let mut snipping_hook = None;
                 let mut statuses = Vec::new();
                 for (i, chord) in parsed.into_iter().enumerate() {
                     let Some(chord) = chord else {
@@ -179,6 +232,23 @@ impl Hotkeys {
                         continue;
                     };
                     let id = i as i32 + 1;
+                    if chord == SNIPPING_SHORTCUT {
+                        SNIPPING_HOTKEY_ID.set(id as usize);
+                        let hook = GetModuleHandleW(windows::core::PCWSTR::null()).and_then(|module| {
+                            SetWindowsHookExW(WH_KEYBOARD_LL, Some(snipping_shortcut_hook), Some(module.into()), 0)
+                        });
+                        match hook {
+                            Ok(hook) => {
+                                snipping_hook = Some(hook);
+                                statuses.push(Status { registered: true, detail: "Replaces the Snipping Tool shortcut while Kielbox runs".into() });
+                            }
+                            Err(error) => statuses.push(Status {
+                                registered: false,
+                                detail: format!("Windows could not activate Win+Shift+S: {error}"),
+                            }),
+                        }
+                        continue;
+                    }
                     match RegisterHotKey(None, id, HOT_KEY_MODIFIERS(chord.modifiers) | MOD_NOREPEAT, chord.key) {
                         Ok(()) => {
                             registered.push(id);
@@ -217,6 +287,9 @@ impl Hotkeys {
                             let _ = tx.try_send(event);
                         }
                     }
+                }
+                if let Some(hook) = snipping_hook {
+                    let _ = UnhookWindowsHookEx(hook);
                 }
                 for id in registered { let _ = UnregisterHotKey(None, id); }
             })?;
@@ -288,6 +361,7 @@ mod tests {
     }
     #[test]
     fn supported_keys_map_to_windows_values() {
+        assert_eq!(parse("Win+Shift+S").unwrap(), Some(SNIPPING_SHORTCUT));
         assert_eq!(
             parse("Ctrl+Shift+F9").unwrap(),
             Some(Chord {
