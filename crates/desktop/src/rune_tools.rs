@@ -341,6 +341,7 @@ impl Drop for State {
 }
 #[derive(Default)]
 pub struct Disk {
+    pub(crate) drives: Option<Vec<String>>,
     tree: Option<disk::disk_usage::DiskUsage>,
     root: usize,
     page: usize,
@@ -1199,26 +1200,8 @@ const TINTS: [u32; 5] = [0x3987e5, 0x9085e9, 0x199e70, 0xd95926, 0xd55181];
 
 pub fn disk_view(s: &AppState) -> El {
     let d = &s.disk;
-    let scan = Btn::new(
-        "disk-scan",
-        if d.tree.is_some() {
-            "Scan another…"
-        } else {
-            "Scan folder…"
-        },
-    )
-    .icon(&icons::FOLDER)
-    .on(|_, tx| {
-        tx.open_folder(
-            Default::default(),
-            |s: &mut AppState, result, _| match result {
-                Ok(Some(path)) => s.disk.start(path, s.wake.clone()),
-                Err(e) => s.notice = e.to_string(),
-                _ => {}
-            },
-        )
-    })
-    .build();
+    #[cfg(windows)]
+    let offer_elevation = d.drives.is_none() && !s.headless && !crate::elevated_disk::is_elevated();
     let mut header = row()
         .w_full()
         .gap(12.0)
@@ -1235,7 +1218,51 @@ pub fn disk_view(s: &AppState) -> El {
                 .build(),
         );
     }
-    header = header.child(scan);
+    if let Some(drives) = &d.drives {
+        header = header.children(drives.iter().map(|drive| {
+            let path = PathBuf::from(drive);
+            Btn::new(format!("disk-drive-{drive}"), drive.clone())
+                .disabled(d.job.is_some())
+                .on(move |s, _| s.disk.start(path.clone(), s.wake.clone()))
+                .build()
+        }));
+    } else {
+        #[cfg(windows)]
+        if offer_elevation {
+            header = header.child(
+                Btn::new("disk-elevate", "Run as administrator…")
+                    .ghost()
+                    .on(|s, _| {
+                        if let Err(error) = crate::elevated_disk::launch() {
+                            s.notice = format!("Could not open administrator Disk Usage: {error}");
+                        }
+                    })
+                    .build(),
+            );
+        }
+        header = header.child(
+            Btn::new(
+                "disk-scan",
+                if d.tree.is_some() {
+                    "Scan another…"
+                } else {
+                    "Scan folder…"
+                },
+            )
+            .icon(&icons::FOLDER)
+            .on(|_, tx| {
+                tx.open_folder(
+                    Default::default(),
+                    |s: &mut AppState, result, _| match result {
+                        Ok(Some(path)) => s.disk.start(path, s.wake.clone()),
+                        Err(e) => s.notice = e.to_string(),
+                        _ => {}
+                    },
+                )
+            })
+            .build(),
+        );
+    }
     let page = col()
         .grow(1.0)
         .min_h(0.0)
@@ -1252,10 +1279,29 @@ pub fn disk_view(s: &AppState) -> El {
                 .gap(8.0)
                 .center()
                 .child(theme::glyph(&icons::DISK, 28.0, c(theme::T3)))
-                .child(theme::h2(if d.job.is_some() { "Scanning…" } else { "Pick a drive or folder" }))
+                .child(theme::h2(if d.job.is_some() {
+                    "Scanning…"
+                } else if let Some(drives) = &d.drives {
+                    if drives.is_empty() {
+                        "No drives found"
+                    } else {
+                        "Pick a drive"
+                    }
+                } else {
+                    "Pick a drive or folder"
+                }))
                 .child(theme::small(
                     "Logical file sizes. Links and offline files are skipped; allocated space can differ.",
-                )),
+                ))
+                .children({
+                    #[cfg(windows)]
+                    {
+                        offer_elevation
+                            .then(|| theme::small("Run as administrator to scan NTFS drives faster."))
+                    }
+                    #[cfg(not(windows))]
+                    None
+                }),
         );
     };
     let node = &tree.nodes[d.root];
@@ -1450,7 +1496,11 @@ pub fn disk_view(s: &AppState) -> El {
                             .align(rune::Align::End),
                     ),
             )
-            .child(path_actions(format!("disk-entry-{id}"), tree.path(id)));
+            .children(
+                d.drives
+                    .is_none()
+                    .then(|| path_actions(format!("disk-entry-{id}"), tree.path(id))),
+            );
     }
     let mut details = col().w_full().gap(6.0)
         .child(theme::small(format!("{} · {:.1}s · {} files · {} folders · {} skipped · {} errors", tree.method.label(), tree.elapsed.as_secs_f64(), node.files, node.directories, node.skipped, node.errors)))
@@ -1470,9 +1520,15 @@ pub fn disk_view(s: &AppState) -> El {
                     .wrap()
                     .selectable(true),
             )
-            .child(path_actions(format!("disk-error-{i}"), error.path.clone()));
+            .children(
+                d.drives
+                    .is_none()
+                    .then(|| path_actions(format!("disk-error-{i}"), error.path.clone())),
+            );
     }
-    details = details.child(path_actions("disk-current".into(), tree.path(d.root)));
+    if d.drives.is_none() {
+        details = details.child(path_actions("disk-current".into(), tree.path(d.root)));
+    }
     let mut crumbs = row().gap(6.0).flex_wrap();
     let mut ancestors = vec![d.root];
     while let Some(parent) = tree.nodes[*ancestors.last().unwrap()].parent {

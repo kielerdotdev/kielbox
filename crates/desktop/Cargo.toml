@@ -35,7 +35,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-platform-verifier = "0.6"
 semver = "=1.0.28"
 tray-icon = { version = "0.24", default-features = false }
-windows = { workspace = true, features = ["Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_Storage_FileSystem", "Win32_System_Power", "Win32_System_Diagnostics_ToolHelp"] }
+windows = { workspace = true, features = ["Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_Storage_FileSystem", "Win32_System_Power", "Win32_System_Registry", "Win32_System_Diagnostics_ToolHelp"] }
 windows-capture = { path = "../windows-capture" }
 recording-tools = { path = "../recording-tools", default-features = false, features = ["audio"] }
 screenshot.workspace = true

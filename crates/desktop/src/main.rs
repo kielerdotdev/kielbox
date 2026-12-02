@@ -3,6 +3,8 @@
 mod cloud;
 mod diagnostics_io;
 #[cfg(windows)]
+mod elevated_disk;
+#[cfg(windows)]
 mod hotkeys;
 #[cfg(windows)]
 mod installation;
@@ -46,6 +48,11 @@ fn main() {
     // and exports through its settings-controlled pipeline instead.
     // SAFETY: this is the first action in main, before any application workers start.
     unsafe { std::env::set_var("RUNE_PERF", "0"); }
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(elevated_disk::ARG)) {
+        elevated_disk::run();
+        return;
+    }
     let startup_started = std::time::Instant::now();
     let args: Vec<String> = std::env::args().collect();
     #[cfg(windows)]
