@@ -170,7 +170,7 @@ fn main() {
             ("cloud-fixture", rune_fixtures::cloud_cards),
             ("capture", |s| s.go(rune_ui::Page::Capture)),
             ("editor", |s| s.page = rune_ui::Page::Editor),
-            ("disk", |s| s.go_disk()),
+            ("disk", |s| s.go(rune_ui::Page::Disk)),
             ("tools", |s| s.go(rune_ui::Page::Tools)),
             ("settings", |s| s.go(rune_ui::Page::Settings)),
         ],
