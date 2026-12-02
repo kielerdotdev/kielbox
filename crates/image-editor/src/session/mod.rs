@@ -985,8 +985,8 @@ impl EditorSession {
         let id = self.doc.peek_next_id();
         let mut obj = Object::new(id, style, kind);
         obj.sanitize();
-        let mut points = vec![start];
-        self.set_create_geometry(&mut obj, tool, start, start, &mut points, mods);
+        let points = vec![start];
+        self.set_create_geometry(&mut obj, tool, start, start, &points, mods);
         self.sync_text(&mut obj);
         let key = if tool == Tool::Text {
             CoalesceKey { kind: "typing", tag: id.0 }
@@ -1032,7 +1032,7 @@ impl EditorSession {
         tool: Tool,
         start: PointF,
         cur: PointF,
-        points: &mut Vec<PointF>,
+        points: &[PointF],
         mods: Modifiers,
     ) {
         let dragged = start.distance(cur) * self.view_scale >= MIN_DRAG_PX;
@@ -1053,16 +1053,19 @@ impl EditorSession {
                 ar.b = b;
             }
             ObjectKind::Freehand(f) => {
-                if mods.shift {
-                    *points = vec![start, geometry::constrain_45(start, cur)];
-                }
-                f.points = shapes::thin_points(points, 0.0);
+                f.points = if mods.shift {
+                    shapes::thin_points(&[start, geometry::constrain_45(start, cur)], 0.0)
+                } else {
+                    shapes::thin_points(points, 0.0)
+                };
             }
             ObjectKind::Highlight(h) if tool == Tool::HighlightPen => {
                 if mods.shift {
-                    *points = vec![start, geometry::constrain_45(start, cur)];
+                    h.points = vec![start, geometry::constrain_45(start, cur)];
+                } else {
+                    h.points.clear();
+                    h.points.extend_from_slice(points);
                 }
-                h.points.clone_from(points);
             }
             ObjectKind::Step(s) => s.center = cur,
             ObjectKind::Cursor(c) => c.pos = cur,

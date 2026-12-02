@@ -37,10 +37,9 @@ fn toolbar_buttons_select_tools() {
     let mut h = ready();
     for (label, tool) in [
         ("Rectangle", ToolId::Rectangle),
-        ("Ellipse", ToolId::Ellipse),
         ("Arrow", ToolId::Arrow),
-        ("Freehand arrow", ToolId::FreehandArrow),
-        ("Text with outline and background", ToolId::TextBoxed),
+        ("Pen", ToolId::Freehand),
+        ("Text", ToolId::Text),
         ("Speech balloon", ToolId::Balloon),
         ("Step number", ToolId::Step),
         ("Magnify", ToolId::Magnify),
@@ -65,7 +64,7 @@ fn letter_shortcuts_pick_tools() {
     for (k, tool) in [
         (Key::R, Tool::Rectangle),
         (Key::E, Tool::Ellipse),
-        (Key::L, Tool::Line),
+        (Key::L, Tool::Freehand),
         (Key::T, Tool::Text),
         (Key::V, Tool::Select),
     ] {

@@ -31,17 +31,15 @@ use toolkit::{
 };
 
 /// Tools offered under the selection, in toolbar order.
-const TOOLS: [a::Tool; 11] = [
+const TOOLS: [a::Tool; 9] = [
     a::Tool::Rectangle,
     a::Tool::Ellipse,
     a::Tool::Arrow,
-    a::Tool::Line,
     a::Tool::Freehand,
     a::Tool::Text,
     a::Tool::Step,
     a::Tool::Highlight,
     a::Tool::Blur,
-    a::Tool::Pixelate,
     a::Tool::Magnify,
 ];
 const BAR_H: f32 = 44.0;
@@ -718,13 +716,11 @@ fn on_key(s: &mut Shot, event: &KeyEvent, tx: &mut Tx) -> bool {
                 "r" => Some(Some(a::Tool::Rectangle)),
                 "e" | "c" => Some(Some(a::Tool::Ellipse)),
                 "a" => Some(Some(a::Tool::Arrow)),
-                "l" => Some(Some(a::Tool::Line)),
-                "f" | "p" => Some(Some(a::Tool::Freehand)),
+                "f" | "l" | "p" => Some(Some(a::Tool::Freehand)),
                 "t" => Some(Some(a::Tool::Text)),
                 "n" => Some(Some(a::Tool::Step)),
                 "h" => Some(Some(a::Tool::Highlight)),
                 "b" => Some(Some(a::Tool::Blur)),
-                "x" => Some(Some(a::Tool::Pixelate)),
                 "m" => Some(Some(a::Tool::Magnify)),
                 _ => None,
             };
@@ -983,7 +979,11 @@ fn toolbar(session: &Session) -> El {
     for tool in TOOLS {
         bar = bar.child(icon_button(
             format!("shot-{tool:?}"),
-            tool_name(tool),
+            if tool == a::Tool::Freehand {
+                "Pen (hold Shift for a straight stroke)".into()
+            } else {
+                tool_name(tool)
+            },
             tool_icon(tool),
             session.tool == Some(tool),
             move |s| {

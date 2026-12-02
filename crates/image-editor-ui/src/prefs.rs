@@ -91,8 +91,6 @@ pub struct Prefs {
     pub png_fast: bool,
     /// Folder of the last open/save dialog.
     pub last_dir: Option<PathBuf>,
-    /// Variant chosen in the blur/pixelate toolbar slot.
-    pub blur_variant: ToolId,
     /// Variant chosen in the highlighter toolbar slot.
     pub highlight_variant: ToolId,
     /// Remembered style of the plain text tool (the engine has one Text preset; the toolbar's
@@ -114,7 +112,6 @@ impl Default for Prefs {
             jpeg_quality: 90,
             png_fast: false,
             last_dir: None,
-            blur_variant: ToolId::Blur,
             highlight_variant: ToolId::Highlight,
             text_plain: None,
             text_boxed: None,
@@ -217,10 +214,11 @@ impl Prefs {
         self.window = self.window.sanitized();
         self.jpeg_quality = self.jpeg_quality.clamp(1, 100);
         self.recent_colors.truncate(MAX_RECENT_COLORS);
-        // The variants must be the tools the slots actually hold.
-        if !matches!(self.blur_variant, ToolId::Blur | ToolId::Pixelate) {
-            self.blur_variant = ToolId::Blur;
-        }
+        self.last_tool = match self.last_tool {
+            ToolId::Line => ToolId::Freehand,
+            ToolId::Pixelate => ToolId::Blur,
+            tool => tool,
+        };
         if !matches!(self.highlight_variant, ToolId::Highlight | ToolId::HighlightPen) {
             self.highlight_variant = ToolId::Highlight;
         }
@@ -309,11 +307,11 @@ mod tests {
         let w = WindowPrefs { width: f32::NAN, ..WindowPrefs::default() }.sanitized();
         assert_eq!(w, WindowPrefs::default());
 
-        let mut p = Prefs { jpeg_quality: 0, blur_variant: ToolId::Rectangle, ..Prefs::default() };
+        let mut p = Prefs { jpeg_quality: 0, last_tool: ToolId::Pixelate, ..Prefs::default() };
         p.recent_colors = (0..40).map(|i| Color::rgb(i, 0, 0)).collect();
         p.sanitize();
         assert_eq!(p.jpeg_quality, 1);
-        assert_eq!(p.blur_variant, ToolId::Blur);
+        assert_eq!(p.last_tool, ToolId::Blur);
         assert_eq!(p.recent_colors.len(), MAX_RECENT_COLORS);
     }
 

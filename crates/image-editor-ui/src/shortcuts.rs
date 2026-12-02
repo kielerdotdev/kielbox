@@ -224,7 +224,7 @@ fn build() -> Vec<Shortcut> {
         tool(Chord::key(K::R), ToolId::Rectangle),
         tool(Chord::key(K::E), ToolId::Ellipse),
         tool(Chord::key(K::P), ToolId::Freehand),
-        tool(Chord::key(K::L), ToolId::Line),
+        tool(Chord::key(K::L), ToolId::Freehand),
         tool(Chord::key(K::A), ToolId::Arrow),
         tool(Chord::shift(K::A), ToolId::FreehandArrow),
         tool(Chord::key(K::T), ToolId::Text),
@@ -238,7 +238,6 @@ fn build() -> Vec<Shortcut> {
         tool(Chord::key(K::K), ToolId::Cursor),
         tool(Chord::key(K::X), ToolId::Eraser),
         tool(Chord::key(K::U), ToolId::Blur),
-        tool(Chord::shift(K::U), ToolId::Pixelate),
         tool(Chord::key(K::G), ToolId::Grid),
         tool(Chord::key(K::H), ToolId::Highlight),
         tool(Chord::shift(K::H), ToolId::HighlightPen),
@@ -296,7 +295,7 @@ mod tests {
     #[test]
     fn every_toolbar_tool_has_a_letter() {
         for t in ToolId::ALL {
-            if t == ToolId::CutOut {
+            if matches!(t, ToolId::CutOut | ToolId::Line | ToolId::Pixelate) {
                 continue;
             }
             let c = primary_for(&Action::SetTool(t)).unwrap_or_else(|| panic!("{t:?}"));

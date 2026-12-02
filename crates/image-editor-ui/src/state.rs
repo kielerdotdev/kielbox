@@ -161,12 +161,11 @@ impl AppState {
         self.output.is_some()
     }
 
-    /// Selects a tool, remembering slot variants (blur/pixelate, highlighter).
+    /// Selects a tool, remembering the highlighter variant.
     pub fn select_tool(&mut self, tool: ToolId) {
         self.tool = tool;
         self.eyedropper = None;
         match tool {
-            ToolId::Blur | ToolId::Pixelate => self.prefs.blur_variant = tool,
             ToolId::Highlight | ToolId::HighlightPen => self.prefs.highlight_variant = tool,
             _ => {}
         }
@@ -177,8 +176,8 @@ impl AppState {
 
     /// The tool a toolbar slot currently shows (the remembered variant for multi-tool slots).
     pub fn slot_tool(&self, slot: &Slot) -> ToolId {
-        if slot.contains(self.prefs.blur_variant) && slot.variants.len() > 1 {
-            return self.prefs.blur_variant;
+        if slot.contains(self.tool) {
+            return self.tool;
         }
         if slot.contains(self.prefs.highlight_variant) && slot.variants.len() > 1 {
             return self.prefs.highlight_variant;
@@ -294,20 +293,18 @@ mod tests {
     #[test]
     fn slot_variants_are_remembered() {
         let mut s = st();
-        let slot = AppState::slot_of(ToolId::Blur).unwrap();
-        assert_eq!(s.slot_tool(slot), ToolId::Blur);
-        s.select_tool(ToolId::Pixelate);
-        assert_eq!(s.slot_tool(slot), ToolId::Pixelate);
-        s.select_tool(ToolId::Rectangle);
-        assert_eq!(s.slot_tool(slot), ToolId::Pixelate, "variant sticks after leaving the slot");
-        assert_eq!(s.prefs.last_tool, ToolId::Rectangle);
+        let shapes = AppState::slot_of(ToolId::Rectangle).unwrap();
+        assert_eq!(s.slot_tool(shapes), ToolId::Rectangle);
+        s.select_tool(ToolId::Ellipse);
+        assert_eq!(s.slot_tool(shapes), ToolId::Ellipse);
+        assert_eq!(s.prefs.last_tool, ToolId::Ellipse);
         let hl = AppState::slot_of(ToolId::HighlightPen).unwrap();
         assert_eq!(s.slot_tool(hl), ToolId::Highlight);
         s.select_tool(ToolId::HighlightPen);
         assert_eq!(s.slot_tool(hl), ToolId::HighlightPen);
-        // Single tool slots are unaffected.
-        let rect = AppState::slot_of(ToolId::Rectangle).unwrap();
-        assert_eq!(s.slot_tool(rect), ToolId::Rectangle);
+        s.select_tool(ToolId::Select);
+        assert_eq!(s.slot_tool(hl), ToolId::HighlightPen);
+        assert_eq!(s.slot_tool(shapes), ToolId::Rectangle);
     }
 
     #[test]

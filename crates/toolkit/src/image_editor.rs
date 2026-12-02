@@ -356,10 +356,10 @@ impl Actor {
         if queue.len() >= 256 {
             bail!("Image editor is busy; try again after rendering finishes");
         }
-        // A keyboard F may be queued immediately before its first stroke,
+        // A pen shortcut may be queued immediately before its first stroke,
         // before the Actor can publish its tool. Preserve those samples
         // conservatively until the next explicit toolbar Tool command.
-        if matches!(&command, Command::CanvasInput { key: a::Key::Char('f' | 'F'), modifiers, .. } if !modifiers.ctrl && !modifiers.alt) {
+        if matches!(&command, Command::CanvasInput { key: a::Key::Char('f' | 'F' | 'l' | 'L'), modifiers, .. } if !modifiers.ctrl && !modifiers.alt) {
             self.queue.preserve_moves.store(true, Ordering::Relaxed);
         }
         if let Command::Tool(tool) = &command {
@@ -628,9 +628,9 @@ fn merge_preview(slot: &mut Option<Preview>, mut preview: Preview) {
 pub fn annotation_tool_shortcut(key: char) -> Option<a::Tool> {
     Some(match key.to_ascii_lowercase() {
         'v' => a::Tool::Select, 'a' => a::Tool::Arrow, 'r' => a::Tool::Rectangle,
-        'e' | 'c' => a::Tool::Ellipse, 'f' => a::Tool::Freehand, 'l' => a::Tool::Line,
+        'e' | 'c' => a::Tool::Ellipse, 'f' | 'l' => a::Tool::Freehand,
         't' => a::Tool::Text, 'n' => a::Tool::Step, 'h' => a::Tool::Highlight,
-        'b' => a::Tool::Blur, 'p' => a::Tool::Pixelate, 'o' => a::Tool::Balloon,
+        'b' => a::Tool::Blur, 'o' => a::Tool::Balloon,
         'm' => a::Tool::Magnify, 's' => a::Tool::Spotlight, _ => return None,
     })
 }
