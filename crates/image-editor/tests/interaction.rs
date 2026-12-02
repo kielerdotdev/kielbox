@@ -132,6 +132,25 @@ fn freehand_collects_points_in_one_step() {
 }
 
 #[test]
+fn shift_straightens_the_pen_until_released() {
+    let mut s = session();
+    s.set_tool(Tool::Freehand);
+    let start = p(10.0, 10.0);
+    let bend = p(20.0, 35.0);
+    let end = p(60.0, 10.0);
+    s.pointer_down(start, NONE, None);
+    s.pointer_move(bend, NONE, None);
+    s.pointer_move(end, Modifiers::SHIFT, None);
+    let ObjectKind::Freehand(f) = &s.document().objects()[0].kind else { panic!() };
+    assert_eq!(f.points, [start, end]);
+
+    s.pointer_up(end, NONE);
+    let ObjectKind::Freehand(f) = &s.document().objects()[0].kind else { panic!() };
+    assert_eq!(f.points, [start, bend, end]);
+    assert_eq!(s.history().undo_len(), 1);
+}
+
+#[test]
 fn select_move_and_undo() {
     let mut s = session();
     s.set_tool(Tool::Rectangle);

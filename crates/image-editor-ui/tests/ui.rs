@@ -37,10 +37,9 @@ fn toolbar_buttons_select_tools() {
     let mut h = ready();
     for (label, tool) in [
         ("Rectangle", ToolId::Rectangle),
-        ("Ellipse", ToolId::Ellipse),
         ("Arrow", ToolId::Arrow),
-        ("Freehand arrow", ToolId::FreehandArrow),
-        ("Text with outline and background", ToolId::TextBoxed),
+        ("Pen", ToolId::Freehand),
+        ("Text", ToolId::Text),
         ("Speech balloon", ToolId::Balloon),
         ("Step number", ToolId::Step),
         ("Magnify", ToolId::Magnify),
@@ -65,7 +64,7 @@ fn letter_shortcuts_pick_tools() {
     for (k, tool) in [
         (Key::R, Tool::Rectangle),
         (Key::E, Tool::Ellipse),
-        (Key::L, Tool::Line),
+        (Key::L, Tool::Freehand),
         (Key::T, Tool::Text),
         (Key::V, Tool::Select),
     ] {
@@ -126,12 +125,10 @@ fn shift_constrains_to_a_square_and_alt_draws_from_the_centre() {
 fn all_drawing_tools_create_their_objects() {
     let mut h = ready();
     for (tool_key, mods, expect) in [
-        (Key::L, Modifiers::NONE, "line"),
         (Key::A, Modifiers::NONE, "arrow"),
         (Key::P, Modifiers::NONE, "freehand"),
         (Key::A, Modifiers::SHIFT, "freehand_arrow"),
         (Key::U, Modifiers::NONE, "blur"),
-        (Key::U, Modifiers::SHIFT, "pixelate"),
         (Key::M, Modifiers::NONE, "magnify"),
         (Key::S, Modifiers::NONE, "spotlight"),
         (Key::G, Modifiers::NONE, "grid"),

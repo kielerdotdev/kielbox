@@ -78,6 +78,8 @@ pub struct Preview {
     pub scale: f32,
     /// Raster density is independent of logical zoom and tool coordinates.
     pub raster_density: f32,
+    /// Dimensions addressed by the dirty raster tiles.
+    pub raster_size: (u32, u32),
     /// Raster cover origin in logical preview pixels (may be slightly negative).
     pub raster_offset: (f32, f32),
     pub detail_limited: bool,
@@ -223,11 +225,12 @@ impl Actor {
     }
     /// Preserve native desktop pixels for common multi-monitor layouts, with a 64 MiB raster budget.
     pub fn desktop(frame: Frame) -> Result<Self> {
+        const DESKTOP_WORK_PIXELS: u64 = 16 * 1024 * 1024;
         let mut width = frame.width().clamp(1, 16384);
         let mut height = frame.height().clamp(1, 16384);
         let pixels = width as u64 * height as u64;
-        if pixels > 16_777_216 {
-            let scale = (16_777_216.0 / pixels as f64).sqrt();
+        if pixels > DESKTOP_WORK_PIXELS {
+            let scale = (DESKTOP_WORK_PIXELS as f64 / pixels as f64).sqrt();
             width = (width as f64 * scale).floor().max(1.) as u32;
             height = (height as f64 * scale).floor().max(1.) as u32;
         }
@@ -236,6 +239,7 @@ impl Actor {
             View {
                 width,
                 height,
+                work_pixels: DESKTOP_WORK_PIXELS,
                 ..View::default()
             },
         )
@@ -356,10 +360,10 @@ impl Actor {
         if queue.len() >= 256 {
             bail!("Image editor is busy; try again after rendering finishes");
         }
-        // A keyboard F may be queued immediately before its first stroke,
+        // A pen shortcut may be queued immediately before its first stroke,
         // before the Actor can publish its tool. Preserve those samples
         // conservatively until the next explicit toolbar Tool command.
-        if matches!(&command, Command::CanvasInput { key: a::Key::Char('f' | 'F'), modifiers, .. } if !modifiers.ctrl && !modifiers.alt) {
+        if matches!(&command, Command::CanvasInput { key: a::Key::Char('f' | 'F' | 'l' | 'L'), modifiers, .. } if !modifiers.ctrl && !modifiers.alt) {
             self.queue.preserve_moves.store(true, Ordering::Relaxed);
         }
         if let Command::Tool(tool) = &command {
@@ -411,6 +415,7 @@ struct View {
     width: u32,
     height: u32,
     zoom: Option<f32>,
+    work_pixels: u64,
     pan: (f32, f32),
 }
 impl Default for View {
@@ -421,6 +426,7 @@ impl Default for View {
             width: 1280,
             height: 800,
             zoom: None,
+            work_pixels: PREVIEW_WORK_PIXELS,
             pan: (0., 0.),
         }
     }
@@ -506,7 +512,7 @@ fn publish(
     slot: &Mutex<Option<Preview>>,
     cache: &mut RasterCache,
 ) {
-    publish_with_work_budget(session, view, slot, cache, PREVIEW_WORK_PIXELS);
+    publish_with_work_budget(session, view, slot, cache, view.work_pixels);
 }
 fn publish_with_work_budget(
     session: &mut a::EditorSession,
@@ -521,8 +527,8 @@ fn publish_with_work_budget(
         .min(view.height as f32 / ch.max(1) as f32)
         .min(1.);
     let scale = view.zoom.unwrap_or(fit).clamp(0.02, 8.);
-    let width = ((cw as f32 * scale).ceil() as u32).min(view.width).max(1);
-    let height = ((ch as f32 * scale).ceil() as u32).min(view.height).max(1);
+    let width = ((cw as f32 * scale).round() as u32).min(view.width).max(1);
+    let height = ((ch as f32 * scale).round() as u32).min(view.height).max(1);
     let ox = ((cw as f32 * scale - width as f32) / 2. + view.pan.0)
         .clamp(0., (cw as f32 * scale - width as f32).max(0.));
     let oy = ((ch as f32 * scale - height as f32) / 2. + view.pan.1)
@@ -596,6 +602,7 @@ fn publish_with_work_budget(
         canvas: (cw, ch),
         scale,
         raster_density: density,
+        raster_size: (raster.viewport.width, raster.viewport.height),
         raster_offset: ((f64::from(raster.viewport.x) / f64::from(density) - f64::from(viewport.x)) as f32,
             (f64::from(raster.viewport.y) / f64::from(density) - f64::from(viewport.y)) as f32),
         detail_limited: density < 1.,
@@ -628,9 +635,9 @@ fn merge_preview(slot: &mut Option<Preview>, mut preview: Preview) {
 pub fn annotation_tool_shortcut(key: char) -> Option<a::Tool> {
     Some(match key.to_ascii_lowercase() {
         'v' => a::Tool::Select, 'a' => a::Tool::Arrow, 'r' => a::Tool::Rectangle,
-        'e' | 'c' => a::Tool::Ellipse, 'f' => a::Tool::Freehand, 'l' => a::Tool::Line,
+        'e' | 'c' => a::Tool::Ellipse, 'f' | 'l' => a::Tool::Freehand,
         't' => a::Tool::Text, 'n' => a::Tool::Step, 'h' => a::Tool::Highlight,
-        'b' => a::Tool::Blur, 'p' => a::Tool::Pixelate, 'o' => a::Tool::Balloon,
+        'b' => a::Tool::Blur, 'o' => a::Tool::Balloon,
         'm' => a::Tool::Magnify, 's' => a::Tool::Spotlight, _ => return None,
     })
 }
@@ -825,8 +832,12 @@ fn apply_with_clipboard(
             view.pan = (0., 0.);
         }
         Command::Pan(x, y) => {
-            view.pan.0 += x;
-            view.pan.1 += y;
+            let (w, h) = session.document().canvas_size();
+            let scale = view.zoom.unwrap_or(1.).clamp(0.02, 8.);
+            let max_x = (w as f32 * scale - view.width as f32).max(0.) / 2.;
+            let max_y = (h as f32 * scale - view.height as f32).max(0.) / 2.;
+            view.pan.0 = (view.pan.0 + x).clamp(-max_x, max_x);
+            view.pan.1 = (view.pan.1 + y).clamp(-max_y, max_y);
         }
         Command::ApplyCrop => session.apply_crop()?,
         Command::Rotate => session.orient(a::object::Orient::Rotate90)?,
@@ -1021,6 +1032,7 @@ mod tests {
         let plan = a::Renderer::plan_preview_raster(session.document(), after.scale, logical, budget);
         assert!(plan.work_pixels <= budget);
         assert_eq!(plan.density, after.raster_density);
+        assert_eq!(after.raster_size, (plan.viewport.width, plan.viewport.height));
         let mut expected = session.render(&a::RenderOptions {
             scale: after.scale * plan.density, viewport: Some(plan.viewport), ..Default::default()
         }).into_data();
@@ -1786,11 +1798,12 @@ mod tests {
     }
     #[test]
     fn desktop_preview_preserves_native_pixels_beyond_single_monitor_width() {
-        let actor = Actor::desktop(effects::solid_frame(5120, 10, [30, 60, 90, 255])).unwrap();
+        let actor = Actor::desktop(effects::solid_frame(5120, 1800, [30, 60, 90, 255])).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             if let Some(preview) = actor.take_preview() {
-                assert_eq!((preview.width, preview.height), (5120, 10));
+                assert_eq!(preview.raster_size, (5120, 1800));
+                assert_eq!(preview.raster_density, 1.);
                 assert_eq!(preview.scale, 1.);
                 break;
             }

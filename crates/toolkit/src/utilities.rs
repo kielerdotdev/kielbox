@@ -164,13 +164,9 @@ impl Output {
     }
     pub fn prepare(mut self) -> Result<Self> {
         if let Some(f) = &self.image {
-            let (w, h) = fit(f.width(), f.height(), 1000, 600);
-            let p = fx::resize(f, w, h, fx::ResizeFilter::Bilinear)?;
-            let mut bytes = p.into_data();
-            for p in bytes.as_chunks_mut::<4>().0 {
-                p.swap(0, 2);
-            }
-            self.preview = Some((w, h, bytes));
+            let (w, h) = fit(f.width(), f.height(), 1600, 1200);
+            let pixels = fx::resize(f, w, h, fx::ResizeFilter::Lanczos3)?.into_bgra8()?;
+            self.preview = Some((w, h, pixels.into_data()));
         }
         Ok(self)
     }

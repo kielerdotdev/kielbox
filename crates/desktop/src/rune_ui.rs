@@ -74,7 +74,7 @@ pub enum JobResult {
     Notice(String),
     Trash(Vec<(PathBuf, PathBuf)>),
     Restored(Vec<(PathBuf, PathBuf)>, String),
-    Capture(PathBuf),
+    Capture(PathBuf, Option<String>),
     /// A screenshot saved straight to the library.
     Saved,
     /// Work that reports elsewhere (the screenshot overlay).
@@ -411,7 +411,7 @@ impl State {
         }
     }
 
-    /// Go to a rail section (Library, Capture, Tools, Settings).
+    /// Go to a rail section.
     pub fn go(&mut self, page: Page) {
         if page != Page::Settings && self.binding_row.is_some() {
             self.set_binding_row(None);
@@ -419,14 +419,10 @@ impl State {
         self.page = page;
         if matches!(
             page,
-            Page::Library | Page::Capture | Page::Tools | Page::Settings
+            Page::Library | Page::Capture | Page::Tools | Page::Disk | Page::Settings
         ) {
             self.section = page;
         }
-    }
-    pub fn go_disk(&mut self) {
-        self.page = Page::Disk;
-        self.section = Page::Tools;
     }
     pub fn open(&mut self, path: PathBuf) {
         if !self.editor.prepare_to_leave() {
@@ -634,9 +630,14 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
                 );
                 s.refresh();
             }
-            Ok(JobResult::Capture(path)) => {
+            Ok(JobResult::Capture(path, clipboard_error)) => {
                 s.refresh();
                 s.open(path);
+                if let Some(error) = clipboard_error {
+                    s.notify(NoticeKind::Error, format!("Screenshot saved. {error}"));
+                } else {
+                    s.notify(NoticeKind::Success, "Screenshot saved and copied.");
+                }
             }
             Ok(JobResult::Saved) => {
                 s.refresh();
@@ -910,8 +911,9 @@ fn rail(s: &State) -> El {
         (Page::Library, "library", &icons::LIBRARY, "Library"),
         (Page::Capture, "capture", &icons::CAPTURE, "Capture"),
         (Page::Tools, "tools", &icons::TOOLS, "Tools"),
+        (Page::Disk, "disk", &icons::DISK, "Disk usage"),
     ] {
-        let on = s.page == page || (page == Page::Tools && s.page == Page::Disk);
+        let on = s.page == page;
         nav = nav.child(
             theme::rail_item(&format!("nav-{key}"), i, title, on, move |s, _| s.go(page))
                 .no_window_drag(),
@@ -980,6 +982,7 @@ fn section_tab(page: Page) -> (&'static rune::Icon, &'static str) {
     match page {
         Page::Capture => (&icons::CAPTURE, "Capture"),
         Page::Tools => (&icons::TOOLS, "Tools"),
+        Page::Disk => (&icons::DISK, "Disk usage"),
         Page::Settings => (&icons::SETTINGS, "Settings"),
         _ => (&icons::LIBRARY, "Library"),
     }
@@ -1035,21 +1038,6 @@ fn titlebar(s: &State, trailing: f32) -> El {
             Some(Box::new(|s: &mut State, _| {
                 s.tools.close();
                 if s.page == Page::Tools && s.section != Page::Tools {
-                    s.page = s.section;
-                }
-            })),
-        ));
-    }
-    if s.page == Page::Disk || s.disk.tree.is_some() {
-        tabs = tabs.child(theme::tab(
-            "tab-disk",
-            theme::glyph(&icons::DISK, 15.0, theme::c(theme::T3)),
-            "Disk usage",
-            s.page == Page::Disk,
-            |s, _| s.page = Page::Disk,
-            Some(Box::new(|s: &mut State, _| {
-                s.disk.close();
-                if s.page == Page::Disk {
                     s.page = s.section;
                 }
             })),
@@ -2122,20 +2110,11 @@ fn settings_storage(s: &State) -> El {
                     )
                 })
                 .build(),
-            false,
-        ))
-        .child(theme::setting(
-            "Disk usage",
-            Some("See what takes space on a drive or folder"),
-            Btn::new("open-disk", "Open")
-                .ghost()
-                .on(|s, _| s.go_disk())
-                .build(),
             true,
         ));
     #[cfg(windows)]
     if let Some(installation) = crate::installation::current() {
-        content = content.child(theme::setting("Data workspace", Some(&installation.working_directory.display().to_string()),
+        content = content.child(theme::hr()).child(theme::setting("Data workspace", Some(&installation.working_directory.display().to_string()),
             Btn::new("use-existing-data", "Use existing data…")
                 .disabled(installation.configuration_path.is_none())
                 .on(|_, tx| tx.open_folder(rune::FileDialogOptions::default(), |s: &mut State, result, _| {
@@ -2308,12 +2287,13 @@ mod rune_tests {
         for (page, key) in [
             (Page::Capture, "nav-capture"),
             (Page::Tools, "nav-tools"),
-            (Page::Disk, "tools-disk"),
+            (Page::Disk, "nav-disk"),
             (Page::Settings, "nav-settings"),
             (Page::Library, "nav-library"),
         ] {
             click(&mut rt, key);
             assert!(rt.state.page == page, "{key} did not open its page");
+            assert!(rt.state.section == page, "{key} did not select its section");
         }
         click(&mut rt, "nav-status");
         assert!(

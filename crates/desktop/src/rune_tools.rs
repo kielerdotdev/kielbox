@@ -238,21 +238,10 @@ impl State {
                         let frame = capturer
                             .with(|source| source.capture_desktop(&Default::default()))
                             .map_err(|e| e.to_string())?;
-                        let selection =
-                            screenshot_overlay::select(screenshot_overlay::OverlayInput {
-                                desktop: frame.clone(),
-                                monitors: vec![],
-                                windows: vec![],
-                                options: Default::default(),
-                            })
-                            .map_err(|e| e.to_string())?;
-                        let screenshot_overlay::OverlayOutcome::Selected(selection) = selection
-                        else {
+                        let monitors = capturer.monitors().unwrap_or_default();
+                        let Some(frame) = select_frozen_region(frame, monitors)? else {
                             return Err("Capture cancelled.".into());
                         };
-                        let frame = frame
-                            .crop_desktop(selection.rect)
-                            .map_err(|e| e.to_string())?;
                         let request = util::Request {
                             tool,
                             files: vec![],
@@ -352,7 +341,7 @@ impl Drop for State {
 }
 #[derive(Default)]
 pub struct Disk {
-    pub tree: Option<disk::disk_usage::DiskUsage>,
+    tree: Option<disk::disk_usage::DiskUsage>,
     root: usize,
     page: usize,
     job: Option<mpsc::Receiver<Result<disk::disk_usage::DiskUsage, String>>>,
@@ -488,46 +477,45 @@ pub fn tool_icon(tool: util::Tool) -> &'static rune::Icon {
         Windows => &icons::WINDOW,
     }
 }
-/// Tools grouped by the task they serve. `None` is Disk usage, which has its own page.
-const GROUPS: [(&str, &[Option<util::Tool>]); 5] = [
+/// Tools grouped by the task they serve.
+const GROUPS: [(&str, &[util::Tool]); 5] = [
     (
         "Screen",
-        &[Some(util::Tool::Color), Some(util::Tool::Windows)],
+        &[util::Tool::Color, util::Tool::Windows],
     ),
     (
         "Read",
         &[
-            Some(util::Tool::Ocr),
-            Some(util::Tool::QrDecode),
-            Some(util::Tool::Clipboard),
+            util::Tool::Ocr,
+            util::Tool::QrDecode,
+            util::Tool::Clipboard,
         ],
     ),
     (
         "Images",
         &[
-            Some(util::Tool::Viewer),
-            Some(util::Tool::Beautify),
-            Some(util::Tool::Effects),
-            Some(util::Tool::Combine),
-            Some(util::Tool::Split),
-            Some(util::Tool::Convert),
-            Some(util::Tool::Thumbnail),
+            util::Tool::Viewer,
+            util::Tool::Beautify,
+            util::Tool::Effects,
+            util::Tool::Combine,
+            util::Tool::Split,
+            util::Tool::Convert,
+            util::Tool::Thumbnail,
         ],
     ),
     (
         "Video",
         &[
-            Some(util::Tool::VideoConvert),
-            Some(util::Tool::VideoThumbnail),
+            util::Tool::VideoConvert,
+            util::Tool::VideoThumbnail,
         ],
     ),
     (
         "Files",
         &[
-            Some(util::Tool::QrEncode),
-            Some(util::Tool::Hash),
-            Some(util::Tool::Index),
-            None,
+            util::Tool::QrEncode,
+            util::Tool::Hash,
+            util::Tool::Index,
         ],
     ),
 ];
@@ -564,20 +552,14 @@ pub fn view(s: &AppState) -> El {
             .gap(0.0)
             .child(theme::section_label(group).px(10.0).pb(6.0));
         let mut any = false;
-        for tool in tools {
-            let (key, i, title) = match tool {
-                Some(t) => (format!("tools-{t:?}"), tool_icon(*t), tool_title(*t)),
-                None => (
-                    "tools-disk".to_string(),
-                    &icons::DISK as &rune::Icon,
-                    "Disk usage",
-                ),
-            };
+        for &tool in tools {
+            let key = format!("tools-{tool:?}");
+            let i = tool_icon(tool);
+            let title = tool_title(tool);
             if !query.is_empty() && !title.to_lowercase().contains(&query) {
                 continue;
             }
             any = true;
-            let tool = *tool;
             section = section.child(
                 row()
                     .key(key)
@@ -590,10 +572,7 @@ pub fn view(s: &AppState) -> El {
                     .center_y()
                     .radius(6.0)
                     .hover(theme::white(0.05))
-                    .on_press(move |s: &mut AppState| match tool {
-                        Some(t) => open_tool(s, t),
-                        None => s.go_disk(),
-                    })
+                    .on_press(move |s: &mut AppState| open_tool(s, tool))
                     .child(theme::glyph(i, 17.0, c(theme::T3)))
                     .child(
                         rune::text(title)
@@ -649,11 +628,12 @@ fn capture_utility(s: &mut AppState) {
     if let Some(overlay) = s.shot.clone() {
         let ticket = s.tools.capture_ticket();
         let folder = s.preferences.folder.clone();
+        let app = s.handle.clone();
         s.job(move || {
             let capturer = toolkit::services::ScreenCapturer::detect(None, toolkit::services::LastRegionStore::none());
             let frame = capturer.with(|source| source.capture_desktop(&Default::default())).map_err(|e| e.to_string())?;
-            let frame = crate::rune_shot::monitor_under_pointer().and_then(|monitor| frame.crop_desktop(monitor.bounds).ok()).unwrap_or(frame);
-            crate::rune_shot::begin_for_utility(&overlay, frame, folder, move |s, path| {
+            let monitors = capturer.monitors().unwrap_or_default();
+            let complete = move |s: &mut AppState, path: std::path::PathBuf| {
                 if !s.tools.open || s.tools.capture_ticket() != ticket || s.tools.job.is_some() {
                     return Err("The originating utility changed. Open the saved image in the intended tool.".into());
                 }
@@ -661,7 +641,22 @@ fn capture_utility(s: &mut AppState) {
                 s.tools.run(s.wake.clone());
                 s.page = ui::Page::Tools;
                 Ok(())
-            });
+            };
+            if crate::rune_shot::supports_inline_capture(&frame, &monitors) {
+                crate::rune_shot::begin_for_utility(&overlay, frame, folder, monitors, complete);
+            } else {
+                let app = app.ok_or("The utility window is unavailable.")?;
+                let Some(frame) = select_frozen_region(frame, monitors)? else {
+                    return Ok(JobResult::Notice("Capture cancelled.".into()));
+                };
+                let path = save_screenshot(&folder, &frame)?;
+                app.update(move |s, _| {
+                    s.refresh();
+                    if let Err(message) = complete(s, path) {
+                        s.notice = message;
+                    }
+                });
+            }
             Ok(JobResult::Quiet)
         });
         return;
@@ -1062,7 +1057,7 @@ fn tool_page(s: &AppState) -> El {
     {
         output_box = output_box.child(
             el().w_full()
-                .h(220.0)
+                .h(if t.tool == util::Tool::Viewer { 420.0 } else { 220.0 })
                 .radius(4.0)
                 .native_surface(&t.surface, rune::SurfaceFit::Fit),
         );
@@ -1199,16 +1194,6 @@ fn tool_page(s: &AppState) -> El {
         ))
 }
 
-impl Disk {
-    pub fn close(&mut self) {
-        self.cancel.cancel();
-        self.job = None;
-        self.tree = None;
-        self.root = 0;
-        self.message.clear();
-    }
-}
-
 /// Treemap colours from the design, cycled over the largest entries.
 const TINTS: [u32; 5] = [0x3987e5, 0x9085e9, 0x199e70, 0xd95926, 0xd55181];
 
@@ -1239,7 +1224,6 @@ pub fn disk_view(s: &AppState) -> El {
         .gap(12.0)
         .center_y()
         .flex_wrap()
-        .child(back("disk-back", "Tools", |s, _| s.go(ui::Page::Tools)))
         .child(theme::h1("Disk usage"))
         .child(theme::spacer())
         .child(theme::small(d.message.clone()));
@@ -1533,7 +1517,6 @@ pub fn disk_view(s: &AppState) -> El {
 pub fn screenshot(s: &mut AppState, target: toolkit::core::workflow::CaptureTarget) {
     use toolkit::core::workflow::CaptureTarget;
     let folder = s.preferences.folder.clone();
-    #[cfg(windows)]
     let overlay = s.shot.clone();
     s.job(move || {
         let capturer = toolkit::services::ScreenCapturer::detect(
@@ -1552,33 +1535,48 @@ pub fn screenshot(s: &mut AppState, target: toolkit::core::workflow::CaptureTarg
             })
             .map_err(|e| format!("{e}"))?;
         if matches!(target, CaptureTarget::Region | CaptureTarget::LastRegion) {
-            // Select and annotate in place, on the monitor under the pointer.
-            #[cfg(windows)]
-            if let Some(overlay) = overlay {
-                let monitor = crate::rune_shot::monitor_under_pointer()
-                    .and_then(|monitor| frame.crop_desktop(monitor.bounds).ok().map(|frame| (frame, Some(monitor))));
-                let (frame, monitor) = monitor.unwrap_or((frame, None));
-                crate::rune_shot::begin(&overlay, frame, folder, monitor);
+            let monitors = capturer.monitors().unwrap_or_default();
+            if let Some(overlay) = overlay
+                && crate::rune_shot::supports_inline_capture(&frame, &monitors)
+            {
+                crate::rune_shot::begin(&overlay, frame, folder, monitors);
                 return Ok(JobResult::Quiet);
             }
-            let input = screenshot_overlay::OverlayInput {
-                desktop: frame.clone(),
-                monitors: vec![],
-                windows: vec![],
-                options: Default::default(),
-            };
-            return match screenshot_overlay::select(input).map_err(|e| e.to_string())? {
-                screenshot_overlay::OverlayOutcome::Selected(selection) => {
-                    let frame = frame
-                        .crop_desktop(selection.rect)
-                        .map_err(|e| format!("{e:#}"))?;
-                    save_screenshot(&folder, &frame).map(JobResult::Capture)
+            return match select_frozen_region(frame, monitors)? {
+                Some(frame) => {
+                    let path = save_screenshot(&folder, &frame)?;
+                    let clipboard_error = crate::rune_shot::copy_capture(&frame).err();
+                    Ok(JobResult::Capture(path, clipboard_error))
                 }
-                _ => Ok(JobResult::Notice("Capture cancelled.".into())),
+                None => Ok(JobResult::Notice("Capture cancelled.".into())),
             };
         }
         save_screenshot(&folder, &frame).map(|_| JobResult::Saved)
     });
+}
+
+#[cfg(windows)]
+fn select_frozen_region(
+    frame: toolkit::types::Frame,
+    monitors: Vec<toolkit::types::Monitor>,
+) -> Result<Option<toolkit::types::Frame>, String> {
+    let input = screenshot_overlay::OverlayInput {
+        desktop: frame.clone(),
+        monitors,
+        windows: vec![],
+        options: screenshot_overlay::OverlayOptions {
+            show_loupe: false,
+            dim: 0.35,
+            ..Default::default()
+        },
+    };
+    match screenshot_overlay::select(input).map_err(|e| e.to_string())? {
+        screenshot_overlay::OverlayOutcome::Selected(selection) => frame
+            .crop_desktop(selection.rect)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+        _ => Ok(None),
+    }
 }
 
 #[tracing::instrument(skip_all, name = "desktop.save_screenshot") ]

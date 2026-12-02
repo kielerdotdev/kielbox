@@ -2,8 +2,8 @@
 //!
 //! The engine's [`image_editor::Tool`] has one variant per *behaviour*. The toolbar is slightly
 //! richer: "text with outline/background" is the text tool started from a different preset,
-//! and a few slots (blur/pixelate, highlighter rectangle/pen) hold two engine tools behind one
-//! button, like the reference screenshot. [`ToolId`] is that toolbar-level identity; it maps
+//! and some slots hold related engine tools behind one button. [`ToolId`] is the toolbar-level
+//! identity; it maps
 //! onto the engine tool with [`ToolId::engine`].
 
 use serde::{Deserialize, Serialize};
@@ -141,7 +141,7 @@ impl ToolId {
             ToolId::Select => "Select and move",
             ToolId::Rectangle => "Rectangle",
             ToolId::Ellipse => "Ellipse",
-            ToolId::Freehand => "Freehand",
+            ToolId::Freehand => "Pen",
             ToolId::Line => "Line",
             ToolId::Arrow => "Arrow",
             ToolId::FreehandArrow => "Freehand arrow",
@@ -180,7 +180,7 @@ impl ToolId {
                 "Drag to draw. Shift = 45 degree steps, Alt = from centre"
             }
             ToolId::Freehand | ToolId::FreehandArrow | ToolId::HighlightPen => {
-                "Drag to draw freehand"
+                "Drag to draw freehand. Hold Shift for a straight stroke"
             }
             ToolId::Text | ToolId::TextBoxed => {
                 "Click and type. Enter commits, Shift+Enter starts a new line, Esc leaves"
@@ -285,19 +285,15 @@ const fn one(v: &'static [ToolId]) -> Slot {
 
 /// Toolbar layout: groups of slots, in the order of the reference screenshot.
 pub const TOOLBAR: &[&[Slot]] = &[
-    &[one(&[ToolId::CropRect]), one(&[ToolId::CropEllipse]), one(&[ToolId::CropFree])],
+    &[one(&[ToolId::CropRect, ToolId::CropEllipse, ToolId::CropFree])],
     &[one(&[ToolId::Select])],
     &[
-        one(&[ToolId::Rectangle]),
-        one(&[ToolId::Ellipse]),
+        one(&[ToolId::Rectangle, ToolId::Ellipse]),
         one(&[ToolId::Freehand]),
-        one(&[ToolId::Line]),
-        one(&[ToolId::Arrow]),
-        one(&[ToolId::FreehandArrow]),
+        one(&[ToolId::Arrow, ToolId::FreehandArrow]),
     ],
     &[
-        one(&[ToolId::Text]),
-        one(&[ToolId::TextBoxed]),
+        one(&[ToolId::Text, ToolId::TextBoxed]),
         one(&[ToolId::Balloon]),
         one(&[ToolId::Step]),
     ],
@@ -305,7 +301,7 @@ pub const TOOLBAR: &[&[Slot]] = &[
     &[one(&[ToolId::Image]), one(&[ToolId::Sticker]), one(&[ToolId::Cursor])],
     &[
         one(&[ToolId::Eraser]),
-        one(&[ToolId::Blur, ToolId::Pixelate]),
+        one(&[ToolId::Blur]),
         one(&[ToolId::Grid]),
         one(&[ToolId::Highlight, ToolId::HighlightPen]),
     ],
@@ -332,7 +328,7 @@ mod tests {
     }
 
     #[test]
-    fn every_engine_tool_is_reachable_from_the_toolbar_or_menu() {
+    fn drawing_tools_are_reachable_from_the_toolbar() {
         let in_toolbar: Vec<Tool> = TOOLBAR
             .iter()
             .flat_map(|g| g.iter())
@@ -340,8 +336,8 @@ mod tests {
             .map(|t| t.engine())
             .collect();
         for t in Tool::ALL {
-            // Cut-out lives in the canvas menu.
-            if t != Tool::CutOut {
+            // Cut-out lives in the canvas menu. Line and Pixelate support existing objects.
+            if !matches!(t, Tool::CutOut | Tool::Line | Tool::Pixelate) {
                 assert!(in_toolbar.contains(&t), "{t:?} is missing from the toolbar");
             }
         }
