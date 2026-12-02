@@ -2379,6 +2379,7 @@ mod rune_tests {
 
         let mut rt = runtime();
         rt.state.updates = Some(Updates::presentation_fixture(Status::UpToDate, Instant::now()));
+        rt.invalidate();
         rt.frame(0.0);
         assert!(rt.find("nav-updates").is_none());
 
@@ -2393,6 +2394,7 @@ mod rune_tests {
             Status::Ready(release),
         ] {
             rt.state.updates = Some(Updates::presentation_fixture(status, Instant::now()));
+            rt.invalidate();
             rt.frame(0.0);
             click(&mut rt, "nav-updates");
             assert!(rt.state.update_dialog_open);
