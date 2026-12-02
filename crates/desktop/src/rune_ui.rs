@@ -2346,6 +2346,20 @@ mod rune_tests {
         rt.frame(0.0);
         rt
     }
+    #[test]
+    fn administrator_disk_view_offers_drive_scans() {
+        let mut rt = runtime();
+        rt.state.go(Page::Disk);
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(rt.find("disk-scan").is_some());
+
+        rt.state.disk.drives = Some(vec!["C:\\".into()]);
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(rt.find("disk-drive-C:\\").is_some());
+        assert!(rt.find("disk-scan").is_none());
+    }
     #[cfg(windows)]
     #[test]
     fn capture_view_retains_its_native_surface_draw() {
