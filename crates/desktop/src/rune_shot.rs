@@ -979,11 +979,7 @@ fn toolbar(session: &Session) -> El {
     for tool in TOOLS {
         bar = bar.child(icon_button(
             format!("shot-{tool:?}"),
-            if tool == a::Tool::Freehand {
-                "Pen (hold Shift for a straight stroke)".into()
-            } else {
-                tool_name(tool)
-            },
+            tool_name(tool),
             tool_icon(tool),
             session.tool == Some(tool),
             move |s| {

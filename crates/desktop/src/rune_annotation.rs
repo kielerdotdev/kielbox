@@ -424,6 +424,9 @@ pub(crate) fn tool_icon(tool: a::Tool) -> &'static rune::Icon {
     }
 }
 pub(crate) fn tool_name(tool: a::Tool) -> String {
+    if tool == a::Tool::Freehand {
+        return "Pen (hold Shift for a straight stroke)".into();
+    }
     // `HighlightPen` → `Highlight pen`.
     let raw = format!("{tool:?}");
     let mut name = String::new();
@@ -551,6 +554,9 @@ pub fn view(s: &AppState) -> El {
         .padding(5.0)
         .center_y();
     for tool in a::Tool::ALL {
+        if matches!(tool, a::Tool::Line | a::Tool::Pixelate) {
+            continue;
+        }
         let on = a.active == tool;
         let mut b = Btn::icon_only(
             format!("annotation-{tool:?}"),
