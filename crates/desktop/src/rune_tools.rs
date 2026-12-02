@@ -238,21 +238,10 @@ impl State {
                         let frame = capturer
                             .with(|source| source.capture_desktop(&Default::default()))
                             .map_err(|e| e.to_string())?;
-                        let selection =
-                            screenshot_overlay::select(screenshot_overlay::OverlayInput {
-                                desktop: frame.clone(),
-                                monitors: vec![],
-                                windows: vec![],
-                                options: Default::default(),
-                            })
-                            .map_err(|e| e.to_string())?;
-                        let screenshot_overlay::OverlayOutcome::Selected(selection) = selection
-                        else {
+                        let monitors = capturer.monitors().unwrap_or_default();
+                        let Some(frame) = select_frozen_region(frame, monitors)? else {
                             return Err("Capture cancelled.".into());
                         };
-                        let frame = frame
-                            .crop_desktop(selection.rect)
-                            .map_err(|e| e.to_string())?;
                         let request = util::Request {
                             tool,
                             files: vec![],
@@ -665,7 +654,8 @@ fn capture_utility(s: &mut AppState) {
             };
             if crate::rune_shot::supports_desktop(&frame, &monitors) {
                 crate::rune_shot::begin_for_utility(&overlay, frame, folder, monitors, complete);
-            } else if let Some(app) = app {
+            } else {
+                let app = app.ok_or("The utility window is unavailable.")?;
                 let Some(frame) = select_frozen_region(frame, monitors)? else {
                     return Ok(JobResult::Notice("Capture cancelled.".into()));
                 };
