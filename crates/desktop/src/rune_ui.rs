@@ -2288,7 +2288,7 @@ mod rune_tests {
         ] {
             click(&mut rt, key);
             assert!(rt.state.page == page, "{key} did not open its page");
-            assert_eq!(rt.state.section, page, "{key} did not select its section");
+            assert!(rt.state.section == page, "{key} did not select its section");
         }
         click(&mut rt, "nav-status");
         assert!(
