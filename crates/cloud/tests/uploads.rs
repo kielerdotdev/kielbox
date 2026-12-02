@@ -510,7 +510,10 @@ async fn shrinking_source_is_reported_as_source_changed() {
 
 #[tokio::test]
 async fn thumbnail_is_uploaded_before_complete_and_its_failure_is_ignored() {
-    for thumb_status in [200_u16, 500] {
+    for (thumb_status, signed_headers) in [
+        (200, json!({"Content-Type":"image/jpeg"})),
+        (500, json!({})),
+    ] {
         let api = MockServer::start().await;
         let storage = MockServer::start().await;
         let dir = tempfile::tempdir().unwrap();
@@ -522,7 +525,7 @@ async fn thumbnail_is_uploaded_before_complete_and_its_failure_is_ignored() {
             json!({"mode":"single","url":format!("{}/put/orig", storage.uri()),"headers":{}}),
             Some(
                 json!({"mode":"single","url":format!("{}/put/thumb", storage.uri()),
-                        "headers":{"content-type":"image/jpeg"}}),
+                        "headers":signed_headers}),
             ),
         )
         .await;
@@ -552,6 +555,7 @@ async fn thumbnail_is_uploaded_before_complete_and_its_failure_is_ignored() {
         let thumb = &requests(&storage, "PUT", "/put/thumb").await[0];
         assert_eq!(thumb.body, b"\xff\xd8jpeg");
         assert_eq!(thumb.headers.get("content-type").unwrap(), "image/jpeg");
+        assert_eq!(thumb.headers.get_all("content-type").iter().count(), 1);
         assert!(thumb.headers.get("cf-access-client-id").is_none());
         assert!(
             requests(&api, "DELETE", "/api/uploads/ITEM7")

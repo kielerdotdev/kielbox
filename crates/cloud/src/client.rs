@@ -429,10 +429,12 @@ impl CloudClient {
         let mut req = self
             .storage
             .put(parse_storage_url(url)?)
-            .header(CONTENT_TYPE, "image/jpeg")
             .header(CONTENT_LENGTH, jpeg.len());
         for (k, v) in headers {
             req = req.header(header_name(k)?, header_value(v)?);
+        }
+        if !headers.keys().any(|key| key.eq_ignore_ascii_case("content-type")) {
+            req = req.header(CONTENT_TYPE, "image/jpeg");
         }
         let resp = race(Some(cancel), req.body(jpeg).send()).await?;
         storage_status(&resp)
