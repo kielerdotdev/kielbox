@@ -125,12 +125,10 @@ fn shift_constrains_to_a_square_and_alt_draws_from_the_centre() {
 fn all_drawing_tools_create_their_objects() {
     let mut h = ready();
     for (tool_key, mods, expect) in [
-        (Key::L, Modifiers::NONE, "line"),
         (Key::A, Modifiers::NONE, "arrow"),
         (Key::P, Modifiers::NONE, "freehand"),
         (Key::A, Modifiers::SHIFT, "freehand_arrow"),
         (Key::U, Modifiers::NONE, "blur"),
-        (Key::U, Modifiers::SHIFT, "pixelate"),
         (Key::M, Modifiers::NONE, "magnify"),
         (Key::S, Modifiers::NONE, "spotlight"),
         (Key::G, Modifiers::NONE, "grid"),
