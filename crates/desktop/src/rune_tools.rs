@@ -1543,7 +1543,11 @@ pub fn screenshot(s: &mut AppState, target: toolkit::core::workflow::CaptureTarg
                 return Ok(JobResult::Quiet);
             }
             return match select_frozen_region(frame, monitors)? {
-                Some(frame) => save_screenshot(&folder, &frame).map(JobResult::Capture),
+                Some(frame) => {
+                    let path = save_screenshot(&folder, &frame)?;
+                    let clipboard_error = crate::rune_shot::copy_capture(&frame).err();
+                    Ok(JobResult::Capture(path, clipboard_error))
+                }
                 None => Ok(JobResult::Notice("Capture cancelled.".into())),
             };
         }

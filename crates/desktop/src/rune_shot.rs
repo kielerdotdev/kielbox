@@ -50,6 +50,7 @@ const GRAB: f32 = 8.0;
 #[derive(Clone, Copy, PartialEq)]
 enum Finish {
     Copy,
+    SaveAndCopy,
     Save,
     Edit,
 }
@@ -98,7 +99,7 @@ pub enum CaptureDestination {
     Utility(Box<dyn FnOnce(&mut AppState, PathBuf) -> Result<(), String> + Send>),
 }
 
-type Delivery = Result<Option<PathBuf>, String>;
+type Delivery = Result<(Option<PathBuf>, Option<String>), String>;
 
 struct DeliveryWorker(std::thread::JoinHandle<Delivery>);
 impl Drop for Shot {
@@ -512,7 +513,7 @@ fn poll(s: &mut Shot, _: f64, tx: &mut Tx) -> bool {
         };
         let how = session.finishing.take().unwrap_or(Finish::Save);
         match result {
-            Ok(path) => {
+            Ok((path, clipboard_error)) => {
                 if let (Some(desktop), Some(region)) =
                     (session.desktop.take(), session.accepted_region.take())
                 {
@@ -537,7 +538,13 @@ fn poll(s: &mut Shot, _: f64, tx: &mut Tx) -> bool {
                                             format!("Screenshot saved at {}. {e}", path.display());
                                     }
                                 }
+                                _ if how == Finish::SaveAndCopy => {
+                                    s.notice = "Screenshot saved and copied.".into();
+                                }
                                 _ => s.notice = "Screenshot saved.".into(),
+                            }
+                            if let Some(error) = clipboard_error {
+                                s.notice = format!("Screenshot saved. {error}");
                             }
                         } else {
                             s.notice = "Screenshot copied. No file was saved.".into();
@@ -594,12 +601,14 @@ fn poll(s: &mut Shot, _: f64, tx: &mut Tx) -> bool {
 /// Copy deliberately performs no filesystem operations. Save uses the shared
 /// no-clobber publisher; errors leave the original annotation actor alive.
 fn deliver(frame: Frame, how: Finish, folder: PathBuf, path: Option<PathBuf>) -> Delivery {
-    deliver_with_clipboard(frame, how, folder, path, |frame| {
-        use toolkit::core::workflow::Clipboard;
-        toolkit::services::SystemClipboard::new(Default::default())
-            .set_image(frame)
-            .map_err(|e| format!("Clipboard unavailable: {e}"))
-    })
+    deliver_with_clipboard(frame, how, folder, path, copy_capture)
+}
+
+pub(crate) fn copy_capture(frame: &Frame) -> Result<(), String> {
+    use toolkit::core::workflow::Clipboard;
+    toolkit::services::SystemClipboard::new(Default::default())
+        .set_image(frame)
+        .map_err(|e| format!("Clipboard unavailable: {e}"))
 }
 
 fn deliver_with_clipboard(
@@ -611,7 +620,7 @@ fn deliver_with_clipboard(
 ) -> Delivery {
     if how == Finish::Copy {
         copy(&frame)?;
-        return Ok(None);
+        return Ok((None, None));
     }
     let path = match path {
         Some(path) => path,
@@ -629,7 +638,8 @@ fn deliver_with_clipboard(
     };
     toolkit::utilities::save_image(&path, &frame)
         .map_err(|e| format!("Could not save screenshot: {e:#}"))?;
-    Ok(Some(path))
+    let clipboard_error = if how == Finish::SaveAndCopy { copy(&frame).err() } else { None };
+    Ok((Some(path), clipboard_error))
 }
 
 /// Arrows create/move a region; Alt+arrows resize its right/bottom edge.
@@ -706,7 +716,7 @@ fn on_key(s: &mut Shot, event: &KeyEvent, tx: &mut Tx) -> bool {
                 event.mods.alt,
             ));
         }
-        Key::Enter => finish(s, Finish::Save),
+        Key::Enter => finish(s, Finish::SaveAndCopy),
         Key::Command('c') => finish(s, Finish::Copy),
         Key::Command('s') if event.mods.shift => save_elsewhere(s, tx),
         Key::Command('s') => finish(s, Finish::Save),
@@ -1298,6 +1308,25 @@ mod tests {
     }
 
     #[test]
+    fn save_and_copy_uses_the_saved_pixels_and_reports_clipboard_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("capture.png");
+        let original = frame();
+        let result = deliver_with_clipboard(
+            original.clone(),
+            Finish::SaveAndCopy,
+            temp.path().into(),
+            Some(path.clone()),
+            |copied| {
+                let saved = Frame::decode(&std::fs::read(&path).unwrap()).unwrap();
+                assert_eq!(copied.data(), saved.data());
+                Err("Clipboard busy".into())
+            },
+        );
+        assert_eq!(result.unwrap(), (Some(path), Some("Clipboard busy".into())));
+    }
+
+    #[test]
     fn clipboard_success_and_failure_never_touch_disk() {
         let temp = tempfile::tempdir().unwrap();
         let blocked_folder = temp.path().join("a-file");
@@ -1310,7 +1339,7 @@ mod tests {
             Some(output.clone()),
             |_| Ok(()),
         );
-        assert_eq!(result.unwrap(), None);
+        assert_eq!(result.unwrap(), (None, None));
         let result = deliver_with_clipboard(
             frame(),
             Finish::Copy,
@@ -1401,7 +1430,7 @@ mod tests {
                 Some(elsewhere.clone())
             )
             .unwrap(),
-            Some(elsewhere.clone())
+            (Some(elsewhere.clone()), None)
         );
         assert_eq!(
             image::open(elsewhere)
@@ -1437,7 +1466,7 @@ mod tests {
         shot.session.as_mut().unwrap().selection = Some([3.0, 4.0, 20.0, 12.0]);
         finish(&mut shot, Finish::Copy);
         assert!(shot.last_region.is_none());
-        shot.worker = Some(DeliveryWorker(std::thread::spawn(|| Ok(None))));
+        shot.worker = Some(DeliveryWorker(std::thread::spawn(|| Ok((None, None)))));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while shot.session.is_some() {
             assert!(std::time::Instant::now() < deadline);
@@ -1501,7 +1530,7 @@ mod tests {
         let worker_done = done.clone();
         let worker = std::thread::spawn(move || {
             worker_done.store(true, Ordering::Release);
-            Ok(None)
+            Ok((None, None))
         });
         let mut shot = Shot::default();
         shot.worker = Some(DeliveryWorker(worker));

@@ -74,7 +74,7 @@ pub enum JobResult {
     Notice(String),
     Trash(Vec<(PathBuf, PathBuf)>),
     Restored(Vec<(PathBuf, PathBuf)>, String),
-    Capture(PathBuf),
+    Capture(PathBuf, Option<String>),
     /// A screenshot saved straight to the library.
     Saved,
     /// Work that reports elsewhere (the screenshot overlay).
@@ -630,9 +630,14 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
                 );
                 s.refresh();
             }
-            Ok(JobResult::Capture(path)) => {
+            Ok(JobResult::Capture(path, clipboard_error)) => {
                 s.refresh();
                 s.open(path);
+                if let Some(error) = clipboard_error {
+                    s.notify(NoticeKind::Error, format!("Screenshot saved. {error}"));
+                } else {
+                    s.notify(NoticeKind::Success, "Screenshot saved and copied.");
+                }
             }
             Ok(JobResult::Saved) => {
                 s.refresh();
