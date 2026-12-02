@@ -1,6 +1,6 @@
-//! Region screenshots in place: the monitor under the pointer freezes, a drag selects, and
+//! Region screenshots in place: the desktop freezes, a drag selects, and
 //! the tools sit right under the selection. Annotate, then copy, save or open in the editor
-//! without leaving the overlay. The annotation actor works on the whole frozen monitor, so
+//! without leaving the overlay. The annotation actor works on the whole frozen desktop, so
 //! the selection can still move or resize after drawing; accepting crops to it.
 #![cfg_attr(not(windows), allow(dead_code))]
 use crate::{
@@ -27,7 +27,7 @@ pub fn shutdown_blocked() -> bool {
 use toolkit::{
     annotation as a,
     image_editor::{Command, Source},
-    types::{Frame, Rect},
+    types::{Frame, Monitor, Rect},
 };
 
 /// Tools offered under the selection, in toolbar order.
@@ -56,7 +56,7 @@ enum Finish {
 
 #[derive(Clone, Copy)]
 enum Gesture {
-    /// Dragging out a new selection from this corner (monitor pixels).
+    /// Dragging out a new selection from this corner (desktop-local pixels).
     New(f32, f32),
     /// Moving the selection; the grab point and the selection when it started.
     Move(f32, f32, [f32; 4]),
@@ -68,15 +68,16 @@ enum Gesture {
 
 struct Session {
     annotation: Annotation,
-    /// The frozen monitor, drawn under the annotation preview until the first one arrives.
+    /// The frozen desktop, drawn under the annotation preview until the first one arrives.
     frozen: rune::Pixels,
-    /// Monitor size in pixels.
+    /// Desktop size in pixels.
     size: (f32, f32),
     /// Overlay size in points, from layout.
     view: (f32, f32),
-    /// Selection in monitor pixels: x, y, width, height.
+    /// Selection in desktop-local pixels: x, y, width, height.
     selection: Option<[f32; 4]>,
-    monitor: Option<String>,
+    desktop: Option<Rect>,
+    displays: Vec<Rect>,
     accepted_region: Option<Rect>,
     gesture: Option<Gesture>,
     /// The drawing tool, or `None` while the pointer moves and resizes the selection.
@@ -123,7 +124,9 @@ pub struct Shot {
     /// never outruns it.
     patient: bool,
     worker: Option<DeliveryWorker>,
-    last_region: Option<(String, Rect)>,
+    last_region: Option<(Rect, Rect)>,
+    #[cfg(windows)]
+    escape_down: bool,
 }
 
 /// Adds the overlay, hidden until a region capture starts.
@@ -140,7 +143,7 @@ pub fn install(app: &mut rune::App<AppState>) -> OverlayHandle<Shot> {
     }
     .options(OverlayOptions {
         placement: Some(OverlayPlacement::FullScreen),
-        display: DisplayTarget::UnderPointer,
+        display: DisplayTarget::Primary,
         keys: KeyPolicy::OnDemand,
         input: OverlayInput::All,
         level: rune::OverlayLevel::AboveOverlays,
@@ -160,88 +163,35 @@ pub fn install(app: &mut rune::App<AppState>) -> OverlayHandle<Shot> {
     overlay
 }
 
-pub struct CaptureMonitor {
-    pub bounds: Rect,
-    device: Option<String>,
-    display: rune::NativeDisplayId,
-}
-
-/// The monitor under the pointer, in desktop pixels.
-#[cfg(windows)]
-pub fn monitor_under_pointer() -> Option<CaptureMonitor> {
-    use windows::Win32::{
-        Foundation::POINT,
-        Graphics::Gdi::{
-            DISPLAY_DEVICEW, EnumDisplayDevicesW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
-            MONITORINFOEXW, MonitorFromPoint,
-        },
-        UI::WindowsAndMessaging::{EDD_GET_DEVICE_INTERFACE_NAME, GetCursorPos},
+/// Rune sizes a spanning window in one display's points. The native picker uses
+/// physical pixels when scales differ or the desktop exceeds Rune's surface limits.
+pub fn supports_desktop(frame: &Frame, monitors: &[Monitor]) -> bool {
+    let Some(primary) = monitors.iter().find(|monitor| monitor.primary) else {
+        return false;
     };
-    unsafe {
-        let mut point = POINT::default();
-        GetCursorPos(&mut point).ok()?;
-        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFOEXW::default();
-        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-        if !GetMonitorInfoW(monitor, &mut info.monitorInfo).as_bool() {
-            return None;
-        }
-        let mut display = DISPLAY_DEVICEW {
-            cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
-            ..Default::default()
-        };
-        let device = if EnumDisplayDevicesW(
-            windows::core::PCWSTR(info.szDevice.as_ptr()),
-            0,
-            &mut display,
-            EDD_GET_DEVICE_INTERFACE_NAME,
-        )
-        .as_bool()
-        {
-            let end = display
-                .DeviceID
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(display.DeviceID.len());
-            (end > 0).then(|| String::from_utf16_lossy(&display.DeviceID[..end]))
-        } else {
-            None
-        };
-        let r = info.monitorInfo.rcMonitor;
-        Some(CaptureMonitor {
-            bounds: Rect::new(
-                r.left,
-                r.top,
-                (r.right - r.left).max(1) as u32,
-                (r.bottom - r.top).max(1) as u32,
-            ),
-            device,
-            display: rune::NativeDisplayId::Windows(monitor.0 as isize),
-        })
-    }
+    frame.width() <= 8192
+        && frame.height() <= 8192
+        && u64::from(frame.width()) * u64::from(frame.height()) * 4 <= 128 * 1024 * 1024
+        && monitors.iter().all(|monitor| monitor.scale_factor == primary.scale_factor)
 }
 
-/// Freeze `frame` (the monitor under the pointer) and start selecting. Any thread.
-pub fn begin(
-    handle: &OverlayHandle<Shot>,
-    frame: Frame,
-    folder: PathBuf,
-    monitor: Option<CaptureMonitor>,
-) {
-    begin_with_destination(handle, frame, folder, monitor, CaptureDestination::Library);
+/// Freeze the complete desktop and start selecting. Any thread.
+pub fn begin(handle: &OverlayHandle<Shot>, frame: Frame, folder: PathBuf, monitors: Vec<Monitor>) {
+    begin_with_destination(handle, frame, folder, monitors, CaptureDestination::Library);
 }
 
 pub fn begin_for_utility(
     handle: &OverlayHandle<Shot>,
     frame: Frame,
     folder: PathBuf,
+    monitors: Vec<Monitor>,
     complete: impl FnOnce(&mut AppState, PathBuf) -> Result<(), String> + Send + 'static,
 ) {
     begin_with_destination(
         handle,
         frame,
         folder,
-        None,
+        monitors,
         CaptureDestination::Utility(Box::new(complete)),
     );
 }
@@ -250,7 +200,7 @@ fn begin_with_destination(
     handle: &OverlayHandle<Shot>,
     frame: Frame,
     folder: PathBuf,
-    monitor: Option<CaptureMonitor>,
+    mut monitors: Vec<Monitor>,
     destination: CaptureDestination,
 ) {
     let rgba = frame
@@ -259,13 +209,20 @@ fn begin_with_destination(
         .map(|f| (f.width(), f.height(), f.data().to_vec()));
     let show = handle.clone();
     handle.update(move |s, tx| {
-        let (display, monitor) = match monitor {
-            Some(monitor) => (DisplayTarget::Native(monitor.display), monitor.device),
-            None => (DisplayTarget::UnderPointer, None),
-        };
-        if start(s, frame, rgba.ok(), folder, monitor) {
-            s.session.as_mut().unwrap().destination = destination;
-            show.set_display(display);
+        let desktop = frame.rect();
+        monitors.sort_by_key(|monitor| !monitor.primary);
+        let scale = monitors
+            .first()
+            .map_or(frame.scale_factor as f32, |monitor| monitor.scale_factor as f32);
+        if start(s, frame, rgba.ok(), folder, Some(desktop)) {
+            let session = s.session.as_mut().unwrap();
+            session.destination = destination;
+            session.displays = monitors.into_iter().map(|monitor| monitor.rect).collect();
+            #[cfg(windows)]
+            {
+                s.escape_down = escape_pressed();
+            }
+            show.set_placement(Some(desktop_placement(desktop, scale)));
             show.show();
             show.request_keys();
             tx.instant();
@@ -273,12 +230,30 @@ fn begin_with_destination(
     });
 }
 
+fn desktop_placement(desktop: Rect, scale: f32) -> OverlayPlacement {
+    // The Windows primary display starts at (0, 0). Rune takes offsets and size
+    // in the target display's points, while the captured desktop is in pixels.
+    OverlayPlacement::Rect {
+        x: desktop.x as f32 / scale,
+        y: desktop.y as f32 / scale,
+        width: desktop.width as f32 / scale,
+        height: desktop.height as f32 / scale,
+    }
+}
+
+#[cfg(windows)]
+fn escape_pressed() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+    // SAFETY: VK_ESCAPE is a valid virtual-key code and the call only reads key state.
+    (unsafe { GetAsyncKeyState(VK_ESCAPE.0.into()) }) < 0
+}
+
 fn start(
     s: &mut Shot,
     frame: Frame,
     rgba: Option<(u32, u32, Vec<u8>)>,
     folder: PathBuf,
-    monitor: Option<String>,
+    desktop: Option<Rect>,
 ) -> bool {
     if s.session.is_some() || s.worker.is_some() {
         notify(s, "Finish or cancel the current screenshot first.".into());
@@ -300,8 +275,9 @@ fn start(
                 frozen,
                 size,
                 view: (0.0, 0.0),
-                selection: recalled_selection(s.last_region.as_ref(), monitor.as_deref(), size),
-                monitor,
+                selection: recalled_selection(s.last_region.as_ref(), desktop, size),
+                desktop,
+                displays: Vec::new(),
                 accepted_region: None,
                 gesture: None,
                 tool: None,
@@ -324,7 +300,7 @@ fn start(
 }
 
 /// `--shot-fixture`: the overlay as a headless app over `KIELBOX_SHOT_FRAME` (a PNG standing
-/// in for the frozen monitor). Saves land in `KIELBOX_FIXTURES/saved`.
+/// in for the frozen desktop). Saves land in `KIELBOX_FIXTURES/saved`.
 pub fn run_fixture() {
     let spec = rune::AppSpec {
         setup: Some(|s: &mut Shot, wake| {
@@ -369,12 +345,12 @@ fn clamp_selection(r: [f32; 4], size: (f32, f32)) -> [f32; 4] {
 }
 
 fn recalled_selection(
-    last: Option<&(String, Rect)>,
-    monitor: Option<&str>,
+    last: Option<&(Rect, Rect)>,
+    desktop: Option<Rect>,
     size: (f32, f32),
 ) -> Option<[f32; 4]> {
-    let (device, rect) = last?;
-    if monitor != Some(device.as_str()) || size.0 < 2.0 || size.1 < 2.0 {
+    let (bounds, rect) = last?;
+    if desktop != Some(*bounds) || size.0 < 2.0 || size.1 < 2.0 {
         return None;
     }
     Some(clamp_selection(
@@ -389,13 +365,44 @@ fn recalled_selection(
 }
 
 impl Session {
-    /// Points per monitor pixel.
+    /// Points per desktop pixel.
     fn k(&self) -> f32 {
         if self.size.0 > 0.0 && self.view.0 > 0.0 {
             self.view.0 / self.size.0
         } else {
             1.0
         }
+    }
+    /// Keep controls on a physical screen, even where the desktop bounds include gaps.
+    fn controls_area(&self) -> [f32; 4] {
+        let Some(desktop) = self.desktop else {
+            return [0.0, 0.0, self.view.0, self.view.1];
+        };
+        let display = match self.region() {
+            Some(region) => {
+                let region = Rect::new(
+                    desktop.x + region.x,
+                    desktop.y + region.y,
+                    region.width,
+                    region.height,
+                );
+                self.displays.iter().max_by_key(|display| {
+                    display.intersect(region).map_or(0, |overlap| {
+                        u64::from(overlap.width) * u64::from(overlap.height)
+                    })
+                })
+            }
+            None => self.displays.first(),
+        }
+        .copied()
+        .unwrap_or(desktop);
+        let k = self.k();
+        [
+            (display.x - desktop.x) as f32 * k,
+            (display.y - desktop.y) as f32 * k,
+            display.width as f32 * k,
+            display.height as f32 * k,
+        ]
     }
     fn contains(&self, x: f32, y: f32) -> bool {
         self.selection
@@ -481,6 +488,18 @@ fn finish(s: &mut Shot, how: Finish) {
 }
 
 fn poll(s: &mut Shot, _: f64, tx: &mut Tx) -> bool {
+    #[cfg(windows)]
+    if s.handle.is_some() && s.session.is_some() {
+        // A global capture shortcut may open the overlay without foreground permission.
+        let down = escape_pressed();
+        let newly_pressed = down && !s.escape_down;
+        s.escape_down = down;
+        if newly_pressed && !busy(s) {
+            close(s);
+            return true;
+        }
+        tx.wake_after(std::time::Duration::from_millis(16));
+    }
     if s.worker.as_ref().is_some_and(|w| w.0.is_finished()) {
         let result = s
             .worker
@@ -495,10 +514,10 @@ fn poll(s: &mut Shot, _: f64, tx: &mut Tx) -> bool {
         let how = session.finishing.take().unwrap_or(Finish::Save);
         match result {
             Ok(path) => {
-                if let (Some(monitor), Some(region)) =
-                    (session.monitor.take(), session.accepted_region.take())
+                if let (Some(desktop), Some(region)) =
+                    (session.desktop.take(), session.accepted_region.take())
                 {
-                    s.last_region = Some((monitor, region));
+                    s.last_region = Some((desktop, region));
                 }
                 let destination =
                     std::mem::replace(&mut session.destination, CaptureDestination::Library);
@@ -646,11 +665,11 @@ fn on_key(s: &mut Shot, event: &KeyEvent, tx: &mut Tx) -> bool {
     if session.finishing.is_some() || session.choosing_path {
         return true;
     }
+    if matches!(event.key, Key::Escape) {
+        close(s);
+        return true;
+    }
     if session.annotation.text_editing {
-        if matches!(event.key, Key::Escape) {
-            session.annotation.send(Command::ClearSelection);
-            return true;
-        }
         return session.annotation.key(event);
     }
     if session.tool.is_some()
@@ -672,13 +691,6 @@ fn on_key(s: &mut Shot, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     match &event.key {
-        Key::Escape => {
-            if session.tool.is_some() {
-                session.choose(None);
-            } else {
-                close(s);
-            }
-        }
         Key::Left | Key::Right | Key::Up | Key::Down if session.tool.is_none() => {
             let step = if event.mods.shift { 10.0 } else { 1.0 };
             let (dx, dy) = match event.key {
@@ -1095,6 +1107,7 @@ pub fn view(s: &Shot, _: &mut Cx<Shot>) -> El {
                 .native_surface(&session.annotation.surface, rune::SurfaceFit::Fit),
         );
     let dim = theme::black(0.5);
+    let [screen_x, screen_y, screen_w, screen_h] = session.controls_area();
     let Some([sx, sy, sw, sh]) = session.selection.map(|r| r.map(|v| v * k)) else {
         return root
             .child(
@@ -1102,14 +1115,20 @@ pub fn view(s: &Shot, _: &mut Cx<Shot>) -> El {
                     .fill(dim),
             )
             .child(
-                row().pin(Some(0.0), Some(28.0), Some(0.0), None).justify_center().items_start().child(
+                row().absolute(screen_x, screen_y + 28.0).w(screen_w).justify_center().items_start().child(
                     theme::floating(row().px(14.0).py(8.0).gap(10.0).center_y())
                         .child(theme::glyph(&icons::REGION, 16.0, c(theme::ACCENT)))
                         .child(theme::small("Drag or use arrows to select. Shift: 10 px. Alt+arrows: resize.").color(c(theme::T1)))
                         .child(theme::kbd("Ctrl A"))
-                        .child(theme::small("whole screen"))
+                        .child(theme::small("whole desktop"))
                         .child(theme::kbd("Esc"))
-                        .child(theme::small("cancel")),
+                        .child(icon_button(
+                            "shot-cancel-empty".into(),
+                            "Cancel screenshot (Esc)".into(),
+                            &icons::CLOSE,
+                            false,
+                            close,
+                        )),
                 ),
             );
     };
@@ -1156,7 +1175,9 @@ pub fn view(s: &Shot, _: &mut Cx<Shot>) -> El {
     }
     // The size, just above the selection's corner (inside it when there's no room).
     let [_, _, pw, ph] = session.selection.unwrap_or_default();
-    let label_y = if sy >= 30.0 { sy - 28.0 } else { sy + 6.0 };
+    let label_y = if sy >= screen_y + 30.0 { sy - 28.0 } else { sy + 6.0 };
+    let label_y = label_y.clamp(screen_y, (screen_y + screen_h - 24.0).max(screen_y));
+    let label_x = sx.clamp(screen_x + 4.0, (screen_x + screen_w - 300.0).max(screen_x + 4.0));
     root = root.child(
         text(format!("{} × {} · Arrows move region · Alt resizes · Tool + Enter draws · [ / ] select annotations", pw.round(), ph.round()))
             .font(theme::NUM)
@@ -1165,7 +1186,7 @@ pub fn view(s: &Shot, _: &mut Cx<Shot>) -> El {
             .py(2.0)
             .radius(5.0)
             .fill(theme::black(0.7))
-            .absolute(sx.max(4.0), label_y)
+            .absolute(label_x, label_y)
             .label(format!("Region width {} height {} pixels. Arrows move; Alt arrows resize; Shift increases step.", pw.round(), ph.round())),
     );
     if session.gesture.is_some_and(|g| !matches!(g, Gesture::Draw)) && session.tool.is_none() {
@@ -1173,14 +1194,18 @@ pub fn view(s: &Shot, _: &mut Cx<Shot>) -> El {
     }
     // The toolbar: under the selection, else above it, else inside its bottom edge.
     let bw = session.bar_width;
-    let bx = (sx + sw / 2.0 - bw / 2.0).clamp(8.0, (vw - bw - 8.0).max(8.0));
-    let by = if sy + sh + GAP + BAR_H <= vh - 8.0 {
+    let bx = (sx + sw / 2.0 - bw / 2.0)
+        .clamp(screen_x + 8.0, (screen_x + screen_w - bw - 8.0).max(screen_x + 8.0));
+    let top = screen_y + 8.0;
+    let bottom = (screen_y + screen_h - BAR_H - 8.0).max(top);
+    let by = if sy + sh + GAP <= bottom {
         sy + sh + GAP
-    } else if sy - GAP - BAR_H >= 8.0 {
+    } else if sy - GAP - BAR_H >= top {
         sy - GAP - BAR_H
     } else {
-        (sy + sh - GAP - BAR_H).max(8.0)
+        sy + sh - GAP - BAR_H
     };
+    let by = by.clamp(top, bottom);
     root = root.child(theme::floating(toolbar(session)).absolute(bx, by));
     if !session.error.is_empty() {
         root = root.child(
@@ -1195,7 +1220,7 @@ pub fn view(s: &Shot, _: &mut Cx<Shot>) -> El {
                     )
                     .child(save_elsewhere_button()),
             )
-            .absolute(16.0, 16.0),
+            .absolute(screen_x + 16.0, screen_y + 16.0),
         );
     }
     if session.finishing.is_some() {
@@ -1224,6 +1249,36 @@ mod tests {
             24,
             image::Rgba([20, 40, 60, 255]),
         ))
+    }
+
+    #[test]
+    fn desktop_placement_covers_monitors_left_and_above_primary() {
+        let desktop = Rect::new(-1920, -1080, 4480, 2520);
+        assert_eq!(
+            desktop_placement(desktop, 1.25),
+            OverlayPlacement::Rect {
+                x: -1536.0,
+                y: -864.0,
+                width: 3584.0,
+                height: 2016.0,
+            }
+        );
+    }
+
+    #[test]
+    fn escape_cancels_even_with_a_drawing_tool_active() {
+        let mut shot = Shot {
+            wake: Some(std::sync::Arc::new(|| {})),
+            ..Shot::default()
+        };
+        assert!(start(&mut shot, frame(), None, PathBuf::new(), None));
+        shot.session.as_mut().unwrap().choose(Some(a::Tool::Freehand));
+        assert!(on_key(
+            &mut shot,
+            &KeyEvent { key: Key::Escape, mods: Default::default() },
+            &mut Tx::default()
+        ));
+        assert!(shot.session.is_none());
     }
 
     #[test]
@@ -1343,7 +1398,7 @@ mod tests {
             frame(),
             None,
             PathBuf::new(),
-            Some("left".into())
+            Some(frame().rect())
         ));
         shot.session.as_mut().unwrap().selection = Some([3.0, 4.0, 20.0, 12.0]);
         finish(&mut shot, Finish::Copy);
@@ -1357,23 +1412,23 @@ mod tests {
         }
         assert_eq!(
             shot.last_region,
-            Some(("left".into(), Rect::new(3, 4, 20, 12)))
+            Some((frame().rect(), Rect::new(3, 4, 20, 12)))
         );
     }
 
     #[test]
-    fn last_region_is_local_to_its_monitor_and_survives_cancellation() {
+    fn last_region_is_local_to_its_desktop_and_survives_cancellation() {
         let desktop = Rect::new(-1600, -900, 1600, 900);
         let saved = Rect::new(-350 - desktop.x, -100 - desktop.y, 240, 160);
         let mut shot = Shot::default();
         shot.wake = Some(std::sync::Arc::new(|| {}));
-        shot.last_region = Some(("left".into(), saved));
+        shot.last_region = Some((frame().rect(), saved));
         assert!(start(
             &mut shot,
             frame(),
             None,
             PathBuf::new(),
-            Some("left".into())
+            Some(frame().rect())
         ));
         let session = shot.session.as_mut().unwrap();
         let width = session.size.0;
@@ -1393,11 +1448,11 @@ mod tests {
         );
 
         assert_eq!(
-            recalled_selection(shot.last_region.as_ref(), Some("left"), (1280.0, 720.0)),
+            recalled_selection(shot.last_region.as_ref(), Some(frame().rect()), (1280.0, 720.0)),
             Some([1040.0, 560.0, 240.0, 160.0])
         );
         assert_eq!(
-            recalled_selection(shot.last_region.as_ref(), Some("right"), (1280.0, 720.0)),
+            recalled_selection(shot.last_region.as_ref(), Some(desktop), (1280.0, 720.0)),
             None
         );
         assert_eq!(

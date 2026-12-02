@@ -649,11 +649,12 @@ fn capture_utility(s: &mut AppState) {
     if let Some(overlay) = s.shot.clone() {
         let ticket = s.tools.capture_ticket();
         let folder = s.preferences.folder.clone();
+        let app = s.handle.clone();
         s.job(move || {
             let capturer = toolkit::services::ScreenCapturer::detect(None, toolkit::services::LastRegionStore::none());
             let frame = capturer.with(|source| source.capture_desktop(&Default::default())).map_err(|e| e.to_string())?;
-            let frame = crate::rune_shot::monitor_under_pointer().and_then(|monitor| frame.crop_desktop(monitor.bounds).ok()).unwrap_or(frame);
-            crate::rune_shot::begin_for_utility(&overlay, frame, folder, move |s, path| {
+            let monitors = capturer.monitors().unwrap_or_default();
+            let complete = move |s: &mut AppState, path: std::path::PathBuf| {
                 if !s.tools.open || s.tools.capture_ticket() != ticket || s.tools.job.is_some() {
                     return Err("The originating utility changed. Open the saved image in the intended tool.".into());
                 }
@@ -661,7 +662,21 @@ fn capture_utility(s: &mut AppState) {
                 s.tools.run(s.wake.clone());
                 s.page = ui::Page::Tools;
                 Ok(())
-            });
+            };
+            if crate::rune_shot::supports_desktop(&frame, &monitors) {
+                crate::rune_shot::begin_for_utility(&overlay, frame, folder, monitors, complete);
+            } else if let Some(app) = app {
+                let Some(frame) = select_frozen_region(frame, monitors)? else {
+                    return Ok(JobResult::Notice("Capture cancelled.".into()));
+                };
+                let path = save_screenshot(&folder, &frame)?;
+                app.update(move |s, _| {
+                    s.refresh();
+                    if let Err(message) = complete(s, path) {
+                        s.notice = message;
+                    }
+                });
+            }
             Ok(JobResult::Quiet)
         });
         return;
@@ -1533,7 +1548,6 @@ pub fn disk_view(s: &AppState) -> El {
 pub fn screenshot(s: &mut AppState, target: toolkit::core::workflow::CaptureTarget) {
     use toolkit::core::workflow::CaptureTarget;
     let folder = s.preferences.folder.clone();
-    #[cfg(windows)]
     let overlay = s.shot.clone();
     s.job(move || {
         let capturer = toolkit::services::ScreenCapturer::detect(
@@ -1552,33 +1566,40 @@ pub fn screenshot(s: &mut AppState, target: toolkit::core::workflow::CaptureTarg
             })
             .map_err(|e| format!("{e}"))?;
         if matches!(target, CaptureTarget::Region | CaptureTarget::LastRegion) {
-            // Select and annotate in place, on the monitor under the pointer.
-            #[cfg(windows)]
-            if let Some(overlay) = overlay {
-                let monitor = crate::rune_shot::monitor_under_pointer()
-                    .and_then(|monitor| frame.crop_desktop(monitor.bounds).ok().map(|frame| (frame, Some(monitor))));
-                let (frame, monitor) = monitor.unwrap_or((frame, None));
-                crate::rune_shot::begin(&overlay, frame, folder, monitor);
+            let monitors = capturer.monitors().unwrap_or_default();
+            if let Some(overlay) = overlay
+                && crate::rune_shot::supports_desktop(&frame, &monitors)
+            {
+                crate::rune_shot::begin(&overlay, frame, folder, monitors);
                 return Ok(JobResult::Quiet);
             }
-            let input = screenshot_overlay::OverlayInput {
-                desktop: frame.clone(),
-                monitors: vec![],
-                windows: vec![],
-                options: Default::default(),
-            };
-            return match screenshot_overlay::select(input).map_err(|e| e.to_string())? {
-                screenshot_overlay::OverlayOutcome::Selected(selection) => {
-                    let frame = frame
-                        .crop_desktop(selection.rect)
-                        .map_err(|e| format!("{e:#}"))?;
-                    save_screenshot(&folder, &frame).map(JobResult::Capture)
-                }
-                _ => Ok(JobResult::Notice("Capture cancelled.".into())),
+            return match select_frozen_region(frame, monitors)? {
+                Some(frame) => save_screenshot(&folder, &frame).map(JobResult::Capture),
+                None => Ok(JobResult::Notice("Capture cancelled.".into())),
             };
         }
         save_screenshot(&folder, &frame).map(|_| JobResult::Saved)
     });
+}
+
+#[cfg(windows)]
+fn select_frozen_region(
+    frame: toolkit::types::Frame,
+    monitors: Vec<toolkit::types::Monitor>,
+) -> Result<Option<toolkit::types::Frame>, String> {
+    let input = screenshot_overlay::OverlayInput {
+        desktop: frame.clone(),
+        monitors,
+        windows: vec![],
+        options: Default::default(),
+    };
+    match screenshot_overlay::select(input).map_err(|e| e.to_string())? {
+        screenshot_overlay::OverlayOutcome::Selected(selection) => frame
+            .crop_desktop(selection.rect)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+        _ => Ok(None),
+    }
 }
 
 #[tracing::instrument(skip_all, name = "desktop.save_screenshot") ]
