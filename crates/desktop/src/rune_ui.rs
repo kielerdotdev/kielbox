@@ -189,6 +189,8 @@ pub struct State {
     #[cfg(windows)]
     pub updates: Option<crate::updates::Updates>,
     #[cfg(windows)]
+    update_dialog_open: bool,
+    #[cfg(windows)]
     hotkeys: Option<crate::hotkeys::Hotkeys>,
     #[cfg(windows)]
     tray: Option<crate::tray::Tray>,
@@ -254,6 +256,8 @@ impl State {
             capture: Default::default(),
             #[cfg(windows)]
             updates: None,
+            #[cfg(windows)]
+            update_dialog_open: false,
             #[cfg(windows)]
             hotkeys: None,
             #[cfg(windows)]
@@ -856,6 +860,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(card),
         ),
     );
+    #[cfg(windows)]
+    if s.update_dialog_open && let Some(updates) = &s.updates {
+        root = root.child(update_dialog(updates));
+    }
     if let Some(palette) = crate::rune_palette::view(s) {
         root = root.child(palette);
     }
@@ -963,8 +971,37 @@ fn rail(s: &State) -> El {
                 .single_line(),
         );
     }
-    nav.child(theme::spacer())
-        .child(light)
+    nav = nav.child(theme::spacer());
+    #[cfg(windows)]
+    if let Some(updates) = &s.updates {
+        use crate::updates::Status;
+        let label = match updates.status() {
+            Status::Available(_) => Some("Update available"),
+            Status::Downloading(_) => Some("Downloading update"),
+            Status::Ready(_) => Some("Update ready"),
+            _ => None,
+        };
+        if let Some(label) = label {
+            nav = nav.child(
+                col()
+                    .key("nav-updates")
+                    .role("button")
+                    .label(label)
+                    .focusable(true)
+                    .w(56.0)
+                    .py(7.0)
+                    .gap(4.0)
+                    .items_center()
+                    .radius(8.0)
+                    .hover(theme::white(0.04))
+                    .no_window_drag()
+                    .on_press(|s: &mut State| s.update_dialog_open = true)
+                    .child(theme::glyph(&icons::DOWNLOAD, 20.0, theme::c(theme::ACCENT)))
+                    .child(text("Update").font(theme::RAIL).color(theme::c(theme::T1))),
+            );
+        }
+    }
+    nav.child(light)
         .child(el().h(4.0))
         .child(
             theme::rail_item(
@@ -2175,71 +2212,124 @@ fn settings_app(s: &State) -> El {
             ));
     #[cfg(windows)]
     if let Some(updates) = &s.updates {
-        let status = match updates.status() {
-            crate::updates::Status::NotInstalled => {
-                "Portable build: download new versions manually".to_string()
-            }
-            other => format!("{other:?}"),
-        };
         section = section
             .child(el().h(36.0))
             .child(settings_header("Updates", None))
             .child(theme::setting(
                 &format!("Kielbox {}", updates.current_version()),
-                Some(&status),
-                row()
-                    .gap(8.0)
-                    .child(
-                        Btn::new("check-updates", "Check for updates")
-                            .disabled(!updates.can_check())
-                            .on(|s, _| {
-                                if let Some(u) = &mut s.updates {
-                                    u.check_now();
-                                }
-                            })
-                            .build(),
-                    )
-                    .child(
-                        Btn::new("download-update", "Download")
-                            .disabled(!updates.can_download())
-                            .on(|s, _| {
-                                if let Some(u) = &mut s.updates {
-                                    u.download();
-                                }
-                            })
-                            .build(),
-                    )
-                    .child(
-                        Btn::new("install-update", "Restart to update")
-                            .primary()
-                            .disabled(!updates.ready())
-                            .on(|s, tx| {
-                                if !s.prepare_shutdown() {
-                                    s.notice =
-                                        "Finish or Cancel capture, stop recording, and finish active jobs before updating.".into();
-                                    return;
-                                }
-                                if let Some(update) =
-                                    s.updates.as_ref().and_then(|u| u.prepare_ready())
-                                {
-                                    match std::env::current_dir() {
-                                        Ok(root) => {
-                                            *crate::PENDING_UPDATE
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner()) =
-                                                Some((update, root));
-                                            tx.quit();
-                                        }
-                                        Err(e) => s.notice = e.to_string(),
-                                    }
-                                }
-                            })
-                            .build(),
-                    ),
+                Some(&update_status(updates)),
+                update_actions(updates, ""),
                 true,
             ));
     }
     section
+}
+
+#[cfg(windows)]
+fn update_status(updates: &crate::updates::Updates) -> String {
+    use crate::updates::Status;
+    match updates.status() {
+        Status::NotInstalled => "Portable build. Download new versions manually.".into(),
+        Status::Idle => "Ready to check for updates.".into(),
+        Status::Checking => "Checking for updates…".into(),
+        Status::UpToDate => "You're up to date.".into(),
+        Status::NoReleases => "No releases are available on this channel.".into(),
+        Status::Available(release) => format!("Kielbox {} is available.", release.version),
+        Status::Downloading(release) => {
+            format!("Downloading Kielbox {} · {}%", release.version, updates.progress())
+        }
+        Status::Ready(release) => format!("Restart to install Kielbox {}.", release.version),
+        Status::Error(message) => message.clone(),
+    }
+}
+
+#[cfg(windows)]
+fn update_dialog(updates: &crate::updates::Updates) -> El {
+    let close = |s: &mut State| s.update_dialog_open = false;
+    let panel = theme::floating(
+        col()
+            .key("update-dialog")
+            .role("dialog")
+            .label("Kielbox updates")
+            .modal(true, close)
+            .w(420.0)
+            .padding(16.0)
+            .gap(12.0),
+    )
+    .on_press(|_: &mut State| {})
+    .child(
+        row()
+            .center_y()
+            .justify_between()
+            .child(theme::h1("Kielbox updates"))
+            .child(Btn::icon_only("close-update-dialog", "Close updates", &icons::CLOSE)
+                .on(|s, _| s.update_dialog_open = false)
+                .build()),
+    )
+    .child(theme::small(format!("Installed version {}", updates.current_version())))
+    .child(text(update_status(updates)).font(theme::BODY))
+    .child(update_actions(updates, "dialog-"));
+
+    el()
+        .key("update-scrim")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(theme::black(0.45))
+        .on_press(close)
+        .child(row().w_full().pt(72.0).justify_center().child(panel))
+}
+
+#[cfg(windows)]
+fn update_actions(updates: &crate::updates::Updates, key_prefix: &str) -> El {
+    row()
+        .gap(8.0)
+        .child(
+            Btn::new(format!("{key_prefix}check-updates"), "Check for updates")
+                .disabled(!updates.can_check())
+                .on(|s, _| {
+                    if let Some(u) = &mut s.updates {
+                        u.check_now();
+                    }
+                })
+                .build(),
+        )
+        .child(
+            Btn::new(format!("{key_prefix}download-update"), "Download")
+                .disabled(!updates.can_download())
+                .on(|s, _| {
+                    if let Some(u) = &mut s.updates {
+                        u.download();
+                    }
+                })
+                .build(),
+        )
+        .child(
+            Btn::new(format!("{key_prefix}install-update"), "Restart to update")
+                .primary()
+                .disabled(!updates.ready())
+                .on(|s, tx| {
+                    s.update_dialog_open = false;
+                    if !s.prepare_shutdown() {
+                        s.notice =
+                            "Finish or Cancel capture, stop recording, and finish active jobs before updating.".into();
+                        return;
+                    }
+                    if let Some(update) =
+                        s.updates.as_ref().and_then(|u| u.prepare_ready())
+                    {
+                        match std::env::current_dir() {
+                            Ok(root) => {
+                                *crate::PENDING_UPDATE
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) =
+                                    Some((update, root));
+                                tx.quit();
+                            }
+                            Err(e) => s.notice = e.to_string(),
+                        }
+                    }
+                })
+                .build(),
+        )
 }
 
 #[cfg(test)]
@@ -2281,6 +2371,40 @@ mod rune_tests {
             rt.frame(1.0 / 60.0);
         }
     }
+    #[cfg(windows)]
+    #[test]
+    fn sidebar_update_button_opens_and_dismisses_the_dialog() {
+        use crate::updates::{Release, Status, Updates};
+        use std::time::Instant;
+
+        let mut rt = runtime();
+        rt.state.updates = Some(Updates::presentation_fixture(Status::UpToDate, Instant::now()));
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(rt.find("nav-updates").is_none());
+
+        let release = Release {
+            version: "0.1.0-ci.101".into(),
+            bytes: 1,
+            notes: String::new(),
+        };
+        for status in [
+            Status::Available(release.clone()),
+            Status::Downloading(release.clone()),
+            Status::Ready(release),
+        ] {
+            rt.state.updates = Some(Updates::presentation_fixture(status, Instant::now()));
+            rt.invalidate();
+            rt.frame(0.0);
+            click(&mut rt, "nav-updates");
+            assert!(rt.state.update_dialog_open);
+            assert!(rt.find("update-dialog").is_some());
+            click(&mut rt, "close-update-dialog");
+            assert!(!rt.state.update_dialog_open);
+            assert!(rt.find("update-dialog").is_none());
+        }
+    }
+
     #[test]
     fn all_primary_pages_are_reachable_with_pointer_input() {
         let mut rt = runtime();
