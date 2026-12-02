@@ -26,7 +26,7 @@ pub fn shutdown_blocked() -> bool {
 }
 use toolkit::{
     annotation as a,
-    image_editor::{Command, Source},
+    image_editor::Command,
     types::{Frame, Monitor, Rect},
 };
 
@@ -82,7 +82,6 @@ struct Session {
     gesture: Option<Gesture>,
     /// The drawing tool, or `None` while the pointer moves and resizes the selection.
     tool: Option<a::Tool>,
-    viewport_sent: bool,
     bar_width: f32,
     finishing: Option<Finish>,
     folder: PathBuf,
@@ -206,7 +205,7 @@ fn begin_with_destination(
     let rgba = frame
         .clone()
         .into_rgba8()
-        .map(|f| (f.width(), f.height(), f.data().to_vec()));
+        .map(|f| (f.width(), f.height(), f.into_data()));
     let show = handle.clone();
     handle.update(move |s, tx| {
         let desktop = frame.rect();
@@ -267,7 +266,7 @@ fn start(
     if let Some((w, h, rgba)) = rgba {
         frozen.set(w, h, rgba);
     }
-    match Annotation::new(Source::Image(frame), wake) {
+    match Annotation::desktop(frame, wake) {
         Ok(annotation) => {
             OPEN_CAPTURES.fetch_add(1, Ordering::AcqRel);
             s.session = Some(Session {
@@ -281,7 +280,6 @@ fn start(
                 accepted_region: None,
                 gesture: None,
                 tool: None,
-                viewport_sent: false,
                 bar_width: 560.0,
                 finishing: None,
                 folder,
@@ -772,7 +770,7 @@ fn pointer(s: &mut Shot, d: &mut rune::Drag, tx: &mut Tx) {
     match d.phase {
         rune::Phase::Down => {
             session.gesture = if session.tool.is_some() && session.contains(px, py) {
-                let p = session.annotation.image_point(d.x, d.y, (d.w, d.h));
+                let p = a::PointF::new(px, py);
                 session.annotation.send(Command::Down(p, m));
                 Some(Gesture::Draw)
             } else if session.tool.is_some() {
@@ -793,7 +791,7 @@ fn pointer(s: &mut Shot, d: &mut rune::Drag, tx: &mut Tx) {
             let up = d.phase == rune::Phase::Up;
             match session.gesture {
                 Some(Gesture::Draw) => {
-                    let p = session.annotation.image_point(d.x, d.y, (d.w, d.h));
+                    let p = a::PointF::new(px, py);
                     session.annotation.send(if up {
                         Command::Up(p, m)
                     } else {
@@ -1078,11 +1076,6 @@ pub fn view(s: &Shot, _: &mut Cx<Shot>) -> El {
         .on_layout(|s: &mut Shot, r| {
             if let Some(session) = &mut s.session {
                 session.view = (r[2], r[3]);
-                if !session.viewport_sent && r[2] > 0.0 {
-                    session.viewport_sent = true;
-                    let (w, h) = (session.size.0 as u32, session.size.1 as u32);
-                    session.annotation.send(Command::Viewport(w, h));
-                }
             }
         });
     let Some(session) = &s.session else {
@@ -1097,16 +1090,16 @@ pub fn view(s: &Shot, _: &mut Cx<Shot>) -> El {
             None if session.selection.is_none() => Cursor::Crosshair,
             None => Cursor::Default,
         })
-        .on_drag(pointer)
-        .child(
-            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .pixels_fit(&session.frozen, rune::SurfaceFit::Fit),
-        )
-        .child(
-            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .native_surface(&session.annotation.surface, rune::SurfaceFit::Fit),
-        );
-    let dim = theme::black(0.5);
+        .on_drag(pointer);
+    let background = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
+    root = root.child(if session.annotation.has_objects {
+        background.native_surface(&session.annotation.surface, rune::SurfaceFit::Fit)
+    } else {
+        background
+            .pixels_fit(&session.frozen, rune::SurfaceFit::Fit)
+            .surface_unscaled(session.desktop.is_some())
+    });
+    let dim = theme::black(0.35);
     let [screen_x, screen_y, screen_w, screen_h] = session.controls_area();
     let Some([sx, sy, sw, sh]) = session.selection.map(|r| r.map(|v| v * k)) else {
         return root
@@ -1241,7 +1234,7 @@ pub fn view(s: &Shot, _: &mut Cx<Shot>) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use toolkit::image_editor::{Actor, Event};
+    use toolkit::image_editor::{Actor, Event, Source};
 
     fn frame() -> Frame {
         Frame::from_image(image::RgbaImage::from_pixel(
@@ -1319,6 +1312,24 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    #[test]
+    fn png_delivery_preserves_the_original_crop_pixels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sharp.png");
+        let original = Frame::from_image(image::RgbaImage::from_fn(32, 24, |x, y| {
+            let contrast = if (x + y) % 2 == 0 { 0 } else { 255 };
+            image::Rgba([contrast, x as u8, y as u8, 255])
+        }));
+        let actor = Actor::desktop(original.clone()).unwrap();
+        let region = Rect::new(3, 5, 23, 16);
+        let selected = accepted(&actor, region);
+        deliver(selected, Finish::Save, dir.path().into(), Some(path.clone())).unwrap();
+        let decoded = Frame::decode(&std::fs::read(path).unwrap()).unwrap();
+        let expected = original.crop(region).unwrap();
+        assert_eq!(decoded.size(), expected.size());
+        assert_eq!(decoded.data(), expected.data());
     }
 
     #[test]

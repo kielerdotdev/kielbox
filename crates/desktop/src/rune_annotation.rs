@@ -16,6 +16,9 @@ pub struct Annotation {
     raster: Vec<u8>,
     size: (u32, u32),
     viewport: (u32, u32),
+    device_scale: f32,
+    actual_size: bool,
+    pub has_objects: bool,
     active: a::Tool,
     save_path: Option<PathBuf>,
     pub message: String,
@@ -42,6 +45,8 @@ struct Geometry {
     offset: (f32, f32),
     padding: (f32, f32),
     scale: f32,
+    density: f32,
+    raster_offset: (f32, f32),
 }
 impl Annotation {
     pub fn new(source: Source, wake: rune::Waker) -> anyhow::Result<Self> {
@@ -59,19 +64,20 @@ impl Annotation {
                 "image-{time}-{}-{sequence}.ssxe",
                 std::process::id()
             ));
-        Self::with_recovery(source, wake, recovery_path)
+        let saved_revision = u64::from(matches!(&source, Source::Project(_)));
+        Self::with_recovery(Actor::new(source), wake, recovery_path, saved_revision)
     }
+    pub fn desktop(frame: Frame, wake: rune::Waker) -> anyhow::Result<Self> {
+        Self::with_recovery(Actor::desktop(frame), wake, PathBuf::new(), 0)
+    }
+
     fn with_recovery(
-        source: Source,
+        actor: anyhow::Result<Actor>,
         wake: rune::Waker,
         recovery_path: PathBuf,
+        saved_revision: u64,
     ) -> anyhow::Result<Self> {
-        let saved_revision = if matches!(&source, Source::Project(_)) {
-            1
-        } else {
-            0
-        };
-        let actor = Actor::new(source)?;
+        let actor = actor?;
         actor.set_waker(move || wake());
         Ok(Self {
             actor,
@@ -79,6 +85,9 @@ impl Annotation {
             raster: vec![],
             size: (0, 0),
             viewport: (0, 0),
+            device_scale: 1.0,
+            actual_size: false,
+            has_objects: false,
             active: a::Tool::Select,
             save_path: None,
             message: String::new(),
@@ -99,20 +108,24 @@ impl Annotation {
             checkpoints: vec![],
         })
     }
-    /// A point on an element showing the preview with `SurfaceFit::Fit`, in image pixels:
-    /// undoes the letterbox and the fit's scale, then the actor's zoom and padding.
+    /// Maps a point in the displayed raster back to the original image coordinates.
     pub fn image_point(&self, x: f32, y: f32, element: (f32, f32)) -> a::PointF {
         let g = self.geometry;
         let (w, h) = (g.raster.0.max(1.0), g.raster.1.max(1.0));
-        let k = (element.0 / w).min(element.1 / h).max(1e-6);
+        let k = if self.viewport != (0, 0) && g.density == 1.0 {
+            self.device_scale.recip()
+        } else {
+            (element.0 / w).min(element.1 / h).max(1e-6)
+        };
         let view = (
             (x - (element.0 - w * k) / 2.0) / k,
             (y - (element.1 - h * k) / 2.0) / k,
         );
         let scale = if g.scale > 0.0 { g.scale } else { 1.0 };
+        let density = if g.density > 0.0 { g.density } else { 1.0 };
         a::PointF::new(
-            (view.0 + g.offset.0) / scale - g.padding.0,
-            (view.1 + g.offset.1) / scale - g.padding.1,
+            (view.0 / density + g.raster_offset.0 + g.offset.0) / scale - g.padding.0,
+            (view.1 / density + g.raster_offset.1 + g.offset.1) / scale - g.padding.1,
         )
     }
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -303,13 +316,16 @@ impl Annotation {
             self.image_size = preview.canvas;
             self.text_editing = preview.text_editing;
             self.can_undo = preview.can_undo;
+            self.has_objects = preview.objects > 0;
             self.geometry = Geometry {
-                raster: (preview.width as f32, preview.height as f32),
+                raster: (preview.raster_size.0 as f32, preview.raster_size.1 as f32),
                 offset: preview.offset,
                 padding: (preview.padding.0 as f32, preview.padding.1 as f32),
                 scale: preview.scale,
+                density: preview.raster_density,
+                raster_offset: preview.raster_offset,
             };
-            let size = (preview.width, preview.height);
+            let size = preview.raster_size;
             if preview.reset || self.size != size {
                 self.size = size;
                 self.raster = vec![0; size.0 as usize * size.1 as usize * 4];
@@ -487,6 +503,17 @@ pub fn view(s: &AppState) -> El {
         }))
         .child(theme::spacer())
         .child(
+            Btn::new("annotation-zoom", if a.actual_size { "Fit" } else { "100%" })
+                .ghost()
+                .on(|s, _| {
+                    if let Some(a) = &mut s.editor.annotation {
+                        a.actual_size = !a.actual_size;
+                        a.send(Command::Zoom(a.actual_size.then_some(1.0)));
+                    }
+                })
+                .build(),
+        )
+        .child(
             Btn::icon_only("annotation-undo", "Undo", &icons::UNDO)
                 .on(send(|| Command::Undo))
                 .build(),
@@ -611,14 +638,33 @@ pub fn view(s: &AppState) -> El {
         .clip_rounded(8.0)
         .fill(color(0x121316))
         .native_surface(&a.surface, rune::SurfaceFit::Fit)
-        .on_layout(|s: &mut AppState, r| {
+        .surface_unscaled(a.geometry.density == 1.0)
+        .on_layout_tx(|s: &mut AppState, r, tx| {
             if let Some(a) = &mut s.editor.annotation {
-                let size = (r[2].max(1.0) as u32, r[3].max(1.0) as u32);
+                a.device_scale = tx.scale();
+                let size = (
+                    (r[2] * a.device_scale).round().max(1.0) as u32,
+                    (r[3] * a.device_scale).round().max(1.0) as u32,
+                );
                 if a.viewport != size {
                     a.viewport = size;
                     a.send(Command::Viewport(size.0, size.1));
                 }
             }
+        })
+        .on_wheel(|s: &mut AppState, event, tx| {
+            let Some(a) = &mut s.editor.annotation else { return false };
+            if !a.actual_size {
+                return false;
+            }
+            let scale = tx.scale();
+            let (dx, dy) = if event.mods.shift && event.dx == 0.0 {
+                (event.dy, 0.0)
+            } else {
+                (event.dx, event.dy)
+            };
+            a.send(Command::Pan(-dx * scale, -dy * scale));
+            true
         })
         .on_drag(|s: &mut AppState, d, tx| {
             if let Some(a) = &mut s.editor.annotation {
@@ -681,14 +727,34 @@ mod tests {
         }
     }
     #[test]
+    fn native_size_preview_maps_device_pixels_to_image_pixels() {
+        let frame = toolkit::effects::solid_frame(32, 24, [255; 4]);
+        let mut a = Annotation::new(Source::Image(frame), std::sync::Arc::new(|| {})).unwrap();
+        a.viewport = (800, 600);
+        a.device_scale = 2.0;
+        a.geometry = Geometry {
+            raster: (400.0, 200.0),
+            offset: (12.0, 20.0),
+            scale: 1.0,
+            density: 1.0,
+            ..Geometry::default()
+        };
+        assert_eq!(
+            a.image_point(110.0, 120.0, (400.0, 300.0)),
+            a::PointF::new(32.0, 60.0)
+        );
+    }
+
+    #[test]
     fn leaving_requires_current_durable_editable_revision_and_exports_do_not_clean_it() {
         let dir = tempfile::tempdir().unwrap();
         let recovery = dir.path().join("recovery.ssxe");
         let frame = toolkit::effects::solid_frame(32, 24, [255; 4]);
         let mut a = Annotation::with_recovery(
-            Source::Image(frame),
+            Actor::new(Source::Image(frame)),
             std::sync::Arc::new(|| {}),
             recovery.clone(),
+            0,
         )
         .unwrap();
         assert!(a.dirty());

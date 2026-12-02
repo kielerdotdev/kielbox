@@ -1057,7 +1057,7 @@ fn tool_page(s: &AppState) -> El {
     {
         output_box = output_box.child(
             el().w_full()
-                .h(220.0)
+                .h(if t.tool == util::Tool::Viewer { 420.0 } else { 220.0 })
                 .radius(4.0)
                 .native_surface(&t.surface, rune::SurfaceFit::Fit),
         );
