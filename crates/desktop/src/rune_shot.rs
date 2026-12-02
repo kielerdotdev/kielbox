@@ -1267,10 +1267,8 @@ mod tests {
 
     #[test]
     fn escape_cancels_even_with_a_drawing_tool_active() {
-        let mut shot = Shot {
-            wake: Some(std::sync::Arc::new(|| {})),
-            ..Shot::default()
-        };
+        let mut shot = Shot::default();
+        shot.wake = Some(std::sync::Arc::new(|| {}));
         assert!(start(&mut shot, frame(), None, PathBuf::new(), None));
         shot.session.as_mut().unwrap().choose(Some(a::Tool::Freehand));
         assert!(on_key(
