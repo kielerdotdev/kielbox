@@ -642,7 +642,7 @@ fn capture_utility(s: &mut AppState) {
                 s.page = ui::Page::Tools;
                 Ok(())
             };
-            if crate::rune_shot::supports_desktop(&frame, &monitors) {
+            if crate::rune_shot::supports_inline_capture(&frame, &monitors) {
                 crate::rune_shot::begin_for_utility(&overlay, frame, folder, monitors, complete);
             } else {
                 let app = app.ok_or("The utility window is unavailable.")?;
@@ -1537,7 +1537,7 @@ pub fn screenshot(s: &mut AppState, target: toolkit::core::workflow::CaptureTarg
         if matches!(target, CaptureTarget::Region | CaptureTarget::LastRegion) {
             let monitors = capturer.monitors().unwrap_or_default();
             if let Some(overlay) = overlay
-                && crate::rune_shot::supports_desktop(&frame, &monitors)
+                && crate::rune_shot::supports_inline_capture(&frame, &monitors)
             {
                 crate::rune_shot::begin(&overlay, frame, folder, monitors);
                 return Ok(JobResult::Quiet);
@@ -1560,7 +1560,11 @@ fn select_frozen_region(
         desktop: frame.clone(),
         monitors,
         windows: vec![],
-        options: Default::default(),
+        options: screenshot_overlay::OverlayOptions {
+            show_loupe: false,
+            dim: 0.35,
+            ..Default::default()
+        },
     };
     match screenshot_overlay::select(input).map_err(|e| e.to_string())? {
         screenshot_overlay::OverlayOutcome::Selected(selection) => frame

@@ -162,16 +162,17 @@ pub fn install(app: &mut rune::App<AppState>) -> OverlayHandle<Shot> {
     overlay
 }
 
-/// Rune sizes a spanning window in one display's points. The native picker uses
-/// physical pixels when scales differ or the desktop exceeds Rune's surface limits.
-pub fn supports_desktop(frame: &Frame, monitors: &[Monitor]) -> bool {
-    let Some(primary) = monitors.iter().find(|monitor| monitor.primary) else {
+/// Keep the inline annotator on a single display. Multi-display selections use
+/// the native picker, whose window is placed in virtual-desktop pixels.
+pub fn supports_inline_capture(frame: &Frame, monitors: &[Monitor]) -> bool {
+    let [monitor] = monitors else {
         return false;
     };
-    frame.width() <= 8192
+    monitor.primary
+        && monitor.rect == frame.rect()
+        && frame.width() <= 8192
         && frame.height() <= 8192
         && u64::from(frame.width()) * u64::from(frame.height()) * 4 <= 128 * 1024 * 1024
-        && monitors.iter().all(|monitor| monitor.scale_factor == primary.scale_factor)
 }
 
 /// Freeze the complete desktop and start selecting. Any thread.
@@ -1242,6 +1243,30 @@ mod tests {
             24,
             image::Rgba([20, 40, 60, 255]),
         ))
+    }
+
+    #[test]
+    fn inline_capture_is_only_used_for_a_single_display() {
+        let single = frame();
+        let primary = Monitor {
+            id: "primary".into(),
+            name: "Primary".into(),
+            rect: single.rect(),
+            scale_factor: 1.0,
+            primary: true,
+            refresh_hz: None,
+            hdr: None,
+        };
+        let other = Monitor {
+            id: "left".into(),
+            rect: Rect::new(-32, 0, 32, 24),
+            primary: false,
+            ..primary.clone()
+        };
+
+        assert!(supports_inline_capture(&single, std::slice::from_ref(&primary)));
+        assert!(!supports_inline_capture(&single, &[primary, other]));
+        assert!(!supports_inline_capture(&single, &[]));
     }
 
     #[test]
