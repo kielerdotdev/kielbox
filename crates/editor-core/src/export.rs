@@ -1030,12 +1030,18 @@ pub fn export(
         Ok(final_path)
     })();
     drop(child); // Reap before examining retained files, even on setup failures.
-    let _ = fs::remove_dir(&staging); // Only our empty directory; never recursive.
-    if result.is_err() && partial.is_file() {
-        result.context(RetainedExport { partial })
-    } else {
-        result
+    if result.is_err() {
+        if let Some(metadata) = partial.symlink_metadata().ok().filter(|metadata| metadata.is_file()) {
+            if metadata.len() > 0 {
+                return result.context(RetainedExport { partial });
+            }
+            // FFmpeg can create its output before the encoder opens. An empty
+            // file has nothing to recover, so report the encoder error directly.
+            let _ = fs::remove_file(&partial);
+        }
     }
+    let _ = fs::remove_dir(&staging); // Only our empty directory; never recursive.
+    result
 }
 
 #[derive(Clone)]
@@ -1320,6 +1326,81 @@ impl Drop for AudioPreviewJob {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn export_failure_retains_only_recoverable_partial_output() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        const CHILD: &str = "KIELBOX_EXPORT_RECOVERY_FIXTURE";
+        let directory = tempfile::tempdir()?;
+        if std::env::var_os(CHILD).is_none() {
+            // Give the real export entry point an isolated FFmpeg override, like a user
+            // setting RCR_FFMPEG. No process-wide environment mutation or GPU is needed.
+            let encoder = directory.path().join("encoder");
+            fs::write(
+                &encoder,
+                r#"#!/bin/sh
+for output do :; done
+case "$output" in
+    */empty.mp4.partial) : > "$output"; echo "encoder failed" >&2; exit 1 ;;
+    */partial.mp4.partial) printf 'recoverable' > "$output"; exit 1 ;;
+    *) printf 'complete' > "$output" ;;
+esac
+"#,
+            )?;
+            fs::set_permissions(&encoder, fs::Permissions::from_mode(0o700))?;
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "export::tests::export_failure_retains_only_recoverable_partial_output",
+                ])
+                .env(CHILD, "1")
+                .env("RCR_FFMPEG", encoder)
+                .output()?;
+            ensure!(
+                output.status.success(),
+                "Export fixture failed: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        let mut editor = crate::Editor::default();
+        editor.execute(crate::Edit::AddTitle {
+            text: "Fixture".into(),
+            at: 0,
+            duration: 2,
+        })?;
+        let mut options = ExportOptions {
+            output: directory.path().join("empty.mp4"),
+            start: 0,
+            end: None,
+            audio: AudioExport::Mix,
+            bitrate: 1_000_000,
+            video_codec: ExportVideoCodec::H264,
+        };
+        let empty_error = export(&editor.project, &options, &JobProgress::default()).unwrap_err();
+        assert!(empty_error.downcast_ref::<RetainedExport>().is_none());
+        assert!(format!("{empty_error:#}").contains("encoder failed"));
+        assert_eq!(fs::read_dir(directory.path())?.count(), 0, "{empty_error:#}");
+
+        options.output = directory.path().join("success.mp4");
+        let output = export(&editor.project, &options, &JobProgress::default())?;
+        assert_eq!(fs::read(output)?, b"complete");
+        assert_eq!(fs::read_dir(directory.path())?.count(), 1);
+
+        options.output = directory.path().join("partial.mp4");
+        let error = export(&editor.project, &options, &JobProgress::default()).unwrap_err();
+        let partial = &error
+            .downcast_ref::<RetainedExport>()
+            .context("missing recovery path")?
+            .partial;
+        assert_eq!(fs::read(partial)?, b"recoverable");
+        assert!(!options.output.exists());
+        Ok(())
+    }
+
     #[test]
     fn already_fitted_preview_geometry_is_validated_without_a_second_aspect_fit() {
         let project = crate::Project { width: 2560, height: 1440, ..Default::default() };

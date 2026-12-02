@@ -56,12 +56,12 @@ async fn seventy_mib_multipart_upload_reads_back_by_range() {
     fixture.seek(SeekFrom::Start(start)).expect("seek fixture");
     fixture.write_all(&expected).expect("write fixture marker");
     drop(fixture);
+    // The Worker treats JPEG data as opaque bytes, so markers suffice for this round-trip.
+    let thumbnail = b"\xff\xd8fixture\xff\xd9";
+    let mut upload = new_upload(file);
+    upload.thumbnail_jpeg = Some(bytes::Bytes::from_static(thumbnail));
     let item = client
-        .upload(
-            new_upload(file),
-            Arc::new(NullProgress),
-            CancellationToken::new(),
-        )
+        .upload(upload, Arc::new(NullProgress), CancellationToken::new())
         .await
         .expect("upload");
     assert_eq!(item.size, SIZE);
@@ -92,6 +92,22 @@ async fn seventy_mib_multipart_upload_reads_back_by_range() {
     );
     let bytes = resp.bytes().await.expect("body");
     assert_eq!(bytes.as_ref(), &expected);
+
+    let thumb = base
+        .join(item.thumb_url.as_deref().expect("uploaded thumbnail URL"))
+        .expect("thumbnail URL");
+    let resp = http
+        .get(thumb)
+        .header("x-dev-identity", "e2e@example.com")
+        .send()
+        .await
+        .expect("thumbnail request");
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(resp.headers()["content-type"], "image/jpeg");
+    assert_eq!(
+        resp.bytes().await.expect("thumbnail body").as_ref(),
+        thumbnail
+    );
 
     client.delete_item(&item.id).await.expect("delete");
 }
