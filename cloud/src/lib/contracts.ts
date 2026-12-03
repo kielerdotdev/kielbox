@@ -6,6 +6,7 @@ export const MAX_TITLE_LENGTH = 300
 export const MAX_SEARCH_LENGTH = 200
 export const MAX_COMPLETION_PARTS = 10_000
 export const MAX_ETAG_LENGTH = 200
+export const SHARE_REQUEST_CANNOT_BE_REUSED = 'this share request cannot be reused'
 const noControl = (s: string) => !/[\u0000-\u001f\u007f]/.test(s)
 const byteLength = (s: string) => new TextEncoder().encode(s).length
 export const captureTitleSchema = z.string().trim().min(1).max(MAX_TITLE_LENGTH).refine(noControl, 'title must not contain control characters')

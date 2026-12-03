@@ -3,7 +3,7 @@ import type { Services } from '../context'
 import * as shareDb from '../db/shares'
 import { HttpError } from '../errors'
 import { ULID_RE, decodeShareToken, newShareToken, sha256Hex, ulid } from '../../lib/ids'
-import type { CreateShareInput } from '../../lib/contracts'
+import { SHARE_REQUEST_CANNOT_BE_REUSED, type CreateShareInput } from '../../lib/contracts'
 import { shareJson } from './format'
 import { requireReady } from './items'
 
@@ -38,7 +38,7 @@ export async function createShare(
     if (!input.request_token || !row || row.item_id !== itemId || row.created_by !== who.identity ||
         row.allow_download !== allowDownload || storedTtl !== ttl || row.revoked_at !== null ||
         (row.expires_at !== null && row.expires_at <= now)) {
-      throw new HttpError('conflict', 'this share request cannot be reused')
+      throw new HttpError('conflict', SHARE_REQUEST_CANNOT_BE_REUSED)
     }
   }
   return { share: shareJson(row), url: `${svc.shareOrigin}/s/${token}` }

@@ -13,6 +13,7 @@ import { useToast } from '../components/ui/toast'
 import { deleteItem, getItem, updateItem } from '../functions/items'
 import { formatStamp, formatDuration, formatSize, KIND_LABEL } from '../lib/format'
 import { changeCachedItem } from '../lib/library-query'
+import { clearShareDraft } from '../lib/share-draft'
 import { captureTitleSchema, itemIdSchema, librarySearchSchema, MAX_TITLE_LENGTH } from '../lib/contracts'
 
 export const Route = createFileRoute('/items/$itemId')({
@@ -84,6 +85,7 @@ function Detail({ data }: { data: NonNullable<Awaited<ReturnType<typeof getItem>
     scope: { id: itemId },
     mutationFn: () => deleteItem({ data: { id: itemId } }),
     onSuccess: async () => {
+      clearShareDraft(queryClient, itemId)
       toast.add({ title: 'Capture deleted' })
       await changeCachedItem(queryClient, itemId)
       await navigate({ to: '/', search, replace: true, ignoreBlocker: true })

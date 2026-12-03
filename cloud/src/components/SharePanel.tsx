@@ -4,7 +4,9 @@ import { useEffect, useRef, useState } from 'react'
 import { createShare, revokeShare, shareHistory } from '../functions/shares'
 import type { ShareJson } from '../functions/types'
 import { formatStamp, formatLinkStamp } from '../lib/format'
-import { newShareToken } from '../lib/ids'
+import { reportAccessError } from '../lib/access-session'
+import { SHARE_REQUEST_CANNOT_BE_REUSED } from '../lib/contracts'
+import { clearShareDraft, createShareDraft, shareDraftQuery, type FreshShareLink, type ShareDraft } from '../lib/share-draft'
 import { AlertDialog } from './ui/alert-dialog'
 import { Button } from './ui/button'
 import { Input } from './ui/field'
@@ -15,7 +17,6 @@ import { useToast } from './ui/toast'
 type Expiry = '1d' | '7d' | '30d' | 'never'
 const EXPIRY_SECONDS: Record<Expiry, number | null> = { '1d': 86_400, '7d': 7 * 86_400, '30d': 30 * 86_400, never: null }
 type Page = Awaited<ReturnType<typeof shareHistory>>
-type FreshLink = Awaited<ReturnType<typeof createShare>>
 
 function status(share: ShareJson, now: number): { label: string; live: boolean } {
   if (share.revoked_at !== null) return { label: 'Revoked', live: false }
@@ -23,7 +24,7 @@ function status(share: ShareJson, now: number): { label: string; live: boolean }
   return { label: 'Active', live: true }
 }
 
-function useShareClock(page: Page, fresh: FreshLink | null) {
+function useShareClock(page: Page, fresh: FreshShareLink | null) {
   const [now, setNow] = useState(page.server_now)
   const reference = useRef<{ serverTime: number; localTime: number } | null>(null)
   useEffect(() => {
@@ -56,16 +57,16 @@ export function SharePanel({ itemId, initialPage }: { itemId: string; initialPag
   const toast = useToast()
   const [expiry, setExpiry] = useState<Expiry>('7d')
   const [allowDownload, setAllowDownload] = useState(true)
-  const [fresh, setFresh] = useState<FreshLink | null>(null)
   const [revoking, setRevoking] = useState<ShareJson | null>(null)
   const [history, setHistory] = useState<string[]>([])
-  const createRequest = useRef<{ expiry: Expiry; allowDownload: boolean; token: string } | null>(null)
-  const creating = useRef(false)
   const revocation = useRef(false)
+  const panelTitle = useRef<HTMLHeadingElement>(null)
   const newLink = useRef<HTMLInputElement>(null)
   const historyTitle = useRef<HTMLHeadingElement>(null)
   const revokeReturn = useRef<HTMLButtonElement>(null)
   const historyKey = ['shares', itemId] as const
+  const { data: draft } = useQuery<ShareDraft | null>(shareDraftQuery(itemId))
+  const fresh = draft?.status === 'ready' ? draft.link : null
   const cursor = history.at(-1)
   const pageQuery = useQuery({
     queryKey: [...historyKey, cursor ?? ''],
@@ -75,30 +76,21 @@ export function SharePanel({ itemId, initialPage }: { itemId: string; initialPag
   })
   const page = pageQuery.data ?? initialPage
   const now = useShareClock(page, fresh)
-  useEffect(() => { if (fresh) newLink.current?.focus() }, [fresh])
-
-  const create = useMutation({
-    gcTime: 0,
-    mutationFn: (request: NonNullable<typeof createRequest.current>) => createShare({ data: {
-      id: itemId, expires_in_seconds: EXPIRY_SECONDS[request.expiry],
-      allow_download: request.allowDownload, request_token: request.token,
-    } }),
-    onSuccess: (link) => {
-      createRequest.current = null
-      setFresh(link)
+  const freshRevoked = fresh ? page.shares.some((share) => share.id === fresh.share.id && share.revoked_at !== null) : false
+  const freshActive = fresh && !freshRevoked && status(fresh.share, now).live
+  useEffect(() => {
+    if (fresh) {
       setHistory([])
-      toast.add({ title: 'Share link created', description: 'Copy it while it is displayed.' })
-      void queryClient.invalidateQueries({ queryKey: historyKey })
-    },
-    onError: (error) => {
-      if (error.message === 'this share request cannot be reused') createRequest.current = null
-    },
-    onSettled: () => { creating.current = false },
-  })
+      if (document.activeElement === panelTitle.current) newLink.current?.focus()
+    }
+  }, [fresh])
+  useEffect(() => {
+    if (fresh && !freshActive) clearShareDraft(queryClient, itemId, fresh.share.id)
+  }, [fresh, freshActive, queryClient, itemId])
   const revoke = useMutation({
     mutationFn: (id: string) => revokeShare({ data: { id } }),
     onSuccess: (_result, id) => {
-      setFresh((current) => current?.share.id === id ? null : current)
+      clearShareDraft(queryClient, itemId, id)
       setRevoking(null)
       historyTitle.current?.focus()
       toast.add({ title: 'Link revoked' })
@@ -109,13 +101,21 @@ export function SharePanel({ itemId, initialPage }: { itemId: string; initialPag
   })
 
   const submitCreate = () => {
-    if (creating.current) return
-    creating.current = true
-    const previous = createRequest.current
-    const request = previous?.expiry === expiry && previous.allowDownload === allowDownload
-      ? previous : { expiry, allowDownload, token: newShareToken() }
-    createRequest.current = request
-    create.mutate(request)
+    panelTitle.current?.focus({ preventScroll: true })
+    void createShareDraft(queryClient, itemId, { expiry: EXPIRY_SECONDS[expiry], allowDownload }, (request) => createShare({
+      data: { id: itemId, expires_in_seconds: request.expiry, allow_download: request.allowDownload, request_token: request.token },
+    })).then((created) => {
+      if (created) return queryClient.invalidateQueries({ queryKey: historyKey })
+    }).catch((error: unknown) => {
+      reportAccessError(error)
+      if (error instanceof Error && error.message === SHARE_REQUEST_CANNOT_BE_REUSED) {
+        toast.add({ title: 'This link can no longer be recovered', description: 'Check the link history before creating another.' })
+      }
+    })
+  }
+  const dismiss = (shareId?: string) => {
+    panelTitle.current?.focus({ preventScroll: true })
+    clearShareDraft(queryClient, itemId, shareId)
   }
   const copy = async (url: string) => {
     try {
@@ -127,31 +127,39 @@ export function SharePanel({ itemId, initialPage }: { itemId: string; initialPag
       toast.add({ title: 'Copy failed', description: 'Copy the selected link manually.' })
     }
   }
-  const freshActive = fresh && status(fresh.share, now).live
-
   return (
     <aside className="share-panel" aria-labelledby="shares-h">
-      <h2 id="shares-h">Share links</h2>
-      {fresh ? (
+      <h2 id="shares-h" ref={panelTitle} tabIndex={-1}>Share links</h2>
+      {fresh && freshActive ? (
         <div className="fresh-link">
-          <h3>{freshActive ? 'Link created' : 'Link expired'}</h3>
-          {freshActive ? <>
-            <Input ref={newLink} readOnly value={fresh.url} aria-label="New share link" onFocus={(event) => event.currentTarget.select()} />
-            <p>Copy it now. The full link is shown only during creation.</p>
-          </> : <p>Create another link to share this capture.</p>}
+          <h3>Link created</h3>
+          <Input ref={newLink} readOnly value={fresh.url} aria-label="New share link" onFocus={(event) => event.currentTarget.select()} />
+          <p>Copy it before selecting Done. You can return to this capture in the same tab for up to 10 minutes.</p>
           <div className="flex flex-wrap gap-2">
-            {freshActive ? <Button variant="primary" onClick={() => void copy(fresh.url)}><Copy size={14} aria-hidden /> Copy link</Button> : null}
-            <Button variant="ghost" onClick={() => { setFresh(null); create.reset() }}>Done</Button>
+            <Button variant="primary" onClick={() => void copy(fresh.url)}><Copy size={14} aria-hidden /> Copy link</Button>
+            <Button variant="ghost" onClick={() => dismiss(fresh.share.id)}>Done</Button>
           </div>
+        </div>
+      ) : draft?.status === 'pending' || draft?.status === 'retry' ? (
+        <div className="share-create">
+          {draft.status === 'pending' ? <p role="status">Creating link…</p> : (
+            <>
+              <p className="text-rec-text" role="alert">Couldn’t confirm the link was created. Retry to recover the same link.</p>
+              <p className="text-t2">The first attempt may have completed. Check Link history before creating a different link.</p>
+              <div className="flex flex-wrap gap-2">
+                <Button variant="primary" onClick={submitCreate}>Retry link creation</Button>
+                <Button variant="ghost" onClick={() => dismiss()}>Close recovery</Button>
+              </div>
+            </>
+          )}
         </div>
       ) : (
         <div className="share-create">
           <div><span className="field-label">Expires after</span><div className="expiry-options">
-            <ToggleGroup<Expiry> label="Expires after" value={expiry} disabled={create.isPending} onValueChange={(value) => { setExpiry(value); create.reset() }} choices={[{ value: '1d', label: '1 day' }, { value: '7d', label: '7 days' }, { value: '30d', label: '30 days' }, { value: 'never', label: 'Never' }]} />
+            <ToggleGroup<Expiry> label="Expires after" value={expiry} onValueChange={setExpiry} choices={[{ value: '1d', label: '1 day' }, { value: '7d', label: '7 days' }, { value: '30d', label: '30 days' }, { value: 'never', label: 'Never' }]} />
           </div></div>
-          <Switch checked={allowDownload} disabled={create.isPending} onCheckedChange={(value) => { setAllowDownload(value); create.reset() }} label={<span className="download-label">Show download button<span>Anyone with the link can still view and save the capture.</span></span>} />
-          {create.isError ? <p className="text-rec-text" role="alert">Couldn’t confirm the link was created. Retry with these options to recover the same link.</p> : null}
-          <Button variant="primary" disabled={create.isPending} onClick={submitCreate}>{create.isPending ? 'Creating…' : create.isError ? 'Retry link creation' : 'Create link'}</Button>
+          <Switch checked={allowDownload} onCheckedChange={setAllowDownload} label={<span className="download-label">Show download button<span>Anyone with the link can still view and save the capture.</span></span>} />
+          <Button variant="primary" onClick={submitCreate}>Create link</Button>
         </div>
       )}
       <div className="share-list">

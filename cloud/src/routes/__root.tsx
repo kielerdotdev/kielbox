@@ -1,4 +1,4 @@
-import type { QueryClient } from '@tanstack/react-query'
+import { useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { createRootRouteWithContext, HeadContent, Link, Outlet, Scripts } from '@tanstack/react-router'
 import { Brand } from '../components/Brand'
 import { useEffect, useState, type ReactNode } from 'react'
@@ -6,6 +6,7 @@ import { ToastProvider } from '../components/ui/toast'
 import { TooltipProvider } from '../components/ui/tooltip'
 import { getMe } from '../functions/me'
 import { ACCESS_EVENT, ACCESS_REQUIRED } from '../lib/access-session'
+import { clearShareDrafts } from '../lib/share-draft'
 import { Button } from '../components/ui/button'
 import appCss from '../styles.css?url'
 
@@ -40,12 +41,16 @@ function RootDocument({ children }: { children: ReactNode }) {
 
 function RootLayout() {
   const me = Route.useLoaderData()
+  const queryClient = useQueryClient()
   const [accessRequired, setAccessRequired] = useState(false)
   useEffect(() => {
-    const show = () => setAccessRequired(true)
+    const show = () => {
+      clearShareDrafts(queryClient)
+      setAccessRequired(true)
+    }
     window.addEventListener(ACCESS_EVENT, show)
     return () => window.removeEventListener(ACCESS_EVENT, show)
-  }, [])
+  }, [queryClient])
   return (
     <div id="app-root">
       <TooltipProvider>
