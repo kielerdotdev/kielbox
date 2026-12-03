@@ -9,3 +9,6 @@ the unredacted attachment. CSS cropping only hides the captured desktop edge;
 it is not the privacy redaction.
 
 The hero loads eagerly; gallery images load lazily and reserve their native size.
+The WebP files are delivery variants of the corresponding PNG screenshots. The
+`-640.webp` variants are sized for narrow displays. PNGs remain the original
+captures and the fallback for browsers without WebP support.

@@ -142,6 +142,10 @@ fn git(path: &Path, args: &[&str]) -> io::Result<Output> {
         .arg(path)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
         .output()?;
     if !output.status.success() {
         return Err(error(format!(
@@ -250,7 +254,44 @@ fn classify(path: &Path) -> Option<Kind> {
     }
 }
 
-fn measure(path: &Path, cutoff: SystemTime, cancel: &CancelToken) -> io::Result<u64> {
+fn has_git_marker(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path.join(".git")) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn preserve_tracked_files(path: &Path) -> io::Result<()> {
+    // Git discovers the containing repository from the candidate itself. The pathspec
+    // stays relative to the candidate, so a nearby repository cannot mask its index.
+    for ancestor in path.ancestors() {
+        if has_git_marker(ancestor)? {
+            if !git(path, &["ls-files", "--cached", "-z", "--", "."])?
+                .stdout
+                .is_empty()
+            {
+                return Err(error("directory contains tracked Git paths"));
+            }
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum GitBoundaries {
+    Artifact,
+    WorktreeRoot,
+    WorktreeMetadata,
+}
+
+fn measure(
+    path: &Path,
+    cutoff: SystemTime,
+    cancel: &CancelToken,
+    git_boundaries: GitBoundaries,
+) -> io::Result<u64> {
     // The scanner skips links. Their own timestamps still count toward freshness;
     // offline/recall entries are rejected rather than downloaded or deleted.
     let mut pending = vec![path.to_owned()];
@@ -269,6 +310,19 @@ fn measure(path: &Path, cutoff: SystemTime, cancel: &CancelToken) -> io::Result<
             continue;
         }
         if metadata.is_dir() {
+            let check_git = match git_boundaries {
+                GitBoundaries::Artifact => true,
+                GitBoundaries::WorktreeRoot => entry != path,
+                GitBoundaries::WorktreeMetadata => false,
+            };
+            if check_git
+                && (has_git_marker(&entry)?
+                    || (entry.join("HEAD").is_file()
+                        && entry.join("objects").is_dir()
+                        && entry.join("refs").is_dir()))
+            {
+                return Err(error("directory contains a Git repository"));
+            }
             for child in fs::read_dir(&entry)? {
                 pending.push(child?.path());
             }
@@ -306,9 +360,12 @@ fn validate(
     if kind == Kind::Worktree {
         let admin = worktree_safe(path, allow_ignored_worktree_data)?;
         // Reflog/HEAD/index changes indicate Git activity even if source mtimes are old.
-        measure(&admin, cutoff, cancel)?;
+        measure(&admin, cutoff, cancel, GitBoundaries::WorktreeMetadata)?;
+        return measure(path, cutoff, cancel, GitBoundaries::WorktreeRoot);
     }
-    measure(path, cutoff, cancel)
+    let bytes = measure(path, cutoff, cancel, GitBoundaries::Artifact)?;
+    preserve_tracked_files(path)?;
+    Ok(bytes)
 }
 
 pub fn plan(options: &Options, cancel: &CancelToken) -> io::Result<Plan> {

@@ -103,6 +103,36 @@ fn fixture_git(path: &Path, args: &[&str]) {
     git(path, args).unwrap();
 }
 
+#[test]
+fn artifacts_with_tracked_files_or_nested_repositories_are_preserved() {
+    let temp = tempfile::tempdir().unwrap();
+    fixture_git(temp.path(), &["init"]);
+    let modules = node(temp.path());
+    let cancel = CancelToken::new();
+    let original_plan = plan(&options(temp.path()), &cancel).unwrap();
+    assert_eq!(original_plan.candidates().len(), 1);
+
+    fixture_git(temp.path(), &["add", "-f", "node_modules/package/index.js"]);
+    let outcome = apply(&original_plan, &cancel, |_| {}).unwrap();
+    assert!(outcome.removed.is_empty());
+    assert!(outcome.errors[0].reason.contains("tracked Git paths"));
+
+    fixture_git(
+        temp.path(),
+        &["rm", "--cached", "node_modules/package/index.js"],
+    );
+    fixture_git(&modules.join("package"), &["init"]);
+    age(&modules);
+    let nested = plan(&options(temp.path()), &cancel).unwrap();
+    assert!(nested.candidates().is_empty());
+    assert!(
+        nested
+            .skipped
+            .iter()
+            .any(|entry| entry.reason.contains("Git repository"))
+    );
+}
+
 fn worktree(root: &Path) -> PathBuf {
     let repo = root.join("main");
     fs::create_dir(&repo).unwrap();
