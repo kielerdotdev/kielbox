@@ -324,7 +324,7 @@ impl fmt::Debug for Host {
     }
 }
 
-/// The `ssx` command-line program: next to this executable, else the first one on `PATH`,
+/// The `cli` command-line program or its legacy `ssx` name: next to this executable, else the first one on `PATH`,
 /// else where it would be next to this executable (an absolute path, so the Integration page
 /// can say "not found" instead of refusing to work), else the bare name.
 pub fn discover_ssx_exe() -> PathBuf {
@@ -469,9 +469,9 @@ mod tests {
     }
 
     #[test]
-    fn the_ssx_program_lookup_never_panics() {
+    fn program_lookup_returns_a_supported_executable_name() {
         let p = discover_ssx_exe();
-        assert!(p.file_name().unwrap().to_string_lossy().starts_with("ssx"));
+        assert!(matches!(p.file_stem().and_then(|name| name.to_str()), Some("cli" | "ssx")));
     }
 
     #[test]

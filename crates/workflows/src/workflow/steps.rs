@@ -549,6 +549,9 @@ impl Run<'_> {
             item.local_path = None;
             item.created = false;
             item.delivery = None;
+            if item.ephemeral.as_deref() == Some(path.as_path()) {
+                item.ephemeral = None;
+            }
         }
         report
     }
