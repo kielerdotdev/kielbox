@@ -324,9 +324,8 @@ impl fmt::Debug for Host {
     }
 }
 
-/// The `cli` command-line program or its legacy `ssx` name: next to this executable, else the first one on `PATH`,
-/// else where it would be next to this executable (an absolute path, so the Integration page
-/// can say "not found" instead of refusing to work), else the bare name.
+/// Finds `cli` or legacy `ssx` next to this executable or on `PATH`.
+/// If neither is installed, gives the Integration page the expected path or bare name to report.
 pub fn discover_ssx_exe() -> PathBuf {
     let names = ["cli", "ssx"].map(|name| format!("{name}{}", std::env::consts::EXE_SUFFIX));
     let executable = std::env::current_exe()
@@ -471,7 +470,10 @@ mod tests {
     #[test]
     fn program_lookup_returns_a_supported_executable_name() {
         let p = discover_ssx_exe();
-        assert!(matches!(p.file_stem().and_then(|name| name.to_str()), Some("cli" | "ssx")));
+        assert!(matches!(
+            p.file_stem().and_then(|name| name.to_str()),
+            Some("cli" | "ssx")
+        ));
     }
 
     #[test]
