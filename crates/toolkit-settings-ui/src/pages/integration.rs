@@ -150,6 +150,12 @@ fn poll(st: &mut State) {
 /// Draws the page.
 pub fn ui(ui: &mut Ui, st: &mut State, cx: &mut Cx<'_>) {
     poll(st);
+    if let Some(error) = st.doctor_slot.take_failure() {
+        st.doctor = Some(Err(error.to_string()));
+    }
+    if let Some(error) = st.shell_slot.take_failure() {
+        cx.toasts.error(cx.time(ui.ctx()), error.to_string());
+    }
     if !st.states_loaded && !st.shell_slot.running() {
         let shell = cx.host.shell.clone();
         st.states_loaded = true;

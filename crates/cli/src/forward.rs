@@ -7,8 +7,8 @@
 //! user sees one upload, one notification and one combined URL list. Merging is the daemon's
 //! job; this side only forwards.
 //!
-//! When no instance is listening (or forwarding fails for any reason) the caller runs the
-//! request in-process instead, so a right-click never silently does nothing.
+//! A missing instance or an explicit refusal permits local execution. If delivery could
+//! have happened, return an error so the caller does not duplicate the upload.
 
 use std::{path::PathBuf, time::Duration};
 
@@ -17,6 +17,7 @@ use workflows::{
         ErrorCode, PostAction, Request, RequestEnvelope, Response, ResponseEnvelope, RunSummary,
         decode_line, encode_line,
     },
+    settings::Paths,
     workflow::CancelToken,
 };
 use ipc::{Client, ClientConfig};
@@ -35,6 +36,8 @@ pub enum Forward {
     NotRunning,
     /// Forwarding was not possible or was refused; run the request here. The text says why.
     Failed(String),
+    /// A transport or internal failure after sending. The remote outcome is unknown.
+    Uncertain(String),
 }
 
 /// The absolute UTF-8 form of `paths`, as the wire protocol requires.
@@ -71,19 +74,23 @@ pub fn interpret_reply(line: &str) -> Forward {
     match decode_line::<ResponseEnvelope>(line) {
         Ok(env) => match env.response {
             Response::Accepted { .. } | Response::Ok | Response::Finished(_) => Forward::Sent,
+            Response::Error {
+                code: ErrorCode::Internal,
+                message,
+            } => Forward::Uncertain(message),
             Response::Error { code, message } => Forward::Failed(format!(
                 "the running instance refused the request ({code:?}): {message}"
             )),
-            other => {
-                Forward::Failed(format!("unexpected reply from the running instance: {other:?}"))
-            }
+            other => Forward::Uncertain(format!(
+                "unexpected reply from the running instance: {other:?}"
+            )),
         },
-        Err(e) => Forward::Failed(format!("unreadable reply from the running instance: {e}")),
+        Err(e) => Forward::Uncertain(format!("unreadable reply from the running instance: {e}")),
     }
 }
 
 /// Sends `paths` to the running instance, if there is one.
-pub fn forward_post_files(paths: &[PathBuf], action: PostAction) -> Forward {
+pub fn forward_post_files(profile: &Paths, paths: &[PathBuf], action: PostAction) -> Forward {
     if !enabled() {
         return Forward::NotRunning;
     }
@@ -91,7 +98,7 @@ pub fn forward_post_files(paths: &[PathBuf], action: PostAction) -> Forward {
         Ok(l) => l,
         Err(e) => return Forward::Failed(e),
     };
-    let client = match Client::for_app(APP_ID) {
+    let client = match Client::for_app(&profile.instance_id()) {
         Ok(c) => c,
         Err(e) => return Forward::Failed(format!("cannot reach the instance socket: {e}")),
     };
@@ -103,7 +110,7 @@ pub fn forward_post_files(paths: &[PathBuf], action: PostAction) -> Forward {
     match client.request(&line) {
         Ok(reply) => interpret_reply(&reply),
         Err(ipc::Error::NotRunning) => Forward::NotRunning,
-        Err(e) => Forward::Failed(format!("the running instance did not answer: {e}")),
+        Err(e) => Forward::Uncertain(format!("the running instance did not answer: {e}")),
     }
 }
 
@@ -131,11 +138,11 @@ fn line_of(request: Request) -> Result<String, String> {
 
 impl Daemon {
     /// The running instance, if one is listening (and hand-off is not disabled).
-    pub fn connect() -> Option<Self> {
+    pub fn connect(paths: &Paths) -> Option<Self> {
         if !enabled() {
             return None;
         }
-        let client = Client::for_app(APP_ID).ok()?;
+        let client = Client::for_app(&paths.instance_id()).ok()?;
         matches!(client.is_listening(), Ok(true)).then_some(Self { client })
     }
 
@@ -145,8 +152,8 @@ impl Daemon {
     }
 
     /// Like [`connect`](Self::connect) but ignores `SSX_NO_DAEMON` (`ssx daemon status`).
-    pub fn connect_always() -> Option<Self> {
-        let client = Client::for_app(APP_ID).ok()?;
+    pub fn connect_always(paths: &Paths) -> Option<Self> {
+        let client = Client::for_app(&paths.instance_id()).ok()?;
         matches!(client.is_listening(), Ok(true)).then_some(Self { client })
     }
 
@@ -296,12 +303,14 @@ mod tests {
         assert!(
             matches!(interpret_reply(&busy), Forward::Failed(m) if m.contains("another run is active"))
         );
-        assert!(matches!(interpret_reply("not json"), Forward::Failed(_)));
+        assert!(matches!(interpret_reply("not json"), Forward::Uncertain(_)));
         let pong = encode_line(&workflows::ipc::ResponseEnvelope::new(
             1,
             Response::Pong { app_version: "1".into() },
         ))
         .unwrap();
-        assert!(matches!(interpret_reply(&pong), Forward::Failed(m) if m.contains("unexpected")));
+        assert!(
+            matches!(interpret_reply(&pong), Forward::Uncertain(m) if m.contains("unexpected"))
+        );
     }
 }

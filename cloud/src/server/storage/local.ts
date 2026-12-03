@@ -1,4 +1,4 @@
-import { toHex } from '../ids'
+import { toHex } from '../../lib/ids'
 import { StorageError, type UploadSigner } from './signer'
 
 /**
@@ -131,7 +131,11 @@ export async function handleLocalStorage(
     if (!timingSafeEqualHex(expected, sig)) return plain(403, 'bad signature')
     if ((request.headers.get('content-type') ?? '') !== signedType) return plain(403, 'content-type mismatch')
     const body = await bodyForR2(request)
-    const object = await bucket.put(key, body, { httpMetadata: { contentType: signedType } })
+    const object = await bucket.put(key, body, {
+      onlyIf: new Headers({ 'if-none-match': '*' }),
+      httpMetadata: { contentType: signedType },
+    })
+    if (!object) return plain(412, 'object already uploaded')
     return new Response(null, { status: 200, headers: { etag: object.httpEtag } })
   }
 

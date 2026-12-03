@@ -260,13 +260,15 @@ struct FakeInstance {
     lines: Arc<Mutex<Vec<String>>>,
 }
 
-fn fake_instance(reply: Response) -> FakeInstance {
+fn fake_instance(cfg: &std::path::Path, reply: Response) -> FakeInstance {
     // Unix socket paths are short: keep the runtime dir directly under the temp root.
     let tmp = tempfile::Builder::new().prefix("ssxrt").tempdir().unwrap();
     let runtime_dir = tmp.path().to_path_buf();
-    let Acquired::Primary(server) =
-        Instance::acquire_in(&Location::in_dir(runtime_dir.join("ssx")), "ssx").unwrap()
-    else {
+    let Acquired::Primary(server) = Instance::acquire_in(
+        &Location::in_dir(runtime_dir.join("ssx")),
+        &workflows::settings::Paths::rooted_at(cfg).instance_id(),
+    )
+    .unwrap() else {
         panic!("expected to become the primary instance");
     };
     let lines: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -282,8 +284,8 @@ fn fake_instance(reply: Response) -> FakeInstance {
 
 #[test]
 fn coalesce_hands_the_paths_to_the_running_instance_verbatim() {
-    let inst = fake_instance(Response::Accepted { run_id: 1 });
     let mut env = TestEnv::new();
+    let inst = fake_instance(&env.cfg, Response::Accepted { run_id: 1 });
     env.set("XDG_RUNTIME_DIR", inst.runtime_dir.display().to_string());
     let work = env.path("files");
     std::fs::create_dir(&work).unwrap();
@@ -322,7 +324,10 @@ fn coalesce_falls_back_to_uploading_here_when_nobody_listens_or_it_refuses() {
     assert_eq!(r.lines(), [format!("{}/f/a.txt", mock.url())]);
 
     // An instance that answers with an error: warn and do the work here.
-    let busy = fake_instance(Response::error(ErrorCode::Busy, "another run is active"));
+    let busy = fake_instance(
+        &env.cfg,
+        Response::error(ErrorCode::Busy, "another run is active"),
+    );
     env.set("XDG_RUNTIME_DIR", busy.runtime_dir.display().to_string());
     let r = env.ssx(&["post-file", "--coalesce", "--", files[0].to_str().unwrap()]).ok();
     assert_eq!(r.lines().len(), 1);

@@ -8,8 +8,9 @@
 //! `cloud.json` lives next to `preferences.json` but is a separate file with a single
 //! writer, this worker. It must not go through the preferences barrier protocol.
 use bytes::Bytes;
-use cloud::{CloudClient, CloudConfig, CloudError, ItemKind, NewUpload};
+use cloud::{CloudClient, CloudConfig, CloudError, ItemKind, NewUpload, ShareRequest};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, VecDeque},
     io::Write,
@@ -22,10 +23,10 @@ use tokio_util::sync::CancellationToken;
 use upload::{ProgressSink, SecretStore};
 
 /// Secret-store key of the Access service token's client id.
-pub const CLIENT_ID_KEY: &str = "kielbox-cloud-client-id";
+const CLIENT_ID_KEY: &str = "kielbox-cloud-client-id";
 /// Secret-store key of the Access service token's client secret.
-pub const CLIENT_SECRET_KEY: &str = "kielbox-cloud-client-secret";
-/// The state file, next to `projects/preferences.json`.
+const CLIENT_SECRET_KEY: &str = "kielbox-cloud-client-secret";
+/// Base name for per-origin state files, next to `projects/preferences.json`.
 pub const STATE_FILE: &str = "projects/cloud.json";
 /// How long the worker waits for in-flight work, including the abort call, on shutdown.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(9);
@@ -81,7 +82,7 @@ impl std::fmt::Debug for ShareRecord {
 impl ShareRecord {
     fn usable(&self, now_ms: i64) -> bool {
         self.expires_at_ms
-            .is_none_or(|at| at - SHARE_EXPIRY_MARGIN_MS > now_ms)
+            .is_none_or(|at| at.saturating_sub(SHARE_EXPIRY_MARGIN_MS) > now_ms)
     }
 }
 
@@ -106,12 +107,32 @@ impl Entry {
 pub struct StateFile {
     pub version: u32,
     pub items: BTreeMap<String, Entry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending: BTreeMap<String, PendingUpload>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending_shares: BTreeMap<String, PendingShare>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingShare {
+    item_id: String,
+    request: ShareRequest,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingUpload {
+    item_id: String,
+    size: u64,
+    modified_ms: i64,
+}
+
 impl Default for StateFile {
     fn default() -> Self {
         Self {
             version: STATE_VERSION,
             items: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            pending_shares: BTreeMap::new(),
         }
     }
 }
@@ -266,7 +287,7 @@ impl Queue {
 // ---- messages ---------------------------------------------------------------------------
 
 /// Access service token. `Debug` never prints the secret.
-#[derive(Clone)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Credentials {
     pub client_id: String,
     pub client_secret: String,
@@ -292,6 +313,8 @@ pub enum Command {
         url: String,
         credentials: Option<Credentials>,
     },
+    CancelTest,
+    Forget(String),
     Upload(PathBuf),
     Cancel(PathBuf),
     Share(PathBuf),
@@ -307,6 +330,7 @@ pub enum Command {
 /// A successful connection test.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tested {
+    pub url: String,
     pub identity: String,
     /// Where the credentials were saved, when this test saved them.
     pub saved_in: Option<String>,
@@ -339,6 +363,7 @@ pub enum Event {
     },
     Shared {
         path: PathBuf,
+        origin: String,
         url: String,
     },
     Revoked {
@@ -346,6 +371,9 @@ pub enum Event {
     },
     /// The file changed (or vanished) since it was uploaded: the record no longer applies.
     Stale {
+        path: PathBuf,
+    },
+    MissingItem {
         path: PathBuf,
     },
     Cancelled {
@@ -447,11 +475,19 @@ impl Handle {
 
     /// False when the worker has already stopped.
     pub fn send(&self, command: Command) -> bool {
-        self.commands.send((tracing::info_span!("cloud.command"), command)).is_ok()
+        self.commands
+            .send((tracing::info_span!("cloud.command"), command))
+            .is_ok()
     }
 
     pub fn poll(&self) -> Vec<Event> {
         self.events.try_iter().collect()
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_none_or(std::thread::JoinHandle::is_finished)
     }
 
     /// Cancel the running upload, let it ask the server to discard the half-finished item, and
@@ -461,7 +497,9 @@ impl Handle {
         let Some(thread) = self.thread.take() else {
             return true;
         };
-        let _ = self.commands.send((tracing::Span::current(), Command::Shutdown));
+        let _ = self
+            .commands
+            .send((tracing::Span::current(), Command::Shutdown));
         let stopped = matches!(
             self.finished
                 .recv_timeout(self.grace + Duration::from_secs(1)),
@@ -488,10 +526,21 @@ impl std::fmt::Debug for Handle {
 
 /// Results of spawned tasks, folded into the worker state by its single loop.
 enum Done {
+    UploadStarted {
+        path: PathBuf,
+        stamp: Stamp,
+        item_id: String,
+        recorded: tokio::sync::oneshot::Sender<std::io::Result<()>>,
+    },
     Upload {
         path: PathBuf,
         stamp: Option<Stamp>,
         result: Result<cloud::Item, CloudError>,
+    },
+    ShareStarted {
+        path: PathBuf,
+        pending: PendingShare,
+        recorded: tokio::sync::oneshot::Sender<std::io::Result<()>>,
     },
     Share {
         path: PathBuf,
@@ -521,9 +570,12 @@ struct Worker {
     wake: rune::Waker,
     grace: Duration,
     state: StateFile,
+    legacy: Option<StateFile>,
     queue: Queue,
     queued_spans: std::collections::HashMap<PathBuf, tracing::Span>,
     settings: Settings,
+    pending_settings: Option<Settings>,
+    test_cancel: Option<CancellationToken>,
     client: Option<Arc<CloudClient>>,
     cancel: Option<CancellationToken>,
     tasks: JoinSet<()>,
@@ -536,7 +588,12 @@ async fn run(
     events: mpsc::Sender<Event>,
 ) {
     let secrets = Arc::new((config.secrets)());
-    let (state, warning) = StateFile::load(&config.state_path);
+    // Keep unscoped legacy receipts intact. Reuse an item only if an authenticated
+    // request confirms that it exists on the deployment the user just selected.
+    let legacy = std::fs::read(&config.state_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<StateFile>(&bytes).ok())
+        .filter(|file| file.version == STATE_VERSION);
     let (done_tx, mut done_rx) = tmpsc::unbounded_channel();
     let mut worker = Worker {
         state_path: config.state_path,
@@ -545,25 +602,28 @@ async fn run(
         events,
         wake: config.wake,
         grace: config.grace,
-        state,
+        state: StateFile::default(),
+        legacy,
         queue: Queue::default(),
         queued_spans: Default::default(),
         settings: Settings {
             url: String::new(),
             share_days: 7,
         },
+        pending_settings: None,
+        test_cancel: None,
         client: None,
         cancel: None,
         tasks: JoinSet::new(),
         done: done_tx,
     };
-    worker.emit(Event::Loaded {
-        known: worker.state.snapshot(),
-        warning,
-    });
-    let saved_in = worker.saved_credentials_location();
-    worker.emit(Event::Credentials { saved_in });
     loop {
+        if worker.tasks.is_empty()
+            && done_rx.is_empty()
+            && let Some(settings) = worker.pending_settings.take()
+        {
+            worker.activate(settings);
+        }
         worker.start_next();
         tokio::select! {
             command = commands.recv() => match command {
@@ -574,7 +634,7 @@ async fn run(
             Some(_) = worker.tasks.join_next(), if !worker.tasks.is_empty() => {}
         }
     }
-    worker.shut_down().await;
+    worker.shut_down(&mut done_rx).await;
 }
 
 impl Worker {
@@ -583,14 +643,37 @@ impl Worker {
         (self.wake)();
     }
 
-    fn saved_credentials_location(&self) -> Option<String> {
-        let id = self.secrets.store.get(CLIENT_ID_KEY).ok().flatten()?;
-        let secret = self.secrets.store.get(CLIENT_SECRET_KEY).ok().flatten()?;
-        (!id.is_empty() && !secret.is_empty()).then(|| self.secrets.location.clone())
+    fn activate(&mut self, settings: Settings) {
+        self.settings = settings;
+        self.client = None;
+        let (state, warning) = if self.settings.url.is_empty() {
+            (StateFile::default(), None)
+        } else {
+            StateFile::load(&profile_state_path(&self.state_path, &self.settings.url))
+        };
+        self.state = state;
+        self.emit(Event::Loaded {
+            known: self.state.snapshot(),
+            warning,
+        });
+        self.emit(Event::Credentials {
+            saved_in: self.saved_credentials(&self.settings.url).ok().map(|_| {
+                if environment_credentials(&self.settings.url).is_some() {
+                    "environment".to_owned()
+                } else {
+                    self.secrets.location.clone()
+                }
+            }),
+        });
+    }
+
+    fn persist_state(&self) -> std::io::Result<()> {
+        let path = profile_state_path(&self.state_path, &self.settings.url);
+        self.state.save(&path)
     }
 
     fn save_state(&self) {
-        if let Err(e) = self.state.save(&self.state_path) {
+        if let Err(e) = self.persist_state() {
             self.emit(Event::Warning(format!(
                 "Cloud upload history could not be saved: {e}"
             )));
@@ -600,20 +683,48 @@ impl Worker {
     fn command(&mut self, command: Command) {
         match command {
             Command::Configure { url, share_days } => {
-                self.settings = Settings {
-                    url: url.trim().to_owned(),
-                    share_days,
-                };
-                self.client = None;
+                let url = normalize_url(&url).unwrap_or_default();
+                if self.pending_settings.is_none() && self.settings.url == url {
+                    self.settings.share_days = share_days;
+                    return;
+                }
+                for path in self.queue.waiting.drain(..) {
+                    let _ = self.events.send(Event::Cancelled { path });
+                }
+                self.queued_spans.clear();
+                if let Some(token) = &self.cancel {
+                    token.cancel();
+                }
+                self.pending_settings = Some(Settings { url, share_days });
             }
             Command::Test { url, credentials } => self.test(&url, credentials),
+            Command::CancelTest => {
+                if let Some(cancel) = &self.test_cancel {
+                    cancel.cancel();
+                }
+            }
+            Command::Forget(url) => {
+                if let Ok(url) = normalize_url(&url)
+                    && let Err(error) = self.secrets.store.delete(&credential_key(&url))
+                {
+                    self.emit(Event::Warning(format!(
+                        "Could not remove the Cloud credential: {error}"
+                    )));
+                }
+                self.client = None;
+            }
             Command::Upload(path) => {
-                if self.queue.enqueue(path.clone()) {
+                if self.pending_settings.is_some() {
+                    self.emit(Event::Cancelled { path });
+                } else if self.queue.enqueue(path.clone()) {
                     self.queued_spans.insert(path, tracing::Span::current());
                 }
             }
             Command::Cancel(path) => match self.queue.cancel(&path) {
-                Removed::Waiting => { self.queued_spans.remove(&path); self.emit(Event::Cancelled { path }); },
+                Removed::Waiting => {
+                    self.queued_spans.remove(&path);
+                    self.emit(Event::Cancelled { path });
+                }
                 Removed::Active => {
                     if let Some(token) = &self.cancel {
                         token.cancel();
@@ -621,6 +732,9 @@ impl Worker {
                 }
                 Removed::Unknown => {}
             },
+            Command::Share(path) | Command::Revoke(path) if self.pending_settings.is_some() => {
+                self.emit(Event::Cancelled { path });
+            }
             Command::Share(path) => self.share(path),
             Command::Revoke(path) => self.revoke(path),
             Command::Shutdown => {}
@@ -632,32 +746,41 @@ impl Worker {
         if let Some(client) = &self.client {
             return Ok(client.clone());
         }
-        let creds = self.saved_credentials()?;
+        let creds = self.saved_credentials(&self.settings.url)?;
         let client = Arc::new(build_client(&self.make_client, &self.settings.url, creds)?);
         self.client = Some(client.clone());
         Ok(client)
     }
 
-    fn saved_credentials(&self) -> Result<Credentials, String> {
-        let read = |key| {
-            self.secrets
-                .store
-                .get(key)
-                .map_err(|e| e.to_string())
-                .map(|v| v.filter(|v| !v.is_empty()))
-        };
-        match (read(CLIENT_ID_KEY)?, read(CLIENT_SECRET_KEY)?) {
-            (Some(client_id), Some(client_secret)) => Ok(Credentials {
-                client_id,
-                client_secret,
-            }),
-            _ => Err("Add the Access service token in Settings, Cloud.".into()),
+    fn saved_credentials(&self, url: &str) -> Result<Credentials, String> {
+        if url.is_empty() {
+            return Err("Add the cloud address in Settings, Cloud.".into());
         }
+        if let Some(credentials) = environment_credentials(url) {
+            return Ok(credentials);
+        }
+        let value = self
+            .secrets
+            .store
+            .get(&credential_key(url))
+            .map_err(|e| e.to_string())?;
+        value
+            .and_then(|value| serde_json::from_str::<Credentials>(&value).ok())
+            .filter(|pair| !pair.client_id.is_empty() && !pair.client_secret.is_empty())
+            .ok_or_else(|| {
+                "Enter the Access service token for this Cloud address in Settings.".into()
+            })
     }
 
     fn start_next(&mut self) {
+        if self.pending_settings.is_some() {
+            return;
+        }
         while let Some(path) = self.queue.next() {
-            let span = self.queued_spans.remove(&path).unwrap_or_else(tracing::Span::current);
+            let span = self
+                .queued_spans
+                .remove(&path)
+                .unwrap_or_else(tracing::Span::current);
             let _entered = span.enter();
             match self.client() {
                 Ok(client) => {
@@ -670,8 +793,16 @@ impl Worker {
                         wake: self.wake.clone(),
                     });
                     let done = self.done.clone();
-                    self.tasks
-                        .spawn(upload_task(client, path, sink, token, done).in_current_span());
+                    let legacy = self
+                        .legacy
+                        .as_ref()
+                        .and_then(|state| state.items.get(&StateFile::key(&path)))
+                        .cloned();
+                    let pending = self.state.pending.get(&StateFile::key(&path)).cloned();
+                    self.tasks.spawn(
+                        upload_task(client, path, legacy, pending, sink, token, done)
+                            .in_current_span(),
+                    );
                     return;
                 }
                 Err(message) => {
@@ -683,56 +814,80 @@ impl Worker {
     }
 
     fn test(&mut self, url: &str, credentials: Option<Credentials>) {
-        let typed = credentials.is_some();
-        let creds = match credentials.map_or_else(|| self.saved_credentials(), Ok) {
-            Ok(creds) => creds,
-            Err(message) => {
-                self.emit(Event::Tested(Err(message)));
+        if self.test_cancel.is_some() {
+            return;
+        }
+        let checked = (|| {
+            let url = normalize_url(url)?;
+            let typed = credentials.is_some();
+            if typed && environment_credentials(&url).is_some() {
+                return Err(
+                    "Change or remove the environment credentials for this address first.".into(),
+                );
+            }
+            let credentials = credentials.map_or_else(|| self.saved_credentials(&url), Ok)?;
+            Ok::<_, String>((url, credentials, typed))
+        })();
+        let (url, credentials, typed) = match checked {
+            Ok(checked) => checked,
+            Err(error) => {
+                self.emit(Event::Tested(Err(error)));
                 return;
             }
         };
         let make = self.make_client.clone();
         let secrets = self.secrets.clone();
-        let url = url.trim().to_owned();
         let done = self.done.clone();
-        self.tasks.spawn(async move {
-            let outcome = async {
-                let client = build_client(&make, &url, creds.clone())?;
-                let me = client.me().await.map_err(|e| e.to_string())?;
-                Ok::<_, String>(me.identity)
-            }
-            .await;
-            let (result, saved) = match outcome {
-                Ok(identity) if typed => {
-                    let stored = secrets
-                        .store
-                        .set(CLIENT_ID_KEY, &creds.client_id)
-                        .and_then(|()| secrets.store.set(CLIENT_SECRET_KEY, &creds.client_secret));
-                    match stored {
-                        Ok(()) => (
-                            Ok(Tested {
-                                identity,
-                                saved_in: Some(secrets.location.clone()),
-                            }),
-                            true,
-                        ),
-                        Err(e) => (
-                            Err(format!("Connected, but the token could not be saved: {e}")),
-                            false,
-                        ),
-                    }
-                }
-                Ok(identity) => (
+        let cancel = CancellationToken::new();
+        self.test_cancel = Some(cancel.clone());
+        self.tasks.spawn(
+            async move {
+                let checked = async {
+                    let client = build_client(&make, &url, credentials.clone())?;
+                    client.me().await.map_err(|e| e.to_string())
+                };
+                let result = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => Err("Connection test cancelled.".to_owned()),
+                    result = checked => result,
+                };
+                let result = result.and_then(|me| {
+                    let saved_in = if typed {
+                        let value = serde_json::to_string(&credentials)
+                            .map_err(|_| "Could not encode the service token.")?;
+                        let key = credential_key(&url);
+                        secrets.store.set(&key, &value).map_err(|e| {
+                            format!("Connected, but the token could not be saved: {e}")
+                        })?;
+                        if secrets
+                            .store
+                            .get(&key)
+                            .map_err(|e| e.to_string())?
+                            .as_deref()
+                            != Some(&value)
+                        {
+                            return Err(
+                                "The saved service token is hidden by a credential override."
+                                    .into(),
+                            );
+                        }
+                        Some(secrets.location.clone())
+                    } else {
+                        None
+                    };
                     Ok(Tested {
-                        identity,
-                        saved_in: None,
-                    }),
-                    false,
-                ),
-                Err(message) => (Err(message), false),
-            };
-            let _ = done.send(Done::Test { result, saved });
-        }.in_current_span());
+                        url,
+                        identity: me.identity,
+                        saved_in,
+                    })
+                });
+                let saved = result
+                    .as_ref()
+                    .is_ok_and(|tested| tested.saved_in.is_some());
+                let _ = done.send(Done::Test { result, saved });
+            }
+            .in_current_span(),
+        );
     }
 
     fn share(&mut self, path: PathBuf) {
@@ -744,16 +899,14 @@ impl Worker {
             self.emit(Event::Stale { path });
             return;
         };
-        if let Some(share) = entry
-            .share
-            .as_ref()
-            .filter(|s| s.usable(unix_ms(SystemTime::now())))
-        {
-            let url = share.url.clone();
-            self.emit(Event::Shared { path, url });
-            return;
-        }
+        let cached = entry.share.clone();
         let item_id = entry.item_id.clone();
+        let pending = self
+            .state
+            .pending_shares
+            .get(&StateFile::key(&path))
+            .filter(|pending| pending.item_id == item_id)
+            .cloned();
         let client = match self.client() {
             Ok(client) => client,
             Err(message) => {
@@ -764,29 +917,63 @@ impl Worker {
         let expires = (self.settings.share_days > 0)
             .then(|| Duration::from_secs(u64::from(self.settings.share_days) * 86_400));
         let done = self.done.clone();
-        self.tasks.spawn(async move {
-            let result = client
-                .create_share(&item_id, expires)
-                .await
-                .and_then(|share| {
-                    let url = share
-                        .url
-                        .clone()
-                        .ok_or_else(|| CloudError::InvalidResponse {
-                            why: "the server returned no share link".into(),
-                        })?;
+        self.tasks.spawn(
+            async move {
+                let result = async {
+                    // A missing item updates the local card. Only reuse a cached token whose
+                    // record is still live on this verified deployment.
+                    let shares = client.list_shares(&item_id).await?;
+                    if let Some(record) = cached.filter(|cached| {
+                        cached.usable(unix_ms(SystemTime::now()))
+                            && shares
+                                .iter()
+                                .any(|share| share.id == cached.id && share.revoked_at.is_none())
+                    }) {
+                        return Ok(record);
+                    }
+                    let request = match pending {
+                        Some(pending) => pending.request,
+                        None => {
+                            let request = ShareRequest::new(expires)?;
+                            let (recorded, reply) = tokio::sync::oneshot::channel();
+                            done.send(Done::ShareStarted {
+                                path: path.clone(),
+                                pending: PendingShare {
+                                    item_id: item_id.clone(),
+                                    request: request.clone(),
+                                },
+                                recorded,
+                            })
+                            .map_err(|_| receipt_unavailable())?;
+                            reply
+                                .await
+                                .map_err(|_| receipt_unavailable())?
+                                .map_err(|source| CloudError::Io {
+                                    context: "saving the pending Cloud share receipt".into(),
+                                    source,
+                                })?;
+                            request
+                        }
+                    };
+                    let share = client.create_share_with_request(&item_id, &request).await?;
+                    let url = share.url.ok_or_else(|| CloudError::InvalidResponse {
+                        why: "the server returned no share link".into(),
+                    })?;
                     Ok(ShareRecord {
                         id: share.id,
                         url,
                         expires_at_ms: share.expires_at,
                     })
+                }
+                .await;
+                let _ = done.send(Done::Share {
+                    path,
+                    item_id,
+                    result,
                 });
-            let _ = done.send(Done::Share {
-                path,
-                item_id,
-                result,
-            });
-        }.in_current_span());
+            }
+            .in_current_span(),
+        );
     }
 
     fn revoke(&mut self, path: PathBuf) {
@@ -807,14 +994,33 @@ impl Worker {
             }
         };
         let done = self.done.clone();
-        self.tasks.spawn(async move {
-            let result = client.revoke_share(&share.id).await;
-            let _ = done.send(Done::Revoke { path, result });
-        }.in_current_span());
+        self.tasks.spawn(
+            async move {
+                let result = client.revoke_share(&share.id).await;
+                let _ = done.send(Done::Revoke { path, result });
+            }
+            .in_current_span(),
+        );
     }
 
     fn finished(&mut self, done: Done) {
         match done {
+            Done::UploadStarted {
+                path,
+                stamp,
+                item_id,
+                recorded,
+            } => {
+                self.state.pending.insert(
+                    StateFile::key(&path),
+                    PendingUpload {
+                        item_id,
+                        size: stamp.size,
+                        modified_ms: stamp.modified_ms,
+                    },
+                );
+                let _ = recorded.send(self.persist_state());
+            }
             Done::Upload {
                 path,
                 stamp,
@@ -824,6 +1030,8 @@ impl Worker {
                 self.cancel = None;
                 match (result, stamp) {
                     (Ok(item), Some(stamp)) => {
+                        self.state.pending.remove(&StateFile::key(&path));
+                        self.state.pending_shares.remove(&StateFile::key(&path));
                         self.state.items.insert(
                             StateFile::key(&path),
                             Entry {
@@ -852,6 +1060,16 @@ impl Worker {
                     }),
                 }
             }
+            Done::ShareStarted {
+                path,
+                pending,
+                recorded,
+            } => {
+                self.state
+                    .pending_shares
+                    .insert(StateFile::key(&path), pending);
+                let _ = recorded.send(self.persist_state());
+            }
             Done::Share {
                 path,
                 item_id,
@@ -859,13 +1077,36 @@ impl Worker {
             } => match result {
                 Ok(record) => {
                     let url = record.url.clone();
+                    self.state.pending_shares.remove(&StateFile::key(&path));
                     if let Some(entry) = self.state.items.get_mut(&StateFile::key(&path))
                         && entry.item_id == item_id
                     {
                         entry.share = Some(record);
                         self.save_state();
                     }
-                    self.emit(Event::Shared { path, url });
+                    self.emit(Event::Shared {
+                        path,
+                        origin: self.settings.url.clone(),
+                        url,
+                    });
+                }
+                Err(CloudError::Http { status: 404, .. }) => {
+                    self.state.items.remove(&StateFile::key(&path));
+                    self.state.pending_shares.remove(&StateFile::key(&path));
+                    self.save_state();
+                    self.emit(Event::MissingItem { path });
+                }
+                Err(
+                    e @ CloudError::Http {
+                        status: 400 | 409, ..
+                    },
+                ) => {
+                    self.state.pending_shares.remove(&StateFile::key(&path));
+                    self.save_state();
+                    self.emit(Event::Failed {
+                        path,
+                        message: e.to_string(),
+                    });
                 }
                 Err(e) => self.emit(Event::Failed {
                     path,
@@ -886,10 +1127,16 @@ impl Worker {
                 }),
             },
             Done::Test { result, saved } => {
-                if saved {
+                self.test_cancel = None;
+                if saved
+                    && result
+                        .as_ref()
+                        .is_ok_and(|tested| tested.url == self.settings.url)
+                {
                     self.client = None;
-                    let saved_in = Some(self.secrets.location.clone());
-                    self.emit(Event::Credentials { saved_in });
+                    self.emit(Event::Credentials {
+                        saved_in: Some(self.secrets.location.clone()),
+                    });
                 }
                 self.emit(Event::Tested(result));
             }
@@ -897,16 +1144,62 @@ impl Worker {
     }
 
     /// Cancel what is running and give it `grace` to tell the server to discard the item.
-    async fn shut_down(&mut self) {
+    async fn shut_down(&mut self, done: &mut tmpsc::UnboundedReceiver<Done>) {
         if let Some(token) = &self.cancel {
             token.cancel();
         }
+        if let Some(token) = &self.test_cancel {
+            token.cancel();
+        }
         let _ = tokio::time::timeout(self.grace, async {
-            while self.tasks.join_next().await.is_some() {}
+            while !self.tasks.is_empty() {
+                tokio::select! {
+                    Some(result) = done.recv() => self.finished(result),
+                    _ = self.tasks.join_next() => {},
+                }
+            }
         })
         .await;
+        while let Ok(result) = done.try_recv() {
+            self.finished(result);
+        }
         self.tasks.abort_all();
     }
+}
+
+pub(crate) fn normalize_url(value: &str) -> Result<String, String> {
+    let url = url::Url::parse(value.trim())
+        .map_err(|_| "Enter a Cloud origin such as https://cloud.example.com.".to_owned())?;
+    cloud::validate_base(&url).map_err(|e| e.to_string())?;
+    if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+        return Err("Enter the Cloud origin without a path, query or fragment.".into());
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+fn credential_key(url: &str) -> String {
+    format!("kielbox-cloud-{:x}", Sha256::digest(url.as_bytes()))
+}
+
+fn profile_state_path(path: &Path, url: &str) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!("{stem}-{:x}.json", Sha256::digest(url.as_bytes())))
+}
+
+fn environment_credentials(url: &str) -> Option<Credentials> {
+    let configured = std::env::var("KIELBOX_CLOUD_CREDENTIAL_ORIGIN").ok()?;
+    if normalize_url(&configured).ok()?.as_str() != url {
+        return None;
+    }
+    let read = |key| {
+        std::env::var(toolkit_services::secrets::env_var_name(key))
+            .ok()
+            .filter(|v| !v.is_empty())
+    };
+    Some(Credentials {
+        client_id: read(CLIENT_ID_KEY)?,
+        client_secret: read(CLIENT_SECRET_KEY)?,
+    })
 }
 
 fn build_client(
@@ -946,6 +1239,8 @@ impl ProgressSink for Sink {
 async fn upload_task(
     client: Arc<CloudClient>,
     path: PathBuf,
+    legacy: Option<Entry>,
+    pending: Option<PendingUpload>,
     sink: Arc<Sink>,
     cancel: CancellationToken,
     done: tmpsc::UnboundedSender<Done>,
@@ -955,8 +1250,65 @@ async fn upload_task(
     let stamp = Stamp::of(&path).ok();
     let result = match stamp {
         Some(stamp) => {
-            let new = new_upload(&path, stamp);
-            client.upload(new, sink, cancel).await
+            let work = async {
+                if let Some(pending) = pending {
+                    match client.get_item(&pending.item_id).await {
+                        Ok(item)
+                            if pending.size == stamp.size
+                                && pending.modified_ms == stamp.modified_ms =>
+                        {
+                            return Ok(item);
+                        }
+                        Ok(_) => {}
+                        Err(CloudError::Http { status: 404, .. }) => {
+                            if let Err(error) = client.discard_pending(&pending.item_id).await {
+                                if matches!(error, CloudError::Http { status: 409, .. })
+                                    && pending.size == stamp.size
+                                    && pending.modified_ms == stamp.modified_ms
+                                {
+                                    return client.get_item(&pending.item_id).await;
+                                }
+                                return Err(error);
+                            }
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                if let Some(legacy) = legacy.filter(|receipt| receipt.matches(stamp)) {
+                    match client.get_item(&legacy.item_id).await {
+                        Ok(item) if item.size == stamp.size => return Ok(item),
+                        Ok(_) | Err(CloudError::Http { status: 404, .. }) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                let new = new_upload(&path, stamp, &cancel).await;
+                if Stamp::of(&path).ok() != Some(stamp) {
+                    return Err(CloudError::SourceChanged);
+                }
+                let receipt_path = path.clone();
+                let event = done.clone();
+                client
+                    .upload_with_receipt(new, sink, cancel, move |item_id| async move {
+                        let (recorded, reply) = tokio::sync::oneshot::channel();
+                        event
+                            .send(Done::UploadStarted {
+                                path: receipt_path,
+                                stamp,
+                                item_id,
+                                recorded,
+                            })
+                            .map_err(|_| receipt_unavailable())?;
+                        reply
+                            .await
+                            .map_err(|_| receipt_unavailable())?
+                            .map_err(|source| CloudError::Io {
+                                context: "saving the pending Cloud upload receipt".into(),
+                                source,
+                            })
+                    })
+                    .await
+            };
+            work.await
         }
         None => Err(CloudError::Io {
             context: format!("reading {}", path.display()),
@@ -968,6 +1320,12 @@ async fn upload_task(
         stamp,
         result,
     });
+}
+
+fn receipt_unavailable() -> CloudError {
+    CloudError::Config {
+        message: "Cloud receipt worker stopped".into(),
+    }
 }
 
 /// Library category: screenshots are images, `replay*` videos are replays, other videos
@@ -991,8 +1349,24 @@ pub fn kind_for(path: &Path) -> ItemKind {
     }
 }
 
-fn new_upload(path: &Path, stamp: Stamp) -> NewUpload {
-    let thumb = crate::rune_thumbs::cached(path);
+async fn new_upload(path: &Path, stamp: Stamp, cancel: &CancellationToken) -> NewUpload {
+    let source = path.to_owned();
+    let thumbnail_cancel = cancel.child_token();
+    let thread_cancel = thumbnail_cancel.clone();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let _ = std::thread::Builder::new()
+        .name("kielbox-cloud-thumbnail".into())
+        .spawn(move || {
+            let thumb = crate::rune_thumbs::cached(&source).or_else(|| {
+                crate::rune_thumbs::for_upload(&source, &|| thread_cancel.is_cancelled())
+            });
+            let _ = send.send(thumb);
+        });
+    let thumb = tokio::select! {
+        () = cancel.cancelled() => None,
+        result = tokio::time::timeout(Duration::from_secs(30), receive) => result.ok().and_then(Result::ok).flatten(),
+    };
+    thumbnail_cancel.cancel();
     let duration_ms = thumb
         .as_ref()
         .and_then(|(_, seconds)| *seconds)

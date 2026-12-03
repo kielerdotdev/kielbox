@@ -27,6 +27,9 @@ pub struct State {
     worker: Option<std::thread::JoinHandle<()>>,
     retired_workers: Vec<std::thread::JoinHandle<()>>,
     save_failed: bool,
+    saving: bool,
+    result_changed: bool,
+    job_error: Option<String>,
     cancel: CancelToken,
     surface: NativeSurface,
 }
@@ -50,6 +53,9 @@ impl Default for State {
             worker: None,
             retired_workers: Vec::new(),
             save_failed: false,
+            saving: false,
+            result_changed: false,
+            job_error: None,
             cancel: CancelToken::new(),
             surface: NativeSurface::new(),
         }
@@ -64,33 +70,40 @@ impl State {
         if self.job.is_some() {
             return;
         }
-        self.result = None;
         self.save_failed = false;
-        self.generation = self.generation.wrapping_add(1);
-        let parse = |s: &TextEdit| {
-            s.text
-                .trim()
-                .parse::<u32>()
-                .map_err(|_| "Dimensions must be positive whole numbers.")
-        };
+        self.job_error = None;
+        let (a_spec, b_spec) = parameter_specs(self.tool, self.mode);
         let (a, b) = match (
-            if parameter_labels(self.tool, self.mode).0.is_some() {
-                parse(&self.a)
-            } else {
-                Ok(0)
-            },
-            if parameter_labels(self.tool, self.mode).1.is_some() {
-                parse(&self.b)
-            } else {
-                Ok(0)
-            },
+            parse_parameter(&self.a, a_spec),
+            parse_parameter(&self.b, b_spec),
         ) {
             (Ok(a), Ok(b)) => (a, b),
-            _ => {
-                self.message = "Enter nonnegative whole numbers in the labelled options.".into();
+            (Err(error), _) | (_, Err(error)) => {
+                self.job_error = Some(error);
                 return;
             }
         };
+        if (self.tool.accepts_files() || self.tool == util::Tool::Index)
+            && self.files.is_empty()
+            && frame.is_none()
+        {
+            self.job_error = Some(
+                if self.tool == util::Tool::Index {
+                    "Choose a folder before running."
+                } else {
+                    "Choose an input file before running."
+                }
+                .into(),
+            );
+            return;
+        }
+        if matches!(self.tool, util::Tool::Split | util::Tool::VideoConvert)
+            && self.output.is_none()
+        {
+            self.job_error = Some("Choose a destination before running.".into());
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1);
         let request = util::Request {
             tool: self.tool,
             files: self.files.clone(),
@@ -116,9 +129,10 @@ impl State {
             Ok(worker) => {
                 self.worker = Some(worker);
                 self.job = Some(rx);
+                self.saving = false;
                 self.message = "Working…".into();
             }
-            Err(e) => self.message = e.to_string(),
+            Err(e) => self.job_error = Some(e.to_string()),
         }
     }
     fn save_result(&mut self, path: PathBuf, wake: rune::Waker) {
@@ -136,6 +150,7 @@ impl State {
         };
         // Keep the generated result available for retry if publication fails.
         self.save_failed = false;
+        self.job_error = None;
         self.generation = self.generation.wrapping_add(1);
         let cancel = CancelToken::new();
         self.cancel = cancel.clone();
@@ -145,9 +160,9 @@ impl State {
             .spawn_traced(move || {
                 let result = (|| {
                     if let Some(frame) = &output.image {
-                        util::save_image(&path, frame)?;
+                        util::save_image_cancellable(&path, frame, &cancel)?;
                     } else {
-                        util::save_new(&path, output.text.as_bytes())?;
+                        util::save_new_cancellable(&path, output.text.as_bytes(), &cancel)?;
                     }
                     output.files.push(path);
                     Ok::<_, anyhow::Error>(output)
@@ -159,11 +174,12 @@ impl State {
             Ok(worker) => {
                 self.worker = Some(worker);
                 self.job = Some(rx);
+                self.saving = true;
                 self.message = "Saving…".into();
             }
             Err(e) => {
                 self.save_failed = true;
-                self.message = e.to_string();
+                self.job_error = Some(e.to_string());
             }
         }
     }
@@ -175,6 +191,9 @@ impl State {
             self.retired_workers.push(worker);
         }
         self.save_failed = false;
+        self.saving = false;
+        self.job_error = None;
+        self.result_changed = false;
         self.generation = self.generation.wrapping_add(1);
         self.tool = tool;
         self.files.clear();
@@ -198,6 +217,14 @@ impl State {
         };
         self.a = TextEdit::new(a);
         self.b = TextEdit::new(b);
+    }
+    fn input_changed(&mut self) {
+        self.result_changed = self.result.is_some();
+        self.job_error = None;
+        self.save_failed = false;
+    }
+    pub(crate) fn busy(&self) -> bool {
+        self.job.is_some() || !self.retired_workers.is_empty()
     }
     /// Capture integrations must retain this ticket and return it with the selected pixels.
     pub fn capture_ticket(&self) -> (u64, util::Tool) {
@@ -293,6 +320,10 @@ impl State {
                 }
                 match result {
                     Ok(mut output) => {
+                        if !self.saving {
+                            self.result_changed = false;
+                        }
+                        self.job_error = None;
                         self.message = output.text.clone();
                         if let Some((w, h, bytes)) = output.preview.take() {
                             if let Err(e) = self.surface.push_bytes(
@@ -311,7 +342,8 @@ impl State {
                         self.result = Some(output);
                     }
                     Err(e) => {
-                        self.save_failed = self.result.is_some();
+                        self.save_failed = self.saving;
+                        self.job_error = Some(e.clone());
                         self.message = e;
                     }
                 }
@@ -319,13 +351,26 @@ impl State {
             }
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.job = None;
-                self.save_failed = self.result.is_some();
+                self.save_failed = self.saving;
                 self.message = "Utility worker stopped unexpectedly.".into();
+                self.job_error = Some(self.message.clone());
                 true
             }
             _ => false,
         }
     }
+}
+
+fn parse_parameter(text: &TextEdit, spec: Option<NumericOption>) -> Result<u32, String> {
+    let Some((label, min, max)) = spec else {
+        return Ok(0);
+    };
+    text.text
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|value| (min..=max).contains(value))
+        .ok_or_else(|| format!("{label} requires a whole number from {min} to {max}."))
 }
 impl Drop for State {
     fn drop(&mut self) {
@@ -345,6 +390,7 @@ pub struct Disk {
     tree: Option<disk::disk_usage::DiskUsage>,
     root: usize,
     page: usize,
+    partial_ranking: std::cell::RefCell<Option<(usize, Vec<usize>)>>,
     job: Option<mpsc::Receiver<Result<disk::disk_usage::DiskUsage, String>>>,
     progress: Arc<Mutex<Option<disk::disk_usage::ScanProgress>>>,
     cancel: CancelToken,
@@ -356,6 +402,7 @@ impl Disk {
         self.tree = None;
         self.root = 0;
         self.page = 0;
+        self.partial_ranking.get_mut().take();
         self.cancel = CancelToken::new();
         let cancel = self.cancel.clone();
         let progress = Arc::new(Mutex::new(None));
@@ -673,42 +720,64 @@ fn effect_default(mode: usize) -> &'static str {
         _ => "10",
     }
 }
-fn parameter_labels(tool: util::Tool, mode: usize) -> (Option<&'static str>, Option<&'static str>) {
+type NumericOption = (&'static str, u32, u32);
+fn parameter_specs(
+    tool: util::Tool,
+    mode: usize,
+) -> (Option<NumericOption>, Option<NumericOption>) {
     use util::Tool::*;
     match tool {
         Beautify => (
-            Some("Padding (px, 0–512)"),
-            Some("Corner radius (px, 0–256)"),
+            Some(("Padding (px)", 0, 512)),
+            Some(("Corner radius (px)", 0, 256)),
         ),
-        Split => (Some("Columns"), Some("Rows")),
-        Thumbnail => (Some("Maximum width (px)"), Some("Maximum height (px)")),
-        Combine => (Some("Gap (px, 0–1024)"), None),
-        Index => (Some("Depth (0 = all, maximum 64)"), None),
+        Split => (Some(("Columns", 1, 1000)), Some(("Rows", 1, 1000))),
+        Thumbnail => (
+            Some(("Maximum width (px)", 1, 8192)),
+            Some(("Maximum height (px)", 1, 8192)),
+        ),
+        Combine => (Some(("Gap (px)", 0, 1024)), None),
+        Index => (Some(("Depth (0 = all)", 0, 64)), None),
         VideoThumbnail => (
-            Some("Timestamp (seconds)"),
-            Some("Maximum width (px, 32–4096)"),
+            Some(("Timestamp (seconds)", 0, u32::MAX)),
+            Some(("Maximum width (px)", 32, 4096)),
         ),
         VideoConvert if mode == 2 => (
-            Some("GIF frame rate (fps, 1–30)"),
-            Some("GIF maximum width (px, 32–1920)"),
+            Some(("GIF frame rate (fps)", 1, 30)),
+            Some(("GIF maximum width (px)", 32, 1920)),
         ),
         Effects => (
             match mode {
-                3 => Some("Blur sigma (px, 1–100)"),
-                4 => Some("Block size (px, 1–256)"),
-                5 => Some("Sharpen (tenths, 0–100)"),
-                6 | 7 => Some("Level (0–200, 100 = unchanged)"),
-                8 => Some("Saturation (%, 0–300)"),
-                9 => Some("Hue rotation (degrees, 0–360)"),
-                10 => Some("Gamma (hundredths, 1–400)"),
-                11 => Some("Threshold (0–255)"),
-                12 | 13 => Some("Radius / width (px, 0–512)"),
+                3 => Some(("Blur sigma (px)", 1, 100)),
+                4 => Some(("Block size (px)", 1, 256)),
+                5 => Some(("Sharpen (tenths)", 0, 100)),
+                6 | 7 => Some(("Level (100 = unchanged)", 0, 200)),
+                8 => Some(("Saturation (%)", 0, 300)),
+                9 => Some(("Hue rotation (degrees)", 0, 360)),
+                10 => Some(("Gamma (hundredths)", 1, 400)),
+                11 => Some(("Threshold", 0, 255)),
+                12 | 13 => Some(("Radius / width (px)", 0, 512)),
                 _ => None,
             },
             None,
         ),
         _ => (None, None),
     }
+}
+
+fn utility_field(
+    key: &str,
+    label: &str,
+    edit: &TextEdit,
+    t: &State,
+    access: impl for<'a> Fn(&'a mut AppState) -> &'a mut TextEdit + 'static,
+) -> El {
+    theme::field_shell(
+        None,
+        theme::input(key, label, edit, access)
+            .disabled(t.job.is_some())
+            .on_input_change(|s: &mut AppState, _| s.tools.input_changed()),
+    )
 }
 fn path_actions(key: String, path: PathBuf) -> El {
     let copy = path.clone();
@@ -804,7 +873,7 @@ fn tool_page(s: &AppState) -> El {
                         }
                         match result {
                             Ok(Some(path)) => {
-                                s.tools.result = None;
+                                s.tools.input_changed();
                                 if tool != util::Tool::Combine && tool != util::Tool::Hash {
                                     s.tools.files.clear();
                                 }
@@ -842,6 +911,7 @@ fn tool_page(s: &AppState) -> El {
                             .on(move |s, _| {
                                 if i < s.tools.files.len() {
                                     s.tools.files.remove(i);
+                                    s.tools.input_changed();
                                 }
                             })
                             .build(),
@@ -854,6 +924,7 @@ fn tool_page(s: &AppState) -> El {
                         .on(move |s, _| {
                             if i < s.tools.files.len() {
                                 s.tools.files.swap(i, i - 1);
+                                s.tools.input_changed();
                             }
                         })
                         .build(),
@@ -879,10 +950,11 @@ fn tool_page(s: &AppState) -> El {
         _ => None,
     };
     if let Some(label) = text_label {
-        input = input.child(theme::small(label)).child(theme::field(
+        input = input.child(theme::small(label)).child(utility_field(
             "utility-text",
             label,
             &t.text,
+            t,
             |s| &mut s.tools.text,
         ));
     }
@@ -931,7 +1003,7 @@ fn tool_page(s: &AppState) -> El {
                 s.tools.generation = s.tools.generation.wrapping_add(1);
                 s.tools.mode = mode;
                 s.tools.output = None;
-                s.tools.result = None;
+                s.tools.input_changed();
                 if s.tools.tool == util::Tool::Effects {
                     s.tools.a = TextEdit::new(effect_default(mode));
                 }
@@ -939,28 +1011,31 @@ fn tool_page(s: &AppState) -> El {
             .build(),
         );
     }
-    let (a_label, b_label) = parameter_labels(tool, t.mode);
-    if let Some(label) = a_label {
-        options =
-            options
-                .child(theme::small(label))
-                .child(theme::field("utility-a", label, &t.a, |s| &mut s.tools.a));
+    let (a_label, b_label) = parameter_specs(tool, t.mode);
+    if let Some((label, min, max)) = a_label {
+        options = options
+            .child(theme::small(format!("{label}, {min}–{max}")).wrap())
+            .child(utility_field("utility-a", label, &t.a, t, |s| {
+                &mut s.tools.a
+            }));
     }
-    if let Some(label) = b_label {
-        options =
-            options
-                .child(theme::small(label))
-                .child(theme::field("utility-b", label, &t.b, |s| &mut s.tools.b));
+    if let Some((label, min, max)) = b_label {
+        options = options
+            .child(theme::small(format!("{label}, {min}–{max}")).wrap())
+            .child(utility_field("utility-b", label, &t.b, t, |s| {
+                &mut s.tools.b
+            }));
     }
     if matches!(tool, util::Tool::Beautify | util::Tool::Combine)
         || (tool == util::Tool::Effects && t.mode == 13)
     {
         options = options
             .child(theme::small("Background / border color"))
-            .child(theme::field(
+            .child(utility_field(
                 "utility-color",
                 "Color (#RRGGBBAA)",
                 &t.color,
+                t,
                 |s| &mut s.tools.color,
             ));
     }
@@ -984,7 +1059,10 @@ fn tool_page(s: &AppState) -> El {
                                     return;
                                 }
                                 match result {
-                                    Ok(Some(path)) => s.tools.output = Some(path),
+                                    Ok(Some(path)) => {
+                                        s.tools.output = Some(path);
+                                        s.tools.input_changed();
+                                    }
                                     Err(e) => s.notice = e.to_string(),
                                     _ => {}
                                 }
@@ -1004,9 +1082,20 @@ fn tool_page(s: &AppState) -> El {
     }
     // Result: what the tool produced.
     let status = if t.job.is_some() {
-        Some((theme::BUSY, "Working…"))
+        Some((
+            theme::BUSY,
+            if t.cancel.is_cancelled() {
+                "Cancelling…"
+            } else if t.saving {
+                "Saving…"
+            } else {
+                "Working…"
+            },
+        ))
     } else if t.save_failed {
         Some((theme::T1, "Save failed · result retained"))
+    } else if t.result_changed || (t.job_error.is_some() && t.result.is_some()) {
+        Some((theme::T2, "Previous result"))
     } else if t.result.is_some() {
         Some((theme::ACCENT, "Done"))
     } else {
@@ -1042,11 +1131,19 @@ fn tool_page(s: &AppState) -> El {
         .gap(12.0)
         .radius(6.0)
         .fill(c(theme::BG2));
-    if t.message.is_empty() && t.result.is_none() {
+    if let Some(error) = &t.job_error {
+        output_box = output_box.child(theme::small(error.clone()).wrap().role("alert"));
+    }
+    if t.message.is_empty() && t.result.is_none() && t.job_error.is_none() {
         output_box = output_box.child(theme::small("Run the tool to see its result here."));
-    } else if !t.message.is_empty() {
+    } else if let Some(copy) = t
+        .result
+        .as_ref()
+        .map(|result| &result.text)
+        .filter(|text| !text.is_empty())
+    {
         output_box = output_box.child(
-            rune::text(t.message.clone())
+            rune::text(copy.clone())
                 .font(theme::MONO)
                 .color(c(theme::T1))
                 .wrap()
@@ -1074,7 +1171,7 @@ fn tool_page(s: &AppState) -> El {
         )
         .child(
             Btn::new("utility-cancel", "Cancel")
-                .disabled(t.job.is_none())
+                .disabled(t.job.is_none() || t.cancel.is_cancelled())
                 .on(|s, _| s.tools.cancel.cancel())
                 .build(),
         );
@@ -1305,8 +1402,24 @@ pub fn disk_view(s: &AppState) -> El {
         );
     };
     let node = &tree.nodes[d.root];
-    let mut children: Vec<usize> = node.children.clone();
-    children.sort_by_key(|&id| std::cmp::Reverse(tree.nodes[id].bytes));
+    let ranking = if tree.cancelled {
+        if !d
+            .partial_ranking
+            .borrow()
+            .as_ref()
+            .is_some_and(|(root, _)| *root == d.root)
+        {
+            let mut ids = node.children.clone();
+            ids.sort_unstable_by_key(|&id| (std::cmp::Reverse(tree.nodes[id].bytes), id));
+            *d.partial_ranking.borrow_mut() = Some((d.root, ids));
+        }
+        Some(std::cell::Ref::map(d.partial_ranking.borrow(), |ranking| {
+            ranking.as_ref().unwrap().1.as_slice()
+        }))
+    } else {
+        None
+    };
+    let children = ranking.as_deref().unwrap_or(&node.children);
     let total = node.bytes.max(1);
     let mut summary = row()
         .w_full()
@@ -1346,11 +1459,9 @@ pub fn disk_view(s: &AppState) -> El {
         .min_h(260.0)
         .gap(2.0);
     let shown: Vec<usize> = children.iter().copied().take(8).collect();
-    let rest: u64 = children
-        .iter()
-        .skip(8)
-        .map(|&id| tree.nodes[id].bytes)
-        .sum();
+    let rest = node
+        .bytes
+        .saturating_sub(shown.iter().map(|&id| tree.nodes[id].bytes).sum());
     for (rank, &id) in shown.iter().enumerate() {
         let n = &tree.nodes[id];
         if n.bytes == 0 {
@@ -1361,7 +1472,7 @@ pub fn disk_view(s: &AppState) -> El {
         map = map.child(
             col()
                 .key(format!("disk-block-{id}"))
-                .role("button")
+                .role(if directory { "button" } else { "listitem" })
                 .label(format!("{}, {}", n.name.to_string_lossy(), bytes(n.bytes)))
                 .focusable(directory)
                 .grow(n.bytes as f32 / total as f32)
@@ -1449,57 +1560,42 @@ pub fn disk_view(s: &AppState) -> El {
         let n = &tree.nodes[id];
         let fraction = n.bytes as f32 / total as f32;
         let directory = n.is_directory;
-        largest = largest
+        let line = row()
+            .key(format!("disk-node-{id}"))
+            .role(if directory { "button" } else { "listitem" })
+            .label(format!("{}, {}", n.name.to_string_lossy(), bytes(n.bytes)))
+            .focusable(directory)
+            .w_full()
+            .h(32.0)
+            .px(6.0)
+            .gap(12.0)
+            .center_y()
+            .radius(5.0)
             .child(
-                row()
-                    .key(format!("disk-node-{id}"))
-                    .role("button")
-                    .label(format!("{}, {}", n.name.to_string_lossy(), bytes(n.bytes)))
-                    .focusable(true)
-                    .w_full()
-                    .h(32.0)
-                    .px(6.0)
-                    .gap(12.0)
-                    .center_y()
-                    .radius(5.0)
-                    .hover(theme::white(0.05))
-                    .on_press(move |s: &mut AppState| {
-                        if directory {
-                            s.disk.root = id;
-                            s.disk.page = 0;
-                        }
-                    })
-                    .child(
-                        rune::text(n.name.to_string_lossy())
-                            .font(rune::TextStyle::new(13.0, 440.0).lh(16.0))
-                            .color(c(theme::T1))
-                            .single_line()
-                            .truncate()
-                            .grow(1.0)
-                            .min_w(0.0),
-                    )
-                    .child(theme::meter(
-                        120.0,
-                        fraction,
-                        if rank < 8 {
-                            c(TINTS[rank % TINTS.len()])
-                        } else {
-                            c(theme::T3)
-                        },
-                    ))
-                    .child(
-                        rune::text(bytes(n.bytes))
-                            .font(theme::NUM)
-                            .color(c(theme::T2))
-                            .single_line()
-                            .w(80.0)
-                            .align(rune::Align::End),
-                    ),
+                rune::text(n.name.to_string_lossy())
+                    .font(rune::TextStyle::new(13.0, 440.0).lh(16.0))
+                    .color(c(theme::T1))
+                    .single_line()
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
             )
-            .children(
-                d.drives
-                    .is_none()
-                    .then(|| path_actions(format!("disk-entry-{id}"), tree.path(id))),
+            .child(theme::meter(
+                120.0,
+                fraction,
+                if rank < 8 {
+                    c(TINTS[rank % TINTS.len()])
+                } else {
+                    c(theme::T3)
+                },
+            ))
+            .child(
+                rune::text(bytes(n.bytes))
+                    .font(theme::NUM)
+                    .color(c(theme::T2))
+                    .single_line()
+                    .w(80.0)
+                    .align(rune::Align::End),
             );
     }
     let mut details = col().w_full().gap(6.0)
@@ -1571,44 +1667,120 @@ pub fn disk_view(s: &AppState) -> El {
 #[cfg(windows)]
 #[tracing::instrument(skip_all, name = "desktop.screenshot") ]
 pub fn screenshot(s: &mut AppState, target: toolkit::core::workflow::CaptureTarget) {
-    use toolkit::core::workflow::CaptureTarget;
-    let folder = s.preferences.folder.clone();
-    let overlay = s.shot.clone();
+    screenshot_with_window(s, target, None);
+}
+
+#[cfg(windows)]
+pub(crate) fn choose_screenshot_window(s: &mut AppState) {
+    let revision = s.begin_window_picker();
     s.job(move || {
         let capturer = toolkit::services::ScreenCapturer::detect(
             None,
             toolkit::services::LastRegionStore::none(),
         );
-        let frame = capturer
-            .with(|source| {
-                if target == CaptureTarget::Window {
-                    source
-                        .capture_active_window(&Default::default())
-                        .map(|(f, _)| f)
+        let windows = capturer
+            .with(|source| source.windows())
+            .map(|windows| {
+                windows
+                    .into_iter()
+                    .filter(|window| !window.minimized && !window.title.is_empty())
+                    .filter(|window| {
+                        !window.app_name.as_deref().is_some_and(|app| {
+                            app.eq_ignore_ascii_case("kielbox.exe")
+                                || app.eq_ignore_ascii_case("desktop.exe")
+                        })
+                    })
+                    .collect()
+            })
+            .map_err(|error| error.to_string());
+        Ok(JobResult::WindowTargets(revision, windows))
+    });
+}
+
+#[cfg(windows)]
+pub(crate) fn screenshot_with_window(
+    s: &mut AppState,
+    target: toolkit::core::workflow::CaptureTarget,
+    window_id: Option<String>,
+) {
+    use crate::rune_ui::ScreenshotResult;
+    use toolkit::core::workflow::CaptureTarget;
+    if s.screenshot_pending || s.selected_region.is_some() || crate::rune_shot::shutdown_blocked() {
+        s.notice = "Finish or cancel the current screenshot first.".into();
+        return;
+    }
+    let folder = s.preferences.folder.clone();
+    let overlay = s.shot.clone();
+    let consent = crate::rune_cloud::capture_consent(s);
+    s.screenshot_pending = s.try_job(move || {
+        let result = (|| {
+            let capturer = toolkit::services::ScreenCapturer::detect(
+                None,
+                toolkit::services::LastRegionStore::none(),
+            );
+            let frame = capturer
+                .with(|source| {
+                    if target == CaptureTarget::Window {
+                        match &window_id {
+                            Some(id) => source.capture_window(id, &Default::default()),
+                            None => source
+                                .capture_active_window(&Default::default())
+                                .map(|(frame, _)| frame),
+                        }
+                    } else {
+                        source.capture_desktop(&Default::default())
+                    }
                 } else {
                     source.capture_desktop(&Default::default())
                 }
-            })
-            .map_err(|e| format!("{e}"))?;
-        if matches!(target, CaptureTarget::Region | CaptureTarget::LastRegion) {
-            let monitors = capturer.monitors().unwrap_or_default();
-            if let Some(overlay) = overlay
-                && crate::rune_shot::supports_inline_capture(&frame, &monitors)
-            {
-                crate::rune_shot::begin(&overlay, frame, folder, monitors);
-                return Ok(JobResult::Quiet);
+                return match select_frozen_region(frame, monitors)? {
+                    Some(frame) => Ok(ScreenshotResult::Region(frame, folder, consent)),
+                    None => Ok(ScreenshotResult::Cancelled),
+                };
             }
-            return match select_frozen_region(frame, monitors)? {
-                Some(frame) => {
-                    let path = save_screenshot(&folder, &frame)?;
-                    let clipboard_error = crate::rune_shot::copy_capture(&frame).err();
-                    Ok(JobResult::Capture(path, clipboard_error))
-                }
-                None => Ok(JobResult::Notice("Capture cancelled.".into())),
-            };
-        }
-        save_screenshot(&folder, &frame).map(|_| JobResult::Saved)
+            save_screenshot(&folder, &frame).map(|path| ScreenshotResult::Saved(path, consent))
+        })();
+        Ok(JobResult::ScreenshotFinished(result))
     });
+}
+
+#[cfg(windows)]
+pub(crate) fn deliver_selected_region(s: &mut AppState, action: RegionDelivery) {
+    if s.region_delivery_pending {
+        return;
+    }
+    let Some((frame, folder, consent)) = s.selected_region.clone() else {
+        return;
+    };
+    s.region_delivery_pending = s.try_job(move || {
+        let deliver = || match &action {
+            RegionDelivery::Copy => crate::rune_shot::copy_capture(&frame).map(|()| None),
+            RegionDelivery::Save | RegionDelivery::Edit => {
+                save_screenshot(&folder, &frame).map(|path| {
+                    Some((
+                        path,
+                        consent.clone(),
+                        matches!(action, RegionDelivery::Edit),
+                    ))
+                })
+            }
+            RegionDelivery::SaveAs(path) => util::save_image(path, &frame)
+                .map(|()| Some((path.clone(), consent.clone(), false)))
+                .map_err(|error| error.to_string()),
+        };
+        Ok(match deliver() {
+            Ok(output) => JobResult::RegionDelivered(output),
+            Err(error) => JobResult::RegionDeliveryFailed(error),
+        })
+    });
+}
+
+#[cfg(windows)]
+pub(crate) enum RegionDelivery {
+    Copy,
+    Save,
+    Edit,
+    SaveAs(PathBuf),
 }
 
 #[cfg(windows)]
@@ -1668,6 +1840,7 @@ mod utility_form_tests {
         let (tx, rx) = mpsc::sync_channel(1);
         tx.send(Err("destination exists".into())).unwrap();
         state.job = Some(rx);
+        state.saving = true;
         assert!(state.poll());
         assert!(state.save_failed);
         assert_eq!(state.result.as_ref().unwrap().text, "generated report");
@@ -1690,7 +1863,7 @@ mod utility_form_tests {
         let mut state = State::default();
         state.reset(util::Tool::Hash);
         assert!(state.text.text.is_empty());
-        assert_eq!(parameter_labels(util::Tool::Hash, 0), (None, None));
+        assert_eq!(parameter_specs(util::Tool::Hash, 0), (None, None));
         let old = state.capture_ticket();
         state.reset(util::Tool::VideoThumbnail);
         assert_ne!(state.capture_ticket(), old);

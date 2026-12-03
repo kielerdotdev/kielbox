@@ -112,6 +112,9 @@ pub struct Me {
     pub kind: IdentityKind,
     /// Server limits.
     pub limits: Limits,
+    /// Whether a share creation can safely be retried with the same request token.
+    #[serde(default)]
+    pub idempotent_share_create: bool,
 }
 
 /// A library item. Object keys never appear here.
@@ -274,9 +277,18 @@ pub(crate) struct ItemEnvelope {
     pub item: Item,
 }
 
-#[derive(Debug, Serialize)]
-pub(crate) struct CreateShareRequest {
-    pub expires_in_seconds: Option<u64>,
+/// The share intent. Keep the same request when retrying an ambiguous result.
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ShareRequest {
+    pub(crate) expires_in_seconds: Option<u64>,
+    pub(crate) request_token: String,
+}
+impl std::fmt::Debug for ShareRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShareRequest")
+            .field("expires_in_seconds", &self.expires_in_seconds)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Deserialize)]

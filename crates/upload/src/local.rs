@@ -131,14 +131,15 @@ impl Uploader for LocalUploader {
                     .map_or_else(|| file_name.clone(), |n| n.to_string_lossy().into_owned());
                 copy_payload(req, &target, total, ctx).await?;
                 let abs = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
-                (self.url_for(&final_name, Some(&abs)), Some(target))
+                (self.url_for(&final_name, Some(&abs)), Some(abs))
             }
         };
         let mut extra = std::collections::BTreeMap::new();
-        if let Some(d) = dest {
+        if let Some(d) = &dest {
             extra.insert("path".to_owned(), d.display().to_string());
         }
         Ok(UploadResult {
+            delivery: dest.map_or(crate::Delivery::Unverified, crate::Delivery::LocalCopy),
             url,
             thumbnail_url: None,
             deletion_url: None,
@@ -196,6 +197,16 @@ async fn copy_payload(
             }
         }
         out.flush().await.map_err(|e| ioerr("flushing", e))?;
+        out.sync_all().await.map_err(|e| ioerr("syncing", e))?;
+        #[cfg(unix)]
+        if let Some(parent) = target.parent() {
+            tokio::fs::File::open(parent)
+                .await
+                .map_err(|e| ioerr("opening destination directory for", e))?
+                .sync_all()
+                .await
+                .map_err(|e| ioerr("syncing destination directory for", e))?;
+        }
         ctx.progress.report(sent, Some(total.max(sent)));
         Ok(())
     }

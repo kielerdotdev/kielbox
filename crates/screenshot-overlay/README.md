@@ -99,7 +99,7 @@ possibly negative, exactly as `screenshot-wayland/docs/wayland-coordinates.md` d
 | `Esc` | cancel |
 | right-click | clears the selection; on an empty overlay cancels (ShareX behaviour) |
 | wheel | loupe zoom 2..24 |
-| `Tab` / `Shift+Tab` | cycle monitors: selects the whole monitor (monitor mode: moves the highlight) |
+| `Tab` / `Shift+Tab` | cycle windows in Window mode, or cycle monitors and select/highlight the monitor |
 | `C` | end with `OverlayOutcome::ColorPicked` (`allow_color_pick`) |
 
 Modes (`SelectMode`): `Rect`, `Ellipse` (bounding box + inscribed-ellipse mask), `Freeform`

@@ -25,13 +25,7 @@ use crate::daemon::{JobRequest, JobSpec, Origin, RecordPlanSpec, Rejection};
 
 /// The overlay mode of an IPC region mode.
 pub fn pick_mode(m: RegionMode) -> PickMode {
-    match m {
-        RegionMode::Rect => PickMode::Rect,
-        RegionMode::Ellipse => PickMode::Ellipse,
-        RegionMode::Freeform => PickMode::Freeform,
-        RegionMode::Window => PickMode::Window,
-        RegionMode::Monitor => PickMode::Monitor,
-    }
+    PickMode::from(m)
 }
 
 /// The default workflow ids per capture kind and their input kinds.

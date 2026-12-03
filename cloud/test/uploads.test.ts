@@ -1,6 +1,6 @@
 import { env as rawEnv } from 'cloudflare:workers'
 import { describe, expect, it } from 'vitest'
-import { runCleanup } from '../src/server/cleanup'
+import { runCleanup, STORAGE_RECHECK_MS } from '../src/server/cleanup'
 import { buildServices } from '../src/server/context'
 import { MIB, type AppEnv } from '../src/server/env'
 import { app, baseEnv, bytes, call, json, putLocal, uploadItem } from './helpers'
@@ -13,6 +13,50 @@ async function rangeGet(id: string, range?: string) {
 }
 
 describe('single upload flow', () => {
+  it('requires an object to be created only once and keeps verified bytes stable', async () => {
+    const data = bytes(12)
+    const start = await call(app('/api/uploads', json({
+      filename: 'clip.mp4', size: data.length, content_type: 'video/mp4', kind: 'clip', captured_at: 5, thumbnail: true,
+    })))
+    const plan = await start.json() as {
+      item_id: string
+      upload: { url: string; headers: Record<string, string> }
+      thumbnail_upload: { url: string; headers: Record<string, string> }
+    }
+    for (const target of [plan.upload, plan.thumbnail_upload]) {
+      expect(target.headers['if-none-match']).toBe('*')
+      await putLocal(target.url, target.headers, data)
+    }
+    expect((await call(app(`/api/uploads/${plan.item_id}/complete`, { method: 'POST' }))).status).toBe(200)
+    for (const target of [plan.upload, plan.thumbnail_upload]) {
+      const replay = await call(new Request(target.url, {
+        method: 'PUT', headers: target.headers, body: bytes(12, 9) as BodyInit,
+      }))
+      expect(replay.status).toBe(412)
+    }
+    expect(new Uint8Array(await (await rangeGet(plan.item_id)).arrayBuffer())).toEqual(data)
+  })
+
+  it('cleans up a requested thumbnail that arrives after the ready item', async () => {
+    const data = bytes(12)
+    const start = await call(app('/api/uploads', json({
+      filename: 'clip.mp4', size: data.length, content_type: 'video/mp4', kind: 'clip', captured_at: 5, thumbnail: true,
+    })))
+    const plan = await start.json() as {
+      item_id: string
+      upload: { url: string; headers: Record<string, string> }
+      thumbnail_upload: { url: string; headers: Record<string, string> }
+    }
+    await putLocal(plan.upload.url, plan.upload.headers, data)
+    expect((await call(app(`/api/uploads/${plan.item_id}/complete`, { method: 'POST' }))).status).toBe(200)
+    await putLocal(plan.thumbnail_upload.url, plan.thumbnail_upload.headers, data)
+    expect((await call(app(`/api/items/${plan.item_id}/thumb`))).status).toBe(404)
+    const svc = buildServices(baseEnv, new URL('http://localhost'))
+    await runCleanup({ ...svc, now: () => svc.now() + STORAGE_RECHECK_MS + 1 })
+    expect(await bucket.head(`u/${plan.item_id}/thumb.jpg`)).toBeNull()
+    expect((await rangeGet(plan.item_id)).status).toBe(200)
+  })
+
   it('create -> PUT -> complete -> list -> ranged reads', async () => {
     const data = bytes(1000)
     const item = await uploadItem({ data, title: 'Hello', filename: 'a b.mp4' })
@@ -69,7 +113,7 @@ describe('single upload flow', () => {
     const r = await call(app(item.thumb_url))
     expect(r.status).toBe(200)
     expect(r.headers.get('content-type')).toBe('image/jpeg')
-    expect(r.headers.get('cache-control')).toBe('private, max-age=86400')
+    expect(r.headers.get('cache-control')).toBe('private, no-store')
     expect(new Uint8Array(await r.arrayBuffer())).toEqual(thumb)
   })
 
@@ -144,6 +188,17 @@ describe('single upload flow', () => {
     const r2 = await call(new Request(tampered, { method: 'PUT', headers: { 'content-type': 'text/html' }, body: bytes(5) as BodyInit }))
     expect(r2.status).toBe(403)
   })
+})
+
+it('allows a large supported parts manifest while bounding ordinary JSON requests', async () => {
+  const parts = Array.from({ length: 4096 }, (_, index) => ({
+    part_number: index + 1,
+    etag: '"' + 'a'.repeat(32) + '"',
+  }))
+  const response = await call(app(`/api/uploads/${'0'.repeat(26)}/complete`, json({ parts })))
+  expect(response.status).toBe(410) // Parsed successfully and reached the upload lookup.
+  const oversized = await call(app('/api/uploads', json({ padding: 'x'.repeat(66_000) })))
+  expect(oversized.status).toBe(413)
 })
 
 describe('multipart', () => {

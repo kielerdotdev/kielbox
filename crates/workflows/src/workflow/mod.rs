@@ -26,8 +26,8 @@
 //! * **A failed upload keeps the local file** and says precisely why; steps that need a URL
 //!   are skipped with [`SkipReason::NoUrl`]; if the workflow has `show_notification` a failure
 //!   notification (including where the file was kept) is sent instead.
-//! * **`delete_local_file`** runs only after a *confirmed* upload (the uploader returned a
-//!   non-empty URL), only for files this workflow created, never for files the caller passed
+//! * **`delete_local_file`** runs only after delivery of a verified separate copy for the
+//!   same saved revision, only for files this workflow created, never for files the caller passed
 //!   in, and treats an already-missing file as success (idempotent).
 //! * **Cancellation** is checked before every step and passed into every blocking service
 //!   call. Remaining steps are reported as skipped-cancelled; the outcome is
@@ -46,6 +46,7 @@ mod cancel;
 mod engine;
 mod error;
 mod events;
+mod file_stamp;
 mod item;
 mod report;
 mod services;
@@ -61,17 +62,19 @@ pub use cancel::{CancelToken, Cancelled};
 pub use engine::{Engine, Input, Naming, VideoSource};
 pub use error::ServiceError;
 pub use events::{CollectingSink, Event, EventSink, NullSink};
+pub use file_stamp::FileStamp;
+pub use item::is_video_path;
 pub use report::{
     FailureKind, Importance, ItemReport, Outcome, RunReport, SkipReason, StepFailure, StepKind,
     StepReport, StepStatus,
 };
 pub use services::{
     CaptureRequest, CaptureTarget, Captured, Capturer, Clipboard, ClipboardContent, CommandOutput,
-    CommandRunner, CommandSpec, EditResult, Editor, FileSystem, Notification, NotificationLevel,
-    Notifier, Ocr, Pinner, ProcessCommandRunner, QrCodeRenderer, QrRenderer, RecordKind,
-    RecordRequest, RecordedVideo, Recorder, RecordingSession, SaveDialog, Services, StdFileSystem,
-    Unsupported, UploadOutcome, UploadProgress, UploadRequest, UploadSource, Uploaders, UrlOpener,
-    UrlShortener, Zipper,
+    CommandRunner, CommandSpec, Delivery, EditResult, Editor, FileSystem, Notification,
+    NotificationLevel, Notifier, Ocr, Pinner, ProcessCommandRunner, QrCodeRenderer, QrRenderer,
+    RecordKind, RecordRequest, RecordedVideo, Recorder, RecordingSession, SaveDialog, Services,
+    StdFileSystem, TemporaryArchive, Unsupported, UploadOutcome, UploadProgress, UploadRequest,
+    UploadSource, Uploaders, UrlOpener, UrlShortener, Zipper,
 };
 pub use template::{
     TemplateError, TemplateVars, expand as expand_template, expand_all as expand_templates,

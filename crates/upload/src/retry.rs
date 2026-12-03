@@ -85,6 +85,7 @@ impl RetryPolicy {
 pub struct RetryingUploader {
     inner: Arc<dyn Uploader>,
     policy: RetryPolicy,
+    retry_ambiguous: bool,
 }
 
 impl std::fmt::Debug for RetryingUploader {
@@ -99,7 +100,16 @@ impl std::fmt::Debug for RetryingUploader {
 impl RetryingUploader {
     /// Wrap `inner`.
     pub fn new(inner: Arc<dyn Uploader>, policy: RetryPolicy) -> Self {
-        Self { inner, policy }
+        Self {
+            inner,
+            policy,
+            retry_ambiguous: false,
+        }
+    }
+    /// Enables retries after transmission only for operations with a stable idempotency key.
+    pub fn with_idempotent_requests(mut self) -> Self {
+        self.retry_ambiguous = true;
+        self
     }
 }
 
@@ -127,6 +137,9 @@ impl Uploader for RetryingUploader {
                 Err(e) => e,
             };
             if attempt >= self.policy.max_attempts || !req.source.is_replayable() {
+                return Err(err);
+            }
+            if !self.retry_ambiguous && !err.can_retry_without_idempotency() {
                 return Err(err);
             }
             let Some(delay) = self.policy.delay_for(attempt, &err) else {
@@ -184,7 +197,9 @@ mod tests {
     }
 
     fn net() -> UploadError {
-        UploadError::Network { message: "reset".into(), timed_out: false }
+        UploadError::Connect {
+            message: "refused".into(),
+        }
     }
 
     fn policy() -> RetryPolicy {

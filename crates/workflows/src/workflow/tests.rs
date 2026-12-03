@@ -694,6 +694,108 @@ fn delete_local_file_runs_only_after_confirmed_upload() {
 }
 
 #[test]
+fn a_url_without_an_independent_copy_cannot_delete_the_only_file() {
+    struct ReferenceOnly;
+    impl Uploaders for ReferenceOnly {
+        fn upload(
+            &self,
+            _: &UploadRequest<'_>,
+            _: &dyn Fn(UploadProgress),
+            _: &CancelToken,
+        ) -> Result<UploadOutcome, ServiceError> {
+            Ok(UploadOutcome::url("local://existing-file"))
+        }
+    }
+    let world = TestWorld::new();
+    let services = Services {
+        uploaders: &ReferenceOnly,
+        ..world.services()
+    };
+    let workflow = wf(
+        InputKind::CaptureRegion,
+        vec![C::SaveToFile, C::Upload, C::DeleteLocalFile],
+        vec![],
+    );
+    let report = world.engine(world.settings()).post_screenshot(
+        &workflow,
+        &services,
+        &NullSink,
+        &CancelToken::new(),
+    );
+    assert_eq!(
+        skip_reason(step_of(&report, 0, StepKind::DeleteLocalFile)),
+        &SkipReason::UploadNotConfirmed,
+    );
+    assert!(world.fs.contents(shot_path()).is_some());
+}
+
+#[test]
+fn replacing_a_delivered_capture_path_preserves_the_replacement() {
+    struct Replacer<'a>(&'a MemFs);
+    impl Uploaders for Replacer<'_> {
+        fn upload(
+            &self,
+            request: &UploadRequest<'_>,
+            _: &dyn Fn(UploadProgress),
+            _: &CancelToken,
+        ) -> Result<UploadOutcome, ServiceError> {
+            if let UploadSource::LocalFile(path) = request.source {
+                self.0.write_file(path, b"replacement")?;
+            }
+            Ok(UploadOutcome {
+                delivery: Some(Delivery::Remote),
+                ..UploadOutcome::url("https://x.test/a.png")
+            })
+        }
+    }
+    let world = TestWorld::new();
+    let services = Services {
+        uploaders: &Replacer(&world.fs),
+        ..world.services()
+    };
+    let workflow = wf(
+        InputKind::CaptureRegion,
+        vec![C::SaveToFile, C::Upload, C::DeleteLocalFile],
+        vec![],
+    );
+    let report = world.engine(world.settings()).post_screenshot(
+        &workflow,
+        &services,
+        &NullSink,
+        &CancelToken::new(),
+    );
+    assert!(
+        failure(step_of(&report, 0, StepKind::DeleteLocalFile))
+            .message
+            .contains("changed")
+    );
+    assert_eq!(world.fs.contents(shot_path()).unwrap(), b"replacement");
+}
+
+#[test]
+fn editing_and_saving_again_requires_a_new_delivery_receipt() {
+    let world = TestWorld::new();
+    let workflow = wf(
+        InputKind::CaptureRegion,
+        vec![
+            C::SaveToFile,
+            C::Upload,
+            C::OpenEditor,
+            C::SaveToFile,
+            C::DeleteLocalFile,
+        ],
+        vec![],
+    );
+    let Ran { report, .. } = shot(&world, &workflow);
+    assert_eq!(
+        skip_reason(step_of(&report, 0, StepKind::DeleteLocalFile)),
+        &SkipReason::UploadNotConfirmed,
+    );
+    let saved = report.items[0].local_path.as_ref().unwrap();
+    assert!(world.fs.contents(saved).is_some());
+}
+
+#[test]
 fn delete_listed_before_upload_never_runs() {
     let world = TestWorld::new();
     let w =
@@ -732,7 +834,10 @@ fn delete_is_idempotent_when_the_file_is_already_gone() {
             if let UploadSource::LocalFile(p) = r.source {
                 let _ = self.0.remove_file(p);
             }
-            Ok(UploadOutcome::url("https://x.test/a.png"))
+            Ok(UploadOutcome {
+                delivery: Some(Delivery::Remote),
+                ..UploadOutcome::url("https://x.test/a.png")
+            })
         }
     }
     let world = TestWorld::new();

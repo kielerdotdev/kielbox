@@ -314,6 +314,7 @@ impl ImgurUploader {
             extra.insert("deletehash".to_owned(), d.to_owned());
         }
         Ok(UploadResult {
+            delivery: crate::Delivery::Remote,
             url,
             thumbnail_url: (!id.is_empty()).then(|| {
                 format!(

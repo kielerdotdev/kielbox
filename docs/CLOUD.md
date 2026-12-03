@@ -179,8 +179,9 @@ npm run deploy
 - `npm run migrate:remote` is `wrangler d1 migrations apply DB --remote`. It lists the
   pending migrations and asks for confirmation. Run it before the first deploy and again
   whenever a new file appears in `cloud/migrations/`.
-- `npm run deploy` builds and runs `wrangler deploy`. The routes in step 6 create the two
-  DNS records and certificates for the custom domains.
+- `npm run deploy` builds, checks the generated deployment configuration, and runs
+  `wrangler deploy`. The routes in step 6 create the DNS records and certificates for the
+  custom domains.
 
 Then set the two secrets:
 
@@ -207,22 +208,22 @@ is needed.
    it is on, never your existing library), and how long new share links last (1 day, 7 days,
    30 days, never; default 7 days).
 
-In the Library every card then has a cloud button: upload, then (once uploaded) copy share
-link. The link is created on first use and the same link is copied afterwards, until it
-expires. Uploads run one at a time; press the button while it shows a percentage to cancel.
-Quitting cancels an upload in flight and asks the server to discard the half-finished item;
-it does not keep Kielbox open.
+Supported captures in the Library have a Cloud button. Upload a capture, then copy its share
+link. Kielbox checks whether the saved link still works before copying it. If the share has
+expired or been revoked, it creates a fresh link. If the capture was deleted in Cloud, the
+card offers Upload again. Press the transfer button to cancel an active or queued upload.
+Disconnect cancels Cloud work and removes the saved token for the selected address.
 
-What the desktop remembers lives in `projects/cloud.json` in the data folder, next to
-`preferences.json`: for each uploaded file, the item id, the size and modification time at
-upload, and the share link. A file counts as uploaded only while its size and modification
-time still match, so editing an uploaded capture in place makes its card offer to upload it
-again. The old item stays in the cloud. Deleting `cloud.json` is safe; Kielbox then forgets
-what it uploaded.
+The desktop stores upload receipts in `projects/cloud-<origin hash>.json` next to
+`preferences.json`. A receipt records the item ID, source size and modification time, and
+share link for one deployment. Editing a capture in place makes the card offer to upload
+again. The previous item remains in Cloud. For earlier installs, re-enter and test the
+service token once to bind it to the correct address. Kielbox keeps the old
+`projects/cloud.json` and checks its receipts with the active deployment before reuse.
 
-The environment variables `SSX_SECRET_KIELBOX_CLOUD_CLIENT_ID` and
-`SSX_SECRET_KIELBOX_CLOUD_CLIENT_SECRET` override the stored token, which is handy for a
-headless machine.
+To provide credentials through the environment, set `KIELBOX_CLOUD_CREDENTIAL_ORIGIN` to
+the exact Cloud origin along with `SSX_SECRET_KIELBOX_CLOUD_CLIENT_ID` and
+`SSX_SECRET_KIELBOX_CLOUD_CLIENT_SECRET`. The pair applies only to that origin.
 
 ## Rotation
 

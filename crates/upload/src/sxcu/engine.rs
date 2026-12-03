@@ -126,11 +126,26 @@ impl SxcuUploader {
         Env { file_name, input, response: None, url_encode, interaction: self.interaction.as_ref() }
     }
 
+    fn request_value(
+        field: &str,
+        value: &str,
+        names: &NameParser,
+        env: &Env<'_>,
+        ctx: &UploadContext,
+    ) -> Result<String, UploadError> {
+        if let Some(secret) = value.strip_prefix("keyring:") {
+            ctx.require_secret(secret)
+        } else {
+            render_with_names(value, names, env).map_err(|error| config_err(field, &error))
+        }
+    }
+
     fn build_url(
         &self,
         file_name: &str,
         input: &str,
         names: &NameParser,
+        ctx: &UploadContext,
     ) -> Result<String, UploadError> {
         let env = self.request_env(file_name, input, true);
         let rendered =
@@ -142,8 +157,7 @@ impl SxcuUploader {
         let env = self.request_env(file_name, input, false);
         let mut sep = if url.contains('?') { '&' } else { '?' };
         for (k, v) in &self.def.parameters {
-            let value = render_with_names(v, names, &env)
-                .map_err(|e| config_err(&format!("Parameters.{k}"), &e))?;
+            let value = Self::request_value(&format!("Parameters.{k}"), v, names, &env, ctx)?;
             url.push(sep);
             sep = '&';
             url.push_str(&url_encode(k));
@@ -158,15 +172,15 @@ impl SxcuUploader {
         file_name: &str,
         input: &str,
         names: &NameParser,
+        ctx: &UploadContext,
     ) -> Result<Vec<(String, String)>, UploadError> {
         let env = self.request_env(file_name, input, false);
         self.def
             .arguments
             .iter()
             .map(|(k, v)| {
-                render_with_names(v, names, &env)
+                Self::request_value(&format!("Arguments.{k}"), v, names, &env, ctx)
                     .map(|value| (k.clone(), value))
-                    .map_err(|e| config_err(&format!("Arguments.{k}"), &e))
             })
             .collect()
     }
@@ -176,6 +190,7 @@ impl SxcuUploader {
         file_name: &str,
         input: &str,
         names: &NameParser,
+        ctx: &UploadContext,
         content_type: Option<&str>,
     ) -> Result<HeaderMap, UploadError> {
         let mut map = HeaderMap::new();
@@ -186,8 +201,7 @@ impl SxcuUploader {
         }
         let env = self.request_env(file_name, input, false);
         for (k, v) in &self.def.headers {
-            let value = render_with_names(v, names, &env)
-                .map_err(|e| config_err(&format!("Headers.{k}"), &e))?;
+            let value = Self::request_value(&format!("Headers.{k}"), v, names, &env, ctx)?;
             let name = HeaderName::from_bytes(k.as_bytes()).map_err(|_| {
                 UploadError::config(format!("Headers: '{k}' is not a valid header name"))
             })?;
@@ -219,6 +233,7 @@ impl SxcuUploader {
         file_name: &str,
         input: &str,
         names: &NameParser,
+        ctx: &UploadContext,
     ) -> Result<(Option<BodyPlan>, Option<String>), UploadError> {
         let kind = req.kind;
         let is_file = !matches!(kind, UploadKind::Text | UploadKind::Url);
@@ -232,7 +247,7 @@ impl SxcuUploader {
                 Ok((None, None))
             }
             BodyType::MultipartFormData => {
-                let fields = self.build_arguments(file_name, input, names)?;
+                let fields = self.build_arguments(file_name, input, names, ctx)?;
                 let file = if kind == UploadKind::Url
                     || (kind == UploadKind::Text && self.def.file_form_name.is_empty())
                 {
@@ -255,7 +270,7 @@ impl SxcuUploader {
                 if is_file {
                     return Err(UploadError::config("FormURLEncoded bodies cannot carry files"));
                 }
-                let pairs = self.build_arguments(file_name, input, names)?;
+                let pairs = self.build_arguments(file_name, input, names, ctx)?;
                 let body = pairs
                     .iter()
                     .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
@@ -340,6 +355,7 @@ impl SxcuUploader {
             Ok(if v.is_empty() { None } else { Some(v) })
         };
         Ok(UploadResult {
+            delivery: crate::Delivery::Unverified,
             url,
             thumbnail_url: optional("ThumbnailURL", &self.def.thumbnail_url)?,
             deletion_url: optional("DeletionURL", &self.def.deletion_url)?,
@@ -384,9 +400,12 @@ impl Uploader for SxcuUploader {
         let file_name = req.resolved_filename();
         let input = req.input_text().await?;
         let names = self.names();
-        let url = self.build_url(&file_name, &input, &names)?;
-        let (plan, content_type) = self.build_body(req, &file_name, &input, &names).await?;
-        let headers = self.build_headers(&file_name, &input, &names, content_type.as_deref())?;
+        let url = self.build_url(&file_name, &input, &names, ctx)?;
+        let (plan, content_type) = self
+            .build_body(req, &file_name, &input, &names, ctx)
+            .await?;
+        let headers =
+            self.build_headers(&file_name, &input, &names, ctx, content_type.as_deref())?;
 
         let mut rb = ctx.http.request(self.def.request_method.to_reqwest(), &url).headers(headers);
         let mut fault = None;

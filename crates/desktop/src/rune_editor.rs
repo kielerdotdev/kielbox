@@ -21,18 +21,23 @@ const AUDIO_EXPORT_MODES: [(&str, core::AudioExport); 3] = [
 ];
 
 enum Loaded {
-    Video(Editor, ScrubSession),
+    Video(Editor, Option<ScrubSession>, PathBuf),
     Image(crate::rune_annotation::Annotation),
 }
 struct Opened {
     path: PathBuf,
     loaded: Loaded,
+    backed_up_to: Option<PathBuf>,
 }
 #[derive(Default)]
 pub struct State {
     pub editor: Option<Editor>,
     pub path: Option<PathBuf>,
     loading: Option<mpsc::Receiver<Result<Opened, String>>>,
+    loading_cancel: Option<toolkit::core::workflow::CancelToken>,
+    requested_path: Option<PathBuf>,
+    open_failed: bool,
+    media_wake: Option<rune::Waker>,
     scrub: Option<ScrubSession>,
     playback: Option<PlaybackSession>,
     playing: bool,
@@ -46,10 +51,17 @@ pub struct State {
         Arc<core::JobProgress>,
         mpsc::Receiver<Result<PathBuf, String>>,
     )>,
+    export_consent: Option<crate::rune_cloud::CaptureConsent>,
+    exported: Option<(PathBuf, Option<crate::rune_cloud::CaptureConsent>)>,
+    export_microseconds: u64,
     save: Option<SaveWorker>,
+    save_path: Option<PathBuf>,
     export_worker: Option<std::thread::JoinHandle<()>>,
     save_revision: u64,
     saved_revision: u64,
+    save_failed: bool,
+    confirm_discard: bool,
+    session_revision: u64,
     pub annotation: Option<crate::rune_annotation::Annotation>,
     /// Drawn width of the timeline strip, for placing the playhead.
     pub strip_width: f32,
@@ -122,17 +134,34 @@ impl Drop for SaveWorker {
 impl State {
     #[tracing::instrument(skip_all, name = "desktop.open")]
     pub fn open(&mut self, path: PathBuf, wake: rune::Waker) {
+        self.open_with(path, wake, false);
+    }
+    fn open_with(&mut self, path: PathBuf, wake: rune::Waker, original: bool) {
         if !self.prepare_to_leave() {
             return;
         }
         self.stop();
+        self.session_revision = self.session_revision.wrapping_add(1);
+        if let Some(cancel) = self.loading_cancel.take() {
+            cancel.cancel();
+        }
+        let cancel = toolkit::core::workflow::CancelToken::new();
+        self.loading_cancel = Some(cancel.clone());
         let (tx, rx) = mpsc::sync_channel(1);
         self.loading = Some(rx);
+        self.requested_path = Some(path.clone());
+        self.open_failed = false;
+        self.media_wake = Some(wake.clone());
+        self.save_failed = false;
+        self.confirm_discard = false;
         self.message = "Opening…".into();
         // A prior save worker drains its final pending project even after this observer is dropped.
         self.editor = None;
         self.scrub = None;
+        self.surface = Default::default();
+        self.frames = 0;
         self.save = None;
+        self.save_path = None;
         self.path = None;
         self.selected = None;
         self.trim = None;
@@ -141,47 +170,49 @@ impl State {
             .name("kielbox-open-media".into())
             .spawn_traced(move || {
                 let result = (|| -> anyhow::Result<Opened> {
+                    let mut backed_up_to = None;
                     let loaded = if recordings::is_image(&path) {
                         let recovery = image_recovery_path(&path);
-                        let recovered = recovery.exists();
+                        let recovered = !original && recovery.try_exists()?;
                         let source = if recovered {
                             toolkit::image_editor::Source::Project(toolkit::annotation::project::load(&recovery)?)
-                        } else if path.extension().is_some_and(|e| e == "ssxe") {
+                        } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ssxe")) {
                             toolkit::image_editor::Source::Project(
                                 toolkit::annotation::project::load(&path)?,
                             )
                         } else {
-                            toolkit::image_editor::Source::Image(toolkit::types::Frame::from_image(
-                                image::open(&path)?.into_rgba8(),
-                            ))
+                            toolkit::image_editor::Source::Image(decode_image(&path)?)
                         };
+                        cancel.check()?;
                         let mut annotation = crate::rune_annotation::Annotation::new(source, wake.clone())?;
+                        if original { backed_up_to = recordings::quarantine_edit_sidecar(&recovery)?; }
                         annotation.set_recovery_path(recovery);
                         if recovered { annotation.mark_recovered(); annotation.message = "Restored editable recovery. Original pixels are retained; export PNG for flattened sharing.".into(); }
                         Loaded::Image(annotation)
                     } else {
                         let saved = recordings::edit_path_for_open(&path);
-                        let mut editor = if saved.exists() {
+                        let mut editor = if !original && saved.try_exists()? {
                             Editor::new(Project::load(&saved)?)
                         } else {
                             let mut e = Editor::default();
-                            e.execute(Edit::Sequence(core::QuickEdit::Add(core::probe(&path)?)))?;
+                            e.execute(Edit::Sequence(core::QuickEdit::Add(core::probe_cancellable(&path, || cancel.is_cancelled())?)))?;
                             e
                         };
-                        editor.validate_sources_cancellable(|| false)?;
-                        let scrub = ScrubSession::new(editor.project.clone(), (1280, 720))?;
-                        let w = wake.clone();
-                        scrub.set_waker(move || w());
-                        scrub.request_exact(0);
-                        Loaded::Video(editor, scrub)
+                        editor.validate_sources_cancellable(|| cancel.is_cancelled())?;
+                        cancel.check()?;
+                        let scrub = make_scrub(&editor, wake.clone())?;
+                        if original { backed_up_to = recordings::quarantine_edit_sidecar(&saved)?; }
+                        Loaded::Video(editor, scrub, saved)
                     };
-                    Ok(Opened { path, loaded })
+                    Ok(Opened { path, loaded, backed_up_to })
                 })();
                 let _ = tx.send(result.map_err(|e| format!("{e:#}")));
                 wake();
             })
         {
             self.loading = None;
+            self.loading_cancel.take();
+            self.open_failed = true;
             self.message = e.to_string();
         }
     }
@@ -255,6 +286,12 @@ impl State {
     }
     #[tracing::instrument(skip_all, name = "desktop.execute")]
     pub fn execute(&mut self, edit: Edit) {
+        if self.path.is_some() && self.save.is_none() {
+            self.retry_save();
+            if self.save.is_none() {
+                return;
+            }
+        }
         self.stop();
         if let Some(e) = &mut self.editor {
             match e.execute(edit) {
@@ -271,13 +308,58 @@ impl State {
             if let Some(save) = &self.save {
                 save.submit(self.save_revision, e.project.clone());
             }
-            if let Some(scrub) = &self.scrub {
+            if e.project.duration() == 0 {
+                self.scrub = None;
+                self.surface = Default::default();
+            } else if let Some(scrub) = &self.scrub {
                 if let Err(error) = scrub.replace_project(e.project.clone(), (1280, 720)) {
                     self.message = error.to_string();
                 }
                 scrub.request_exact(self.position);
+            } else if let Some(wake) = self.media_wake.clone() {
+                match make_scrub(e, wake) {
+                    Ok(scrub) => self.scrub = scrub,
+                    Err(error) => self.message = error.to_string(),
+                }
             }
         }
+    }
+    fn retry_save(&mut self) {
+        let (Some(path), Some(editor)) = (&self.save_path, &self.editor) else {
+            return;
+        };
+        if self.save.is_none() {
+            match SaveWorker::new(path.clone()) {
+                Ok(save) => self.save = Some(save),
+                Err(error) => {
+                    self.message = error;
+                    return;
+                }
+            }
+        }
+        if let Some(save) = &self.save {
+            save.submit(self.save_revision, editor.project.clone());
+            self.save_failed = false;
+            self.message = "Saving edits…".into();
+        }
+    }
+    pub(crate) fn edit_backup_saved(
+        &mut self,
+        path: &std::path::Path,
+        session: u64,
+        revision: u64,
+    ) {
+        if self.session_revision == session && self.save_revision == revision {
+            self.saved_revision = revision;
+            self.save_failed = false;
+            self.confirm_discard = false;
+            self.message = format!("Editable backup saved to {}.", path.display());
+        }
+    }
+    pub(crate) fn take_exported(
+        &mut self,
+    ) -> Option<(PathBuf, Option<crate::rune_cloud::CaptureConsent>)> {
+        self.exported.take()
     }
     fn undo(&mut self, redo: bool) {
         self.stop();
@@ -458,13 +540,21 @@ impl State {
         true
     }
     #[tracing::instrument(skip_all, name = "desktop.export")]
-    pub fn export(&mut self, path: PathBuf, wake: rune::Waker) {
+    pub fn export(
+        &mut self,
+        path: PathBuf,
+        wake: rune::Waker,
+        consent: Option<crate::rune_cloud::CaptureConsent>,
+    ) {
         if self.export.is_some() {
             return;
         }
         let Some(e) = &self.editor else {
             return;
         };
+        if e.project.duration() == 0 {
+            return;
+        }
         let project = e.project.clone();
         let audio = AUDIO_EXPORT_MODES[self.export_audio].1;
         let progress = Arc::new(core::JobProgress::default());
@@ -488,6 +578,8 @@ impl State {
             Ok(worker) => {
                 self.export_worker = Some(worker);
                 self.export = Some((progress, rx));
+                self.export_consent = consent;
+                self.export_microseconds = 0;
                 self.message = "Exporting…".into();
             }
             Err(e) => self.message = e.to_string(),
@@ -516,46 +608,94 @@ impl State {
             match rx.try_recv() {
                 Ok(result) => {
                     self.loading = None;
+                    self.loading_cancel.take();
                     changed = true;
                     match result {
-                        Ok(Opened { path, loaded }) => {
+                        Ok(Opened {
+                            path,
+                            loaded,
+                            backed_up_to,
+                        }) => {
                             self.position = 0;
                             self.save_revision = 0;
                             self.saved_revision = 0;
-                            self.message = String::new();
+                            self.message = backed_up_to.map_or_else(String::new, |backup| {
+                                format!("Previous edit saved for recovery at {}.", backup.display())
+                            });
+                            self.requested_path = None;
                             match loaded {
-                                Loaded::Video(editor, scrub) => {
+                                Loaded::Video(editor, scrub, save_path) => {
                                     self.editor = Some(editor);
-                                    self.scrub = Some(scrub);
+                                    self.scrub = scrub;
                                     self.prepare_playback_at = Some(Instant::now());
-                                    match SaveWorker::new(recordings::edit_path(&path)) {
+                                    self.save_path = Some(save_path.clone());
+                                    match SaveWorker::new(save_path) {
                                         Ok(save) => self.save = Some(save),
-                                        Err(e) => self.message = e,
+                                        Err(e) => {
+                                            self.save_failed = true;
+                                            self.message = e;
+                                        }
                                     }
                                 }
-                                Loaded::Image(a) => self.annotation = Some(a),
+                                Loaded::Image(mut a) => {
+                                    if !self.message.is_empty() {
+                                        a.message = std::mem::take(&mut self.message);
+                                    }
+                                    self.annotation = Some(a);
+                                }
                             }
                             self.path = Some(path);
                         }
-                        Err(e) => self.message = e,
+                        Err(e) => {
+                            self.open_failed = true;
+                            self.message = e;
+                        }
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.loading = None;
+                    self.loading_cancel.take();
+                    self.open_failed = true;
                     self.message = "Media worker stopped unexpectedly.".into();
                     changed = true;
                 }
                 _ => {}
             }
         }
+        let mut save_stopped = false;
         if let Some(save) = &self.save {
-            for (revision, result) in save.results.try_iter() {
+            loop {
+                let (revision, result) = match save.results.try_recv() {
+                    Ok(result) => result,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        save_stopped = true;
+                        break;
+                    }
+                };
                 changed = true;
                 match result {
-                    Ok(()) => self.saved_revision = revision,
-                    Err(e) => self.message = format!("Edits could not be saved: {e}"),
+                    Ok(()) => {
+                        self.saved_revision = revision;
+                        if revision == self.save_revision
+                            && (self.save_failed || self.message == "Saving edits…")
+                        {
+                            self.save_failed = false;
+                            self.message = "Edits saved.".into();
+                        }
+                    }
+                    Err(e) => {
+                        self.save_failed = true;
+                        self.message = format!("Edits could not be saved: {e}");
+                    }
                 }
             }
+        }
+        if save_stopped {
+            self.save = None;
+            self.save_failed = true;
+            self.message = "The edit save worker stopped. Retry save to restart it.".into();
+            changed = true;
         }
         if self.trim.is_none()
             && self
@@ -594,13 +734,20 @@ impl State {
                 }
             }
         }
-        if let Some((_, rx)) = &self.export {
+        if let Some((progress, rx)) = &self.export {
+            let position = progress.microseconds.load(Ordering::Relaxed);
+            changed |= self.export_microseconds != position;
+            self.export_microseconds = position;
             match rx.try_recv() {
                 Ok(result) => {
                     self.export = None;
                     changed = true;
                     self.message = match result {
-                        Ok(path) => format!("Saved {}", path.display()),
+                        Ok(path) => {
+                            let message = format!("Saved {}", path.display());
+                            self.exported = Some((path, self.export_consent.take()));
+                            message
+                        }
                         Err(e) => e,
                     };
                 }
@@ -620,6 +767,9 @@ impl State {
 }
 impl Drop for State {
     fn drop(&mut self) {
+        if let Some(cancel) = self.loading_cancel.take() {
+            cancel.cancel();
+        }
         self.stop();
         if let Some((p, _)) = &self.export {
             p.cancel.store(true, Ordering::Release);
@@ -642,9 +792,9 @@ impl State {
             return false;
         }
         if self.editor.is_some() && self.save_revision != self.saved_revision {
-            self.message =
-                "Wait for edits to finish saving before closing. If saving failed, use Retry save."
-                    .into();
+            if !self.save_failed {
+                self.message = "Wait for edits to finish saving before closing.".into();
+            }
             return false;
         }
         true
@@ -656,9 +806,17 @@ impl State {
         }
         self.stop();
         self.loading = None;
+        self.session_revision = self.session_revision.wrapping_add(1);
+        if let Some(cancel) = self.loading_cancel.take() {
+            cancel.cancel();
+        }
+        self.requested_path = None;
+        self.open_failed = false;
         self.editor = None;
         self.scrub = None;
+        self.surface = Default::default();
         self.save = None;
+        self.save_path = None;
         self.path = None;
         self.selected = None;
         self.trim = None;
@@ -666,6 +824,35 @@ impl State {
         self.message.clear();
         true
     }
+}
+
+fn decode_image(path: &std::path::Path) -> anyhow::Result<toolkit::types::Frame> {
+    use image::ImageDecoder;
+    const DECODE_BUDGET: u64 = 128 * 1024 * 1024;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(32_768);
+    limits.max_image_height = Some(32_768);
+    limits.max_alloc = Some(DECODE_BUDGET);
+    let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
+    reader.limits(limits);
+    let decoder = reader.into_decoder()?;
+    anyhow::ensure!(
+        decoder.total_bytes() <= DECODE_BUDGET,
+        "Image exceeds the editor's decoding limit"
+    );
+    Ok(toolkit::types::Frame::from_image(
+        image::DynamicImage::from_decoder(decoder)?.into_rgba8(),
+    ))
+}
+
+fn make_scrub(editor: &Editor, wake: rune::Waker) -> anyhow::Result<Option<ScrubSession>> {
+    if editor.project.duration() == 0 {
+        return Ok(None);
+    }
+    let scrub = ScrubSession::new(editor.project.clone(), (1280, 720))?;
+    scrub.set_waker(move || wake());
+    scrub.request_exact(0);
+    Ok(Some(scrub))
 }
 
 use crate::recordings::image_recovery_path;
@@ -807,8 +994,14 @@ pub fn view(s: &AppState) -> El {
     }
     let e = &s.editor;
     let saved = e.save_revision == e.saved_revision;
+    let has_timeline = e
+        .editor
+        .as_ref()
+        .is_some_and(|editor| editor.project.duration() > 0);
     let title = e
         .path
+        .as_ref()
+        .or(e.requested_path.as_ref())
         .as_deref()
         .map(|p| ui::clip_title(s, p))
         .unwrap_or_else(|| "Editor".into());
@@ -836,7 +1029,13 @@ pub fn view(s: &AppState) -> El {
                 .min_w(0.0),
         );
     if e.editor.is_some() {
-        bar = bar.child(theme::small(if saved { "Saved" } else { "Saving…" }));
+        bar = bar.child(theme::small(if e.save_failed {
+            "Save failed"
+        } else if saved {
+            "Saved"
+        } else {
+            "Saving…"
+        }));
     }
     bar = bar.child(theme::spacer());
     if e.editor.is_some() {
@@ -852,9 +1051,20 @@ pub fn view(s: &AppState) -> El {
                     .build(),
             );
     }
-    if e.export.is_some() {
-        bar = bar.child(theme::small("Exporting…")).child(
+    if let Some((progress, _)) = &e.export {
+        let cancelling = progress.cancel.load(Ordering::Acquire);
+        let status = if cancelling {
+            "Cancelling export…".into()
+        } else if progress.suppressing_audio.load(Ordering::Relaxed) {
+            "Processing audio…".into()
+        } else if e.export_microseconds > 0 {
+            format!("Exported {}", clock(e.export_microseconds as f64 / 1e6))
+        } else {
+            "Preparing export…".into()
+        };
+        bar = bar.child(theme::small(status).role("status")).child(
             Btn::new("cancel-export", "Cancel export")
+                .disabled(cancelling)
                 .on(|s, _| {
                     if let Some((p, _)) = &s.editor.export {
                         p.cancel.store(true, Ordering::Release);
@@ -878,16 +1088,20 @@ pub fn view(s: &AppState) -> El {
         bar = bar.child(
             Btn::new("editor-export", "Export")
                 .primary()
-                .disabled(e.editor.is_none())
-                .on(|_, tx| {
+                .disabled(!has_timeline)
+                .on(|s, tx| {
+                    let requested_path = s.editor.path.clone();
+                    let consent = crate::rune_cloud::capture_consent(s);
                     tx.save_file(
                         rune::FileDialogOptions {
                             file_name: Some("clip.mp4".into()),
                             ..Default::default()
                         }
                         .filter("MP4", &["mp4"]),
-                        |s: &mut AppState, result, _| match result {
-                            Ok(Some(path)) => s.editor.export(path, s.wake.clone()),
+                        move |s: &mut AppState, result, _| match result {
+                            Ok(Some(path)) if s.editor.path == requested_path => {
+                                s.editor.export(path, s.wake.clone(), consent)
+                            }
                             Err(e) => s.notice = e.to_string(),
                             _ => {}
                         },
@@ -906,27 +1120,50 @@ pub fn view(s: &AppState) -> El {
         .clip_rounded(8.0)
         .fill(color(0x000000))
         .native_surface(&e.surface, SurfaceFit::Fit);
-    if e.editor.is_none() {
-        preview = preview.center().child(
-            col()
-                .gap(10.0)
-                .items_center()
-                .child(theme::glyph(&icons::FILM, 28.0, c(theme::T3)))
-                .child(theme::small(if e.loading.is_some() {
-                    "Opening…"
-                } else {
-                    "Open a recording or image from your Library."
-                }))
-                .child(
-                    Btn::new("editor-open", "Open file…")
-                        .hint("Ctrl O")
-                        .on(|s, tx| s.browse(tx))
-                        .build(),
-                ),
-        );
+    if !has_timeline {
+        let mut recovery = col()
+            .gap(10.0)
+            .items_center()
+            .child(theme::glyph(&icons::FILM, 28.0, c(theme::T3)))
+            .child(theme::small(if e.loading.is_some() {
+                "Opening…"
+            } else if e.open_failed {
+                "Unable to open the saved edit or media."
+            } else if e.editor.is_some() {
+                "The timeline is empty. Undo the deletion or restore the original media."
+            } else {
+                "Open a recording or image from your Library."
+            }))
+            .child(
+                Btn::new("editor-open", "Open file…")
+                    .hint("Ctrl O")
+                    .on(|s, tx| s.browse(tx))
+                    .build(),
+            );
+        if let Some(path) = e.requested_path.as_ref().filter(|_| e.open_failed) {
+            let path = path.clone();
+            recovery = recovery.child(
+                Btn::new("editor-retry-open", "Retry open")
+                    .on(move |s, _| s.editor.open(path.clone(), s.wake.clone()))
+                    .build(),
+            );
+        }
+        if let Some(path) = e.requested_path.as_ref().filter(|_| e.open_failed).or(e
+            .path
+            .as_ref()
+            .filter(|_| e.editor.is_some() && !has_timeline))
+        {
+            let path = path.clone();
+            recovery = recovery.child(
+                Btn::new("editor-open-original", "Back up edits and open original")
+                    .on(move |s, _| s.editor.open_with(path.clone(), s.wake.clone(), true))
+                    .build(),
+            );
+        }
+        preview = preview.center().child(recovery);
     }
     main = main.child(preview);
-    if let Some(editor) = &e.editor {
+    if let Some(editor) = e.editor.as_ref().filter(|_| has_timeline) {
         let project = &editor.project;
         let duration = project.duration().max(1);
         let position = e.position;
@@ -1251,18 +1488,71 @@ pub fn view(s: &AppState) -> El {
         }
         main = main.child(actions);
     }
-    if !e.message.is_empty() || !saved {
+    if !e.message.is_empty() || !saved || e.save_failed {
         let mut line = row()
             .w_full()
             .gap(10.0)
             .center_y()
-            .child(theme::small(e.message.clone()).grow(1.0).min_w(0.0));
-        if !saved {
+            .child(theme::small(e.message.clone()).wrap().grow(1.0).min_w(0.0));
+        if e.save_failed {
             line = line.child(
                 Btn::new("retry-save", "Retry save")
-                    .on(|s, _| s.editor.changed())
+                    .on(|s, _| s.editor.retry_save())
                     .build(),
             );
+            if !saved {
+                line = line.child(
+                    Btn::new("backup-edits", "Save edits elsewhere…")
+                        .on(|s, tx| {
+                            let Some(editor) = &s.editor.editor else {
+                                return;
+                            };
+                            let project = editor.project.clone();
+                            let session = s.editor.session_revision;
+                            let revision = s.editor.save_revision;
+                            tx.save_file(
+                                rune::FileDialogOptions::default()
+                                    .filter("Editable clip project", &["json"]),
+                                move |s: &mut AppState, result, _| match result {
+                                    Ok(Some(path)) => s.job(move || {
+                                        project.validate().map_err(|error| error.to_string())?;
+                                        let contents = serde_json::to_vec_pretty(&project)
+                                            .map_err(|error| error.to_string())?;
+                                        toolkit::utilities::save_new(&path, &contents)
+                                            .map_err(|error| error.to_string())?;
+                                        Ok(ui::JobResult::EditBackup(path, session, revision))
+                                    }),
+                                    Err(error) => {
+                                        s.notify(ui::NoticeKind::Error, error.to_string())
+                                    }
+                                    _ => {}
+                                },
+                            );
+                        })
+                        .build(),
+                );
+                line = line.child(
+                    Btn::new(
+                        "discard-edits",
+                        if e.confirm_discard {
+                            "Confirm discard and close"
+                        } else {
+                            "Discard unsaved edits…"
+                        },
+                    )
+                    .on(|s, _| {
+                        if s.editor.confirm_discard {
+                            s.editor.saved_revision = s.editor.save_revision;
+                            if s.editor.close() {
+                                s.go(ui::Page::Library);
+                            }
+                        } else {
+                            s.editor.confirm_discard = true;
+                        }
+                    })
+                    .build(),
+                );
+            }
         }
         main = main.child(line);
     }
@@ -1271,6 +1561,15 @@ pub fn view(s: &AppState) -> El {
 
 #[cfg(test)]
 mod rune_tests {
+    #[test]
+    fn empty_autosaved_timelines_open_without_a_decoder() {
+        let directory = tempfile::tempdir().unwrap();
+        let sidecar = directory.path().join("empty.json");
+        Project::default().save(&sidecar).unwrap();
+        let editor = Editor::new(Project::load(&sidecar).unwrap());
+        assert_eq!(editor.project.duration(), 0);
+        assert!(make_scrub(&editor, Arc::new(|| {})).unwrap().is_none());
+    }
     use super::*;
     fn editor() -> State {
         let mut model = Editor::default();

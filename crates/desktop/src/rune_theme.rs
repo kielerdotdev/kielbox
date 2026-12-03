@@ -551,13 +551,14 @@ pub fn field_shell(lead: Option<El>, input: El) -> El {
 
 /// A settings line: title (and description) left, control right, hairline below.
 pub fn setting(title: &str, description: Option<&str>, control: El, last: bool) -> El {
-    let mut copy = col().grow(1.0).min_w(0.0).child(t1(title));
+    let mut copy = col().grow(1.0).min_w(170.0).child(t1(title).wrap());
     if let Some(d) = description {
-        copy = copy.child(small(d));
+        copy = copy.child(small(d).wrap().wrap_anywhere());
     }
     let line = row()
         .w_full()
         .gap(16.0)
+        .flex_wrap()
         .py(12.0)
         .center_y()
         .child(copy)

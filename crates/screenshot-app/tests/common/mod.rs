@@ -299,7 +299,12 @@ impl TestEnv {
 
     /// A client for the daemon.
     pub fn client(&self) -> Client {
-        Client::at(&self.ipc_location(), "ssx").expect("client").with_config(ClientConfig {
+        Client::at(
+            &self.ipc_location(),
+            &workflows::settings::Paths::rooted_at(&self.cfg).instance_id(),
+        )
+        .expect("client")
+        .with_config(ClientConfig {
             connect_timeout: Duration::from_secs(3),
             request_timeout: Duration::from_secs(120),
             ..ClientConfig::default()

@@ -93,8 +93,10 @@ pub enum PipelineEvent {
     Started(PreviewSurface),
     Stats(PipelineStats),
     Finished(PipelineStats),
+    RecordingSaved(PathBuf),
     Error(String),
     ReplaySaved(PathBuf),
+    ReplayFailed(PathBuf, String),
     ReplayPending(ReplaySave),
     Notice(String),
 }

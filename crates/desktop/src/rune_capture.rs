@@ -18,6 +18,15 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use windows_capture::pipeline::{self, PipelineEvent, RecorderCommand};
+type Finalized = (PathBuf, Option<CaptureConsent>);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum NativeMode {
+    #[default]
+    Replay,
+    Recording,
+}
+
 #[derive(Default)]
 pub struct State {
     worker: Option<JoinHandle<()>>,
@@ -27,11 +36,14 @@ pub struct State {
     pub stats: media_core::PipelineStats,
     pub active: bool,
     pub stopping: bool,
-    recording: bool,
+    mode: NativeMode,
+    recording_consent: Option<CaptureConsent>,
+    replay_consent: std::collections::BTreeMap<PathBuf, CaptureConsent>,
     surface: rune::NativeSurface,
     bridge: Option<crate::rune_gpu::Bridge>,
     preview_error: Option<String>,
     quick: Option<quick_recording::Worker>,
+    quick_consent: Option<CaptureConsent>,
     quick_state: QuickState,
     quick_stats: recording_tools::stats::StatsSnapshot,
     quick_warnings: Vec<String>,
@@ -45,7 +57,7 @@ pub struct State {
         >,
     >,
     audio_choices: Vec<windows_capture::audio_endpoint::AudioEndpoint>,
-    pending: Vec<pipeline::ReplaySave>,
+    pending: Vec<(pipeline::ReplaySave, Option<CaptureConsent>)>,
     fixture: bool,
 }
 fn unique(folder: &std::path::Path, prefix: &str, extension: &str) -> PathBuf {
@@ -85,15 +97,24 @@ impl State {
             Err(error) => self.preview_error = Some(format!("{error:#}")),
         }
     }
-    #[tracing::instrument(skip_all, name = "capture.toggle", fields(recording = recording, fps = prefs.fps, height = prefs.height, bitrate = prefs.bitrate))]
+    #[tracing::instrument(skip_all, name = "capture.toggle", fields(mode = ?mode, fps = prefs.fps, height = prefs.height, bitrate = prefs.bitrate))]
     pub fn toggle(
         &mut self,
-        recording: bool,
+        mode: NativeMode,
         prefs: &Preferences,
         wake: rune::Waker,
         notice: &mut String,
+        consent: Option<CaptureConsent>,
     ) {
         if self.active {
+            if self.mode != mode {
+                *notice = match self.mode {
+                    NativeMode::Recording => "Stop recording before turning on instant replay.",
+                    NativeMode::Replay => "Turn off instant replay before starting a recording.",
+                }
+                .into();
+                return;
+            }
             self.stop.store(true, Ordering::Release);
             self.stopping = true;
             return;
@@ -135,7 +156,7 @@ impl State {
             preview: true,
             replay_seconds: prefs.replay_seconds,
             audio,
-            record_to_disk: recording,
+            record_to_disk: mode == NativeMode::Recording,
             suppress_microphone: prefs.clean_microphone && prefs.microphone,
             ..Default::default()
         };
@@ -170,7 +191,8 @@ impl State {
                 self.stop = stop;
                 self.active = true;
                 self.stopping = false;
-                self.recording = recording;
+                self.mode = mode;
+                self.recording_consent = consent.filter(|_| mode == NativeMode::Recording);
                 self.stats = Default::default();
                 self.preview_error = None;
                 *notice = "Starting capture…".into();
@@ -178,24 +200,48 @@ impl State {
             Err(e) => *notice = e.to_string(),
         }
     }
-    #[tracing::instrument(skip_all, name = "desktop.save_replay") ]
-    pub fn save_replay(&mut self, prefs: &Preferences, notice: &mut String) {
-        if !self.active || self.stopping {
-            *notice = "Start instant replay before saving a clip.".into();
+    pub fn can_save_replay(&self) -> bool {
+        self.active && !self.stopping && self.stats.encoded > 0
+    }
+    #[tracing::instrument(skip_all, name = "desktop.save_replay")]
+    pub fn save_replay(
+        &mut self,
+        prefs: &Preferences,
+        notice: &mut String,
+        consent: Option<CaptureConsent>,
+    ) {
+        if !self.can_save_replay() {
+            *notice = if self.active {
+                "Wait for the first capture frames before saving a replay."
+            } else {
+                "Start instant replay before saving a clip."
+            }
+            .into();
             return;
         }
+        let path = unique(&prefs.folder, "replay", "mkv");
         let command = RecorderCommand::SaveReplay {
-            path: unique(&prefs.folder, "replay", "mkv"),
+            path: path.clone(),
             seconds: prefs.replay_seconds,
             suppress_microphone: prefs.microphone && prefs.clean_microphone,
         };
         match self.commands.as_ref().map(|tx| tx.try_send(command)) {
-            Some(Ok(())) => *notice = "Saving replay…".into(),
+            Some(Ok(())) => {
+                if let Some(consent) = consent {
+                    self.replay_consent.insert(path, consent);
+                }
+                *notice = "Saving replay…".into();
+            }
             _ => *notice = "Replay is busy. Try again after the current save finishes.".into(),
         }
     }
-    #[tracing::instrument(skip_all, name = "desktop.quick") ]
-    pub fn quick(&mut self, prefs: &Preferences, notice: &mut String) {
+    #[tracing::instrument(skip_all, name = "desktop.quick")]
+    pub fn quick(
+        &mut self,
+        prefs: &Preferences,
+        notice: &mut String,
+        consent: Option<CaptureConsent>,
+    ) {
         if let Some(worker) = &self.quick {
             worker.stop();
             self.quick_state = QuickState::Finishing;
@@ -213,6 +259,7 @@ impl State {
         match quick_recording::Worker::start(options) {
             Ok(w) => {
                 self.quick = Some(w);
+                self.quick_consent = consent;
                 self.quick_state = QuickState::Starting;
                 self.quick_stats = Default::default();
                 self.quick_warnings.clear();
@@ -269,12 +316,16 @@ impl State {
         crate::tray::TrayState {
             active: self.active,
             stopping: self.stopping,
-            recording: self.recording,
+            native_mode: self.mode,
             replay_ready: self.stats.encoded > 0,
             replay_seconds: self.stats.replay_seconds as u64,
         }
     }
-    pub fn poll(&mut self, notices: &mut Vec<(ui::NoticeKind, String)>) -> bool {
+    pub fn poll(
+        &mut self,
+        notices: &mut Vec<(ui::NoticeKind, String)>,
+        finalized: &mut Vec<Finalized>,
+    ) -> bool {
         let mut changed = false;
         if let Some(result) = self
             .source_events
@@ -341,11 +392,24 @@ impl State {
                 }
                 PipelineEvent::Stats(stats) => self.stats = stats,
                 PipelineEvent::Finished(stats) => {
+                    let empty = stats.encoded == 0;
                     self.stats = stats;
                     self.active = false;
                     self.stopping = false;
                     self.bridge = None;
-                    notices.push((ui::NoticeKind::Success, "Recording finished.".into()));
+                    notices.push((
+                        ui::NoticeKind::Success,
+                        if empty {
+                            "Capture cancelled before the first frame."
+                        } else {
+                            "Capture finished."
+                        }
+                        .into(),
+                    ));
+                }
+                PipelineEvent::RecordingSaved(path) => {
+                    notices.push((ui::NoticeKind::Success, format!("Saved {}", path.display())));
+                    finalized.push((path, self.recording_consent.take()));
                 }
                 PipelineEvent::Error(e) => {
                     self.active = false;
@@ -355,9 +419,18 @@ impl State {
                 }
                 PipelineEvent::Notice(v) => notices.push((ui::NoticeKind::Error, v)),
                 PipelineEvent::ReplaySaved(path) => {
-                    notices.push((ui::NoticeKind::Success, format!("Saved {}", path.display())))
+                    notices.push((ui::NoticeKind::Success, format!("Saved {}", path.display())));
+                    let consent = self.replay_consent.remove(&path);
+                    finalized.push((path, consent));
                 }
-                PipelineEvent::ReplayPending(job) => self.pending.push(job),
+                PipelineEvent::ReplayFailed(path, error) => {
+                    self.replay_consent.remove(&path);
+                    notices.push((ui::NoticeKind::Error, error));
+                }
+                PipelineEvent::ReplayPending(job) => {
+                    let consent = self.replay_consent.remove(job.path());
+                    self.pending.push((job, consent));
+                }
             }
         }
         if native_retired {
@@ -369,6 +442,8 @@ impl State {
             self.events = None;
             self.commands = None;
             self.bridge = None;
+            self.recording_consent = None;
+            self.replay_consent.clear();
             changed = true;
         }
         if let Some(bridge) = &mut self.bridge {
@@ -382,10 +457,14 @@ impl State {
         }
         let mut i = 0;
         while i < self.pending.len() {
-            if self.pending[i].is_finished() {
-                let job = self.pending.swap_remove(i);
+            if self.pending[i].0.is_finished() {
+                let (job, consent) = self.pending.swap_remove(i);
                 notices.push(match job.complete() {
-                    Ok(path) => (ui::NoticeKind::Success, format!("Saved {}", path.display())),
+                    Ok(path) => {
+                        let message = format!("Saved {}", path.display());
+                        finalized.push((path, consent));
+                        (ui::NoticeKind::Success, message)
+                    }
                     Err(e) => (ui::NoticeKind::Error, format!("Replay failed: {e:#}")),
                 });
                 changed = true;
@@ -419,6 +498,7 @@ impl State {
                         },
                         format!("Saved {} {}", path.display(), warnings.join("; ")),
                     ));
+                    finalized.push((path, self.quick_consent.take()));
                     self.quick_state = QuickState::Idle;
                     terminal = true;
                 }
@@ -446,6 +526,7 @@ impl State {
                 ));
             }
             self.quick = None;
+            self.quick_consent = None;
             changed = true;
         }
         changed
@@ -458,7 +539,7 @@ impl Drop for State {
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
-        for job in &self.pending {
+        for (job, _) in &self.pending {
             job.cancel();
         }
     }
@@ -473,10 +554,14 @@ impl State {
                 ui::Status::Recording,
                 ui::clock(self.quick_stats.recorded.as_secs_f64()),
             )
-        } else if self.active && self.recording {
+        } else if self.active && self.stats.encoded == 0 {
+            (ui::Status::Starting, "Waiting for first frame".into())
+        } else if self.active && self.mode == NativeMode::Recording {
             (ui::Status::Recording, ui::clock(self.stats.elapsed_seconds))
-        } else if matches!(self.quick_state, QuickState::Starting | QuickState::Paused) {
-            (ui::Status::Ready, self.quick_state.label().into())
+        } else if self.quick_state == QuickState::Starting {
+            (ui::Status::Starting, self.quick_state.label().into())
+        } else if self.quick_state == QuickState::Paused {
+            (ui::Status::Paused, self.quick_state.label().into())
         } else if self.active {
             (ui::Status::Ready, ui::clock(self.stats.replay_seconds))
         } else {
@@ -490,7 +575,8 @@ pub fn view(s: &AppState) -> rune::El {
     let p = &s.preferences;
     let keys = &p.hotkeys;
     let (status, _) = c.status();
-    let recording = c.active && c.recording;
+    let recording = c.active && c.mode == NativeMode::Recording;
+    let starting = c.active && c.stats.encoded == 0;
     let display = p
         .display
         .as_ref()
@@ -512,7 +598,9 @@ pub fn view(s: &AppState) -> rune::El {
                     theme::c(if recording { theme::REC } else { theme::ACCENT }),
                 ))
                 .child(
-                    rune::text(if recording {
+                    rune::text(if starting {
+                        "Starting…".into()
+                    } else if recording {
                         format!("REC {}", ui::clock(c.stats.elapsed_seconds))
                     } else {
                         "Live".into()
@@ -713,7 +801,7 @@ pub fn view(s: &AppState) -> rune::El {
         )));
     }
     // Right: replay, recording and screenshots, one section each.
-    let replay_on = c.active && !c.recording;
+    let replay_on = c.active && c.mode == NativeMode::Replay;
     let mut replay = rune::col().w_full().gap(14.0).child(
         row()
             .w_full()
@@ -722,8 +810,7 @@ pub fn view(s: &AppState) -> rune::El {
             .child(theme::h2("Instant replay").grow(1.0))
             .child(
                 theme::switch("toggle-replay", "Instant replay", replay_on, |s, _| {
-                    s.capture
-                        .toggle(false, &s.preferences, s.wake.clone(), &mut s.notice)
+                    s.toggle_capture(NativeMode::Replay)
                 })
                 .disabled(recording || c.stopping),
             ),
@@ -735,8 +822,8 @@ pub fn view(s: &AppState) -> rune::El {
                     .h(40.0)
                     .wide()
                     .hint(ui::keys(&keys[1]))
-                    .disabled(c.stopping)
-                    .on(|s, _| s.capture.save_replay(&s.preferences, &mut s.notice))
+                    .disabled(!c.can_save_replay())
+                    .on(|s, _| s.save_replay())
                     .build(),
             )
             .child(theme::small("Saves a separate clip. Recording continues."));
@@ -757,9 +844,15 @@ pub fn view(s: &AppState) -> rune::El {
                             .color(theme::c(if replay_on { theme::T1 } else { theme::T3 })),
                         )
                         .child(
-                            theme::t1(if replay_on { "ready to save" } else { "off" })
-                                .color(theme::c(theme::T2))
-                                .pb(4.0),
+                            theme::t1(if c.can_save_replay() {
+                                "ready to save"
+                            } else if replay_on {
+                                "waiting for first frame"
+                            } else {
+                                "off"
+                            })
+                            .color(theme::c(theme::T2))
+                            .pb(4.0),
                         ),
                 )
                 .child(
@@ -768,15 +861,22 @@ pub fn view(s: &AppState) -> rune::El {
                         .h(44.0)
                         .wide()
                         .hint(ui::keys(&keys[1]))
-                        .disabled(!replay_on || c.stopping)
-                        .on(|s, _| s.capture.save_replay(&s.preferences, &mut s.notice))
+                        .disabled(!c.can_save_replay())
+                        .on(|s, _| s.save_replay())
                         .build(),
                 );
     }
     let mut record = rune::col().w_full().gap(12.0);
     if recording {
         record = record
-            .child(theme::h2("Recording").color(theme::c(theme::REC_T)))
+            .child(
+                theme::h2(if starting {
+                    "Starting recording…"
+                } else {
+                    "Recording"
+                })
+                .color(theme::c(theme::REC_T)),
+            )
             .child(
                 row()
                     .gap(12.0)
@@ -789,23 +889,27 @@ pub fn view(s: &AppState) -> rune::El {
                     ),
             )
             .child(
-                Btn::new("start-recording", "Stop recording")
-                    .rec()
-                    .h(44.0)
-                    .wide()
-                    .lead(
-                        rune::el()
-                            .size(10.0, 10.0)
-                            .radius(2.0)
-                            .fill(theme::c(theme::REC_T)),
-                    )
-                    .hint(ui::keys(&keys[2]))
-                    .disabled(c.stopping)
-                    .on(|s, _| {
-                        s.capture
-                            .toggle(true, &s.preferences, s.wake.clone(), &mut s.notice)
-                    })
-                    .build(),
+                Btn::new(
+                    "start-recording",
+                    if starting {
+                        "Cancel starting recording"
+                    } else {
+                        "Stop recording"
+                    },
+                )
+                .rec()
+                .h(44.0)
+                .wide()
+                .lead(
+                    rune::el()
+                        .size(10.0, 10.0)
+                        .radius(2.0)
+                        .fill(theme::c(theme::REC_T)),
+                )
+                .hint(ui::keys(&keys[2]))
+                .disabled(c.stopping)
+                .on(|s, _| s.toggle_capture(NativeMode::Recording))
+                .build(),
             )
             .child(theme::small(format!(
                 "{:.0} MB · {}",
@@ -822,10 +926,7 @@ pub fn view(s: &AppState) -> rune::El {
                     .lead(theme::dot(9.0, theme::c(theme::REC)))
                     .hint(ui::keys(&keys[2]))
                     .disabled(c.active)
-                    .on(|s, _| {
-                        s.capture
-                            .toggle(true, &s.preferences, s.wake.clone(), &mut s.notice)
-                    })
+                    .on(|s, _| s.toggle_capture(NativeMode::Recording))
                     .build(),
             )
             .child(theme::small(if c.active {
@@ -838,7 +939,13 @@ pub fn view(s: &AppState) -> rune::El {
         Btn::new(key, title)
             .icon(i)
             .wide()
-            .on(move |s, _| crate::rune_tools::screenshot(s, target))
+            .on(move |s, _| {
+                if target == CaptureTarget::Window {
+                    crate::rune_tools::choose_screenshot_window(s);
+                } else {
+                    crate::rune_tools::screenshot(s, target);
+                }
+            })
             .build()
     };
     use toolkit::core::workflow::CaptureTarget;
@@ -899,7 +1006,7 @@ pub fn view(s: &AppState) -> rune::El {
                     .wide()
                     .hint(ui::keys(&keys[6]))
                     .disabled(c.quick_state == QuickState::Finishing)
-                    .on(|s, _| s.capture.quick(&s.preferences, &mut s.notice))
+                    .on(|s, _| s.toggle_screencast())
                     .build(),
                 )
                 .child(theme::switch(
@@ -944,6 +1051,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replay_hotkey_does_not_stop_a_recording_or_offer_unready_saves() {
+        let mut state = State {
+            active: true,
+            mode: NativeMode::Recording,
+            ..Default::default()
+        };
+        let mut notice = String::new();
+        assert!(!state.can_save_replay());
+        state.toggle(
+            NativeMode::Replay,
+            &Preferences::default(),
+            std::sync::Arc::new(|| {}),
+            &mut notice,
+            None,
+        );
+        assert!(notice.contains("Stop recording"));
+        assert!(!state.stop.load(Ordering::Acquire));
+        state.stats.encoded = 1;
+        assert!(state.can_save_replay());
+    }
+
+    #[test]
     fn poll_preserves_error_and_later_success_as_distinct_typed_outcomes() {
         let mut state = State::default();
         let (tx, rx) = mpsc::channel();
@@ -953,11 +1082,13 @@ mod tests {
             .unwrap();
         state.events = Some(rx);
         let mut notices = Vec::new();
-        assert!(state.poll(&mut notices));
+        let mut finalized = Vec::new();
+        assert!(state.poll(&mut notices, &mut finalized));
         assert_eq!(notices.len(), 2);
         assert!(matches!(notices[0].0, ui::NoticeKind::Error));
         assert_eq!(notices[0].1, "finalization failed");
         assert!(matches!(notices[1].0, ui::NoticeKind::Success));
+        assert_eq!(finalized[0].0, PathBuf::from("clip.mkv"));
     }
 
     #[test]
@@ -979,19 +1110,20 @@ mod tests {
     fn quick_lifecycle_does_not_claim_recording_while_starting_paused_or_saving() {
         let mut state = State::default();
         state.quick_state = QuickState::Starting;
-        assert!(matches!(state.status().0, ui::Status::Ready));
+        assert!(matches!(state.status().0, ui::Status::Starting));
         state.quick_state = QuickState::Recording;
         assert!(matches!(state.status().0, ui::Status::Recording));
         state.pause_quick();
         assert_eq!(state.quick_tray_state(), QuickState::Paused);
-        assert!(matches!(state.status().0, ui::Status::Ready));
+        assert!(matches!(state.status().0, ui::Status::Paused));
         state.pause_quick();
         assert_eq!(state.quick_tray_state(), QuickState::Recording);
         state.quick_state = QuickState::Finishing;
         assert!(matches!(state.status().0, ui::Status::Saving));
         state.quick_state = QuickState::Paused;
         state.active = true;
-        state.recording = true;
+        state.mode = NativeMode::Recording;
+        state.stats.encoded = 1;
         assert!(matches!(state.status().0, ui::Status::Recording));
     }
 }

@@ -91,6 +91,17 @@ fn selected(m: &SelectionModel) -> Rect {
 }
 
 #[test]
+fn keyboard_window_selection_works_without_a_mouse_event() {
+    let first = win("first", Rect::new(0, 0, 200, 200));
+    let second = win("second", Rect::new(200, 0, 200, 200));
+    let mut model = model_with(B, vec![], vec![first, second], opts(SelectMode::Window));
+    key(&mut model, Key::Tab);
+    key(&mut model, Key::Tab);
+    key(&mut model, Key::Enter);
+    assert_eq!(model.finished(), Some(&Finish::Window(1)));
+}
+
+#[test]
 fn drag_creates_exact_rect_and_enter_confirms() {
     let mut m = model(SelectMode::Rect);
     drag(&mut m, (100, 100), (300, 250));

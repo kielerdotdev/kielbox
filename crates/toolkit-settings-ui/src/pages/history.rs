@@ -15,13 +15,9 @@ use std::{
 
 use egui::{Color32, ColorImage, RichText, TextureHandle, TextureOptions, Ui, vec2};
 use workflows::{
-    history::{Entry, EntryKind, History, Orphan, UploadInfo, now_ms},
+    history::{Entry, EntryKind, History, UploadInfo, now_ms},
     settings::DestinationType,
-    workflow::{CancelToken, UploadOutcome},
-};
-use image_editor_ui::{
-    icons::{self, Icon, IconColors},
-    ui::{theme, widgets::input_style},
+    workflow::CancelToken,
 };
 
 use super::{Cx, shared::destination_picker};
@@ -73,8 +69,6 @@ pub enum OpResult {
     Pruned(usize),
     /// Missing-file entries were removed.
     MissingRemoved(usize),
-    /// An upload record was updated after a re-upload.
-    Reuploaded(String),
     /// It failed.
     Failed(String),
 }
@@ -86,7 +80,8 @@ pub struct Reupload {
     pub id: i64,
     /// The destination chosen (`None`: the default for its type).
     pub destination: Option<String>,
-    slot: Slot<Result<(UploadOutcome, String), String>>,
+    slot: Slot<Result<String, String>>,
+    entry: Option<Entry>,
     progress: super::uploaders::SharedProgress,
     cancel: Option<CancelToken>,
     /// Why the last attempt failed.
@@ -118,11 +113,11 @@ pub struct State {
     db: Option<Arc<History>>,
     loader: Option<Loader>,
     thumbs: Cache<TextureHandle>,
-    load: Slot<Result<(HistoryFilter, HistoryPage), String>>,
+    load: Slot<Result<(HistoryFilter, HistoryPage, HashSet<i64>), String>>,
     requested: Option<HistoryFilter>,
     loaded_for: Option<HistoryFilter>,
     orphans: HashSet<i64>,
-    orphan_slot: Slot<Result<Vec<Orphan>, String>>,
+    open: Slot<Result<Arc<History>, String>>,
     op: Slot<OpResult>,
     next_refresh: Option<Instant>,
     entered: bool,
@@ -159,7 +154,7 @@ impl Default for State {
             requested: None,
             loaded_for: None,
             orphans: HashSet::new(),
-            orphan_slot: Slot::default(),
+            open: Slot::default(),
             op: Slot::default(),
             next_refresh: None,
             entered: false,
@@ -171,7 +166,7 @@ impl State {
     /// Whether background work is running.
     pub fn busy(&self) -> bool {
         self.load.running()
-            || self.orphan_slot.running()
+            || self.open.running()
             || self.op.running()
             || self.reupload.as_ref().is_some_and(|r| r.slot.running())
             || self.loader.as_ref().is_some_and(|l| l.pending() > 0)
@@ -190,6 +185,9 @@ impl State {
         self.loader = None;
         self.thumbs.clear();
         self.page = None;
+        self.open = Slot::default();
+        self.load = Slot::default();
+        self.orphans.clear();
         self.refresh();
         self.entered = false;
     }
@@ -216,24 +214,33 @@ impl State {
 }
 
 fn open_db(st: &mut State, cx: &Cx<'_>) {
-    if st.db.is_some() || st.error.is_some() {
+    if st.db.is_some() || st.error.is_some() || st.open.running() {
         return;
     }
-    match cx.host.history.open() {
-        Ok(db) => {
-            let w = cx.wake.clone();
-            st.loader = Some(Loader::new(db.clone(), 2, move || w()));
-            st.db = Some(db);
-        }
-        Err(e) => st.error = Some(e),
-    }
+    let history = cx.host.history.clone();
+    st.open.start(cx.wake, move || history.open());
 }
 
 fn poll(st: &mut State, cx: &mut Cx<'_>, ctx: &egui::Context) {
     let t = ctx.input(|i| i.time);
+    if let Some(result) = st.open.poll() {
+        match result {
+            Ok(db) => {
+                let w = cx.wake.clone();
+                st.loader = Some(Loader::new(db.clone(), 2, move || w()));
+                st.db = Some(db);
+            }
+            Err(error) => st.error = Some(error),
+        }
+    }
+    if let Some(error) = st.open.take_failure() {
+        st.error = Some(error.to_string());
+    }
     if let Some(r) = st.load.poll() {
+        st.requested = None;
         match r {
-            Ok((filter, page)) => {
+            Ok((filter, page, orphans)) if filter == st.filter => {
+                st.orphans = orphans;
                 st.error = None;
                 st.uploaders.extend(page.uploaders.iter().cloned());
                 // The list shrank below the current page: go to the last one (which reloads).
@@ -246,11 +253,13 @@ fn poll(st: &mut State, cx: &mut Cx<'_>, ctx: &egui::Context) {
                     st.selected = None;
                 }
             }
+            Ok(_) => {}
             Err(e) => st.error = Some(e),
         }
     }
-    if let Some(Ok(list)) = st.orphan_slot.poll() {
-        st.orphans = list.into_iter().map(|o| o.id).collect();
+    if let Some(error) = st.load.take_failure() {
+        st.requested = None;
+        st.error = Some(error.to_string());
     }
     if let Some(r) = st.op.poll() {
         match r {
@@ -271,10 +280,12 @@ fn poll(st: &mut State, cx: &mut Cx<'_>, ctx: &egui::Context) {
                 t,
                 format!("Removed {n} entr{} whose file is gone", if n == 1 { "y" } else { "ies" }),
             ),
-            OpResult::Reuploaded(url) => cx.toasts.success(t, format!("Uploaded again: {url}")),
             OpResult::Failed(e) => cx.toasts.error(t, e),
         }
         st.refresh();
+    }
+    if let Some(error) = st.op.take_failure() {
+        cx.toasts.error(t, error.to_string());
     }
     if let Some(l) = &mut st.loader {
         for r in l.drain() {
@@ -318,13 +329,18 @@ fn start_load(st: &mut State, cx: &Cx<'_>) {
     st.next_refresh = Some(Instant::now() + Duration::from_secs(10));
     st.requested = Some(want.clone());
     let now = cx.now;
-    let d2 = db.clone();
     st.load.start(cx.wake, move || {
-        load_page(&db, &want, now).map(|p| (want.clone(), p)).map_err(|e| e.to_string())
+        let page = load_page(&db, &want, now).map_err(|e| e.to_string())?;
+        let missing = page
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                let path = entry.local_path.as_ref()?;
+                matches!(path.try_exists(), Ok(false)).then_some(entry.id)
+            })
+            .collect();
+        Ok((want, page, missing))
     });
-    if !st.orphan_slot.running() {
-        st.orphan_slot.start(cx.wake, move || d2.find_orphans().map_err(|e| e.to_string()));
-    }
 }
 
 /// Draws the page.
@@ -334,9 +350,11 @@ pub fn ui(ui: &mut Ui, st: &mut State, cx: &mut Cx<'_>) {
         st.entered = true;
         st.refresh();
     }
-    open_db(st, cx);
     poll(st, cx, &ctx);
-    start_load(st, cx);
+    open_db(st, cx);
+    if st.error.is_none() {
+        start_load(st, cx);
+    }
     if let Some(next) = st.next_refresh {
         ctx.request_repaint_after(
             next.saturating_duration_since(Instant::now()).max(Duration::from_millis(200)),
@@ -363,6 +381,26 @@ pub fn ui(ui: &mut Ui, st: &mut State, cx: &mut Cx<'_>) {
     let footer_h = 34.0;
     let avail = ui.available_height() - footer_h;
     let total_w = ui.available_width();
+    if total_w < 670.0 {
+        egui::ScrollArea::vertical()
+            .id_salt("history-narrow")
+            .show(ui, |ui| {
+                if st.selected.is_some() {
+                    if ui_kit::button(ui, "Back to history").clicked() {
+                        st.selected = None;
+                    }
+                    detail(ui, st, cx);
+                } else {
+                    match st.view {
+                        View::Grid => grid(ui, st, cx),
+                        View::List => list(ui, st, cx),
+                    }
+                    paging(ui, st);
+                }
+            });
+        dialogs(&ctx, st, cx);
+        return;
+    }
     let detail_w = 330.0;
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 12.0;
@@ -487,13 +525,24 @@ fn toolbar(ui: &mut Ui, st: &mut State, cx: &mut Cx<'_>) {
             {
                 st.confirm = Some(Confirm::Prune);
             }
-            let n = st.orphan_count();
+            let fully_loaded = !st.filter.is_filtering()
+                && st
+                    .page
+                    .as_ref()
+                    .is_some_and(|page| page.total == page.entries.len());
+            let name = if fully_loaded {
+                format!("Remove {} with missing files...", st.orphan_count())
+            } else {
+                "Remove missing files...".to_owned()
+            };
+            let can_remove = !st.op.running() && (!fully_loaded || st.orphan_count() > 0);
             if ui_kit::button_if(
                 ui,
-                &format!("Remove {n} with missing files..."),
-                n > 0,
-                "Every entry's file still exists",
+                &name,
+                can_remove,
+                "No missing files or an operation is running",
             )
+            .on_hover_text("Check all history entries for files that are missing")
             .clicked()
             {
                 st.confirm = Some(Confirm::RemoveMissing);
@@ -934,7 +983,11 @@ fn detail(ui: &mut Ui, st: &mut State, cx: &mut Cx<'_>) {
             )
             .clicked()
             {
-                st.reupload = Some(Reupload { id: e.id, ..Reupload::default() });
+                st.reupload = Some(Reupload {
+                    id: e.id,
+                    entry: Some(e.clone()),
+                    ..Reupload::default()
+                });
             }
             if actions.has_deletion_url
                 && ui_kit::button(ui, "Open delete link")
@@ -978,9 +1031,16 @@ fn confirm_dialog(ctx: &egui::Context, st: &mut State, cx: &mut Cx<'_>) {
                 ui.label(RichText::new("Delete this history entry?").heading().strong());
                 ui.add_space(6.0);
                 ui.add(egui::Label::new("The entry is removed from the history. An uploaded copy stays online (use its delete link to remove it).").wrap());
-                if let Some(p) = entry.as_ref().and_then(|e| e.local_path.as_ref()).filter(|p| p.exists()) {
+                if let Some(e) = &entry
+                    && let Some(p) = &e.local_path
+                    && p.exists()
+                {
                     ui.add_space(8.0);
-                    ui_kit::switch(ui, "Also delete the file on disk", &mut st.delete_file);
+                    if e.sha256.is_none() {
+                        ui_kit::hint(ui, "The file has no recorded checksum. Use your file manager to remove it.");
+                    } else {
+                        ui_kit::switch(ui, "Also delete the file on disk", &mut st.delete_file);
+                    }
                     if st.delete_file {
                         ui.label(RichText::new(format!("{} will be deleted for good.", p.display())).size(12.0).color(ui_kit::WARN_TEXT));
                     }
@@ -1002,7 +1062,7 @@ fn confirm_dialog(ctx: &egui::Context, st: &mut State, cx: &mut Cx<'_>) {
             Confirm::RemoveMissing => {
                 ui.label(RichText::new("Remove entries whose file is gone?").heading().strong());
                 ui.add_space(6.0);
-                ui.add(egui::Label::new(format!("{} entries point to files that no longer exist. They are removed from the history; links stay valid on the servers.", st.orphan_count())).wrap());
+                ui.add(egui::Label::new("This checks all entries for missing files and removes their history records. The uploaded copies stay online.").wrap());
             }
         }
         ui.add_space(12.0);
@@ -1051,23 +1111,117 @@ fn confirm_dialog(ctx: &egui::Context, st: &mut State, cx: &mut Cx<'_>) {
     }
 }
 
-/// Deletes an entry and, if asked, its file. The entry is removed even when the file cannot
-/// be (the message says so).
+/// Deletes an entry, and optionally verifies and removes its file.
 pub fn delete_entry(db: &History, id: i64, file: Option<&Path>) -> OpResult {
-    let file_error = file.and_then(|p| match std::fs::remove_file(p) {
-        Ok(()) => None,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => Some(format!("{}: {e}", p.display())),
-    });
-    match db.delete(id) {
-        Ok(existed) => OpResult::Deleted { entries: usize::from(existed), file_error },
-        Err(e) => OpResult::Failed(e.to_string()),
+    let report = |count, file_error| OpResult::Deleted {
+        entries: usize::from(count),
+        file_error,
+    };
+    let Some(path) = file else {
+        return match db.delete(id) {
+            Ok(existed) => report(existed, None),
+            Err(error) => OpResult::Failed(error.to_string()),
+        };
+    };
+    let entry = match db.get(id) {
+        Ok(Some(entry)) if entry.local_path.as_deref() == Some(path) => entry,
+        Ok(_) => {
+            return OpResult::Failed("The history entry changed. Refresh and try again.".into());
+        }
+        Err(error) => return OpResult::Failed(error.to_string()),
+    };
+    let Some(hash) = entry.sha256 else {
+        return OpResult::Failed(
+            "This file has no recorded checksum. Remove it in your file manager.".into(),
+        );
+    };
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => return OpResult::Failed("The path is no longer an ordinary file.".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return match db.delete_if_local_matches(id, path, &hash) {
+                Ok(deleted) => report(deleted, None),
+                Err(error) => OpResult::Failed(error.to_string()),
+            };
+        }
+        Err(error) => return OpResult::Failed(error.to_string()),
+    };
+
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stage = match tempfile::Builder::new()
+        .prefix(".ssx-history-recovery-")
+        .tempdir_in(parent)
+    {
+        Ok(stage) => stage,
+        Err(error) => {
+            return OpResult::Failed(format!("Could not prepare to delete the file: {error}"));
+        }
+    };
+    // Retain the staging directory across unexpected termination. The source can be
+    // restored from this directory until the matching database delete commits.
+    let directory = stage.keep();
+    let staged = directory.join("capture");
+    if let Err(error) = std::fs::rename(path, &staged) {
+        let _ = std::fs::remove_dir(&directory);
+        return OpResult::Failed(format!("Could not stage {}: {error}", path.display()));
     }
+    let complete = (|| {
+        if !std::fs::symlink_metadata(&staged)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= 256 * 1024 * 1024)
+            || workflows::history::sha256_file(&staged).as_deref().ok() != Some(hash.as_str())
+        {
+            return Err("The file has changed since History recorded it.".to_owned());
+        }
+        match db.delete_if_local_matches(id, path, &hash) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("The history entry changed. Refresh and try again.".to_owned()),
+            Err(error) => Err(error.to_string()),
+        }
+    })();
+    if let Err(error) = complete {
+        // hard_link fails if a new file now occupies the original path. In that case
+        // leave the staged original recoverable instead of replacing its successor.
+        if std::fs::hard_link(&staged, path).is_err() {
+            return OpResult::Failed(format!(
+                "{error} Recover the file from {}.",
+                staged.display()
+            ));
+        }
+        let _ = std::fs::remove_file(&staged);
+        let _ = std::fs::remove_dir(&directory);
+        return OpResult::Failed(error);
+    }
+    let file_error = std::fs::remove_file(&staged)
+        .err()
+        .map(|error| format!("The file remains at {} ({error})", staged.display()));
+    let _ = std::fs::remove_dir(&directory);
+    report(true, file_error)
 }
 
 fn reupload_dialog(ctx: &egui::Context, st: &mut State, cx: &mut Cx<'_>) {
-    let Some(mut r) = st.reupload.take() else { return };
-    let Some(e) = st.entry(r.id).cloned() else { return };
+    let Some(mut r) = st.reupload.take() else {
+        return;
+    };
+    if let Some(res) = r.slot.poll() {
+        r.cancel = None;
+        match res {
+            Ok(url) => {
+                cx.toasts
+                    .success(cx.time(ctx), format!("Uploaded again: {url}"));
+                st.refresh();
+                return;
+            }
+            Err(error) => r.error = Some(error),
+        }
+    }
+    if let Some(error) = r.slot.take_failure() {
+        r.error = Some(error.to_string());
+        r.cancel = None;
+    }
+    let Some(e) = r.entry.clone() else { return };
     let ty = destination_for(e.kind);
     let ext = e
         .local_path
@@ -1143,45 +1297,33 @@ fn reupload_dialog(ctx: &egui::Context, st: &mut State, cx: &mut Cx<'_>) {
     if answer.is_none() && m.should_close() {
         answer = Some(Answer::Cancel);
     }
-    if let Some(res) = r.slot.poll() {
-        match res {
-            Ok((outcome, dest)) => {
-                if let Some(db) = st.db.clone() {
-                    let info = UploadInfo {
-                        url: Some(outcome.url.clone()),
-                        thumbnail_url: outcome.thumbnail_url.clone(),
-                        deletion_url: outcome.deletion_url.clone(),
-                        uploader: Some(dest),
-                    };
-                    let id = r.id;
-                    let url = outcome.url;
-                    st.op.start(cx.wake, move || match db.update_upload(id, &info) {
-                        Ok(_) => OpResult::Reuploaded(url),
-                        Err(e) => OpResult::Failed(e.to_string()),
-                    });
-                }
-                return;
-            }
-            Err(e) => r.error = Some(e),
-        }
-    }
     match answer {
         Some(Answer::Confirm) => {
-            if let (Some(dest), Some(path)) = (chosen, e.local_path.clone()) {
-                start_reupload(&mut r, cx, &dest, &path, ty);
+            if let (Some(dest), Some(path), Some(db)) =
+                (chosen, e.local_path.clone(), st.db.clone())
+            {
+                start_reupload(&mut r, cx, &dest, &path, ty, db);
             }
             st.reupload = Some(r);
         }
         Some(Answer::Cancel) => {
             if let Some(c) = &r.cancel {
                 c.cancel();
+                st.reupload = Some(r);
             }
         }
         None => st.reupload = Some(r),
     }
 }
 
-fn start_reupload(r: &mut Reupload, cx: &Cx<'_>, dest: &str, path: &Path, ty: DestinationType) {
+fn start_reupload(
+    r: &mut Reupload,
+    cx: &Cx<'_>,
+    dest: &str,
+    path: &Path,
+    ty: DestinationType,
+    db: Arc<History>,
+) {
     let cancel = CancelToken::new();
     let progress = Arc::new(Mutex::new(None));
     let job = TestJob {
@@ -1200,11 +1342,28 @@ fn start_reupload(r: &mut Reupload, cx: &Cx<'_>, dest: &str, path: &Path, ty: De
     r.error = None;
     r.cancel = Some(cancel);
     r.progress = progress;
+    let id = r.id;
     r.slot.start(cx.wake, move || {
-        up.upload_file(&job, &path, ty, &c, &|pr| {
+        let outcome = up.upload_file(&job, &path, ty, &c, &|pr| {
             *p.lock().unwrap_or_else(PoisonError::into_inner) = Some((pr.sent, pr.total));
-        })
-        .map(|o| (o, name))
+        })?;
+        let info = UploadInfo {
+            url: Some(outcome.url.clone()),
+            thumbnail_url: outcome.thumbnail_url,
+            deletion_url: outcome.deletion_url,
+            uploader: Some(name),
+        };
+        match db.update_upload(id, &info) {
+            Ok(true) => Ok(outcome.url),
+            Ok(false) => Err(format!(
+                "The history entry was removed. The upload is at {}",
+                outcome.url
+            )),
+            Err(error) => Err(format!(
+                "Could not update history ({error}). The upload is at {}",
+                outcome.url
+            )),
+        }
     });
 }
 
@@ -1222,6 +1381,7 @@ mod tests {
         let db = History::open_in_memory().unwrap();
         let mut e = NewEntry::new(EntryKind::Image);
         e.local_path = Some(file.clone());
+        e.sha256 = Some(workflows::history::sha256_hex(b"x"));
         let id = db.insert(&e).unwrap();
         assert_eq!(delete_entry(&db, id, None), OpResult::Deleted { entries: 1, file_error: None });
         assert!(file.exists(), "the file stays unless asked");
@@ -1244,7 +1404,25 @@ mod tests {
     }
 
     #[test]
-    fn an_undeletable_file_is_reported_but_the_entry_is_still_removed() {
+    fn history_deletion_cannot_unlink_a_replacement_with_the_same_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("capture.png");
+        std::fs::write(&file, b"new").unwrap();
+        let db = History::open_in_memory().unwrap();
+        let mut entry = NewEntry::new(EntryKind::Image);
+        entry.local_path = Some(file.clone());
+        entry.sha256 = Some(workflows::history::sha256_hex(b"old"));
+        let id = db.insert(&entry).unwrap();
+        assert!(matches!(
+            delete_entry(&db, id, Some(&file)),
+            OpResult::Failed(_)
+        ));
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert!(db.get(id).unwrap().is_some());
+    }
+
+    #[test]
+    fn an_undeletable_file_and_its_entry_are_preserved() {
         let dir = tempfile::tempdir().unwrap();
         let sub = dir.path().join("d");
         std::fs::create_dir(&sub).unwrap();
@@ -1252,12 +1430,11 @@ mod tests {
         let mut e = NewEntry::new(EntryKind::File);
         e.local_path = Some(sub.clone());
         let id = db.insert(&e).unwrap();
-        match delete_entry(&db, id, Some(&sub)) {
-            OpResult::Deleted { entries: 1, file_error: Some(msg) } => {
-                assert!(msg.contains('d'), "{msg}");
-            }
-            other => panic!("{other:?}"),
-        }
+        assert!(matches!(
+            delete_entry(&db, id, Some(&sub)),
+            OpResult::Failed(_)
+        ));
+        assert!(db.get(id).unwrap().is_some());
     }
 
     #[test]

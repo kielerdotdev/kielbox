@@ -1,3 +1,7 @@
+export function newObjectHeaders(contentType: string): Record<string, string> {
+  return { 'content-type': contentType, 'if-none-match': '*' }
+}
+
 export interface UploadSigner {
   presignPut(key: string, contentType: string, ttlSeconds: number): Promise<string>
   createMultipart(key: string, contentType: string): Promise<string> // uploadId

@@ -1,12 +1,11 @@
 import type { Kind } from '../lib/format'
 import { ToggleGroup } from './ui/toggle-group'
 
-export type Filter = 'all' | 'replay' | 'recording' | 'screenshot' | 'favorites'
+export type Filter = 'all' | Kind | 'favorites'
 
 export function filterOf(kind: Kind | undefined, favorite: boolean | undefined): Filter {
   if (favorite) return 'favorites'
-  if (kind === 'replay' || kind === 'recording' || kind === 'screenshot') return kind
-  return 'all'
+  return kind ?? 'all'
 }
 
 export function searchOf(filter: Filter): { kind?: Kind; favorite?: boolean } {
@@ -26,6 +25,8 @@ export function FilterChips({ value, onChange }: { value: Filter; onChange: (f: 
         { value: 'replay', label: 'Replays' },
         { value: 'recording', label: 'Recordings' },
         { value: 'screenshot', label: 'Screenshots' },
+        { value: 'clip', label: 'Clips' },
+        { value: 'other', label: 'Other' },
         { value: 'favorites', label: 'Favorites' },
       ]}
     />

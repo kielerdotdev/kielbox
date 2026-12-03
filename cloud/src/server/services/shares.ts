@@ -2,7 +2,8 @@ import type { Identity } from '../auth/access'
 import type { Services } from '../context'
 import * as shareDb from '../db/shares'
 import { HttpError } from '../errors'
-import { ULID_RE, decodeShareToken, newShareToken, sha256Hex, ulid } from '../ids'
+import { ULID_RE, decodeShareToken, newShareToken, sha256Hex, ulid } from '../../lib/ids'
+import type { CreateShareInput } from '../../lib/contracts'
 import { shareJson } from './format'
 import { requireReady } from './items'
 
@@ -12,24 +13,34 @@ export async function createShare(
   svc: Services,
   who: Identity,
   itemId: string,
-  input: { expires_in_seconds?: number | null; allow_download?: boolean },
+  input: CreateShareInput,
 ) {
-  await requireReady(svc, itemId)
   const now = svc.now()
   const ttl = input.expires_in_seconds === undefined ? DEFAULT_SHARE_TTL_SECONDS : input.expires_in_seconds
-  const token = newShareToken()
-  const id = ulid(now)
-  await shareDb.insertShare(svc.db, {
-    id,
+  const token = input.request_token ?? newShareToken()
+  const tokenBytes = decodeShareToken(token)
+  if (!tokenBytes) throw new HttpError('invalid_request', 'invalid share request token')
+  const hash = await sha256Hex(tokenBytes)
+  const allowDownload = input.allow_download === false ? 0 : 1
+  let row = await shareDb.insertShare(svc.db, {
+    id: ulid(now),
     item_id: itemId,
-    token_hash: await sha256Hex(decodeShareToken(token)!),
+    token_hash: hash,
     created_at: now,
     created_by: who.identity,
     expires_at: ttl === null ? null : now + ttl * 1000,
-    allow_download: input.allow_download === false ? 0 : 1,
+    allow_download: allowDownload,
   })
-  const row = (await shareDb.getShare(svc.db, id))!
-  // The only time the raw token exists outside the link itself.
+  if (!row) {
+    await requireReady(svc, itemId)
+    row = await shareDb.getShareByHash(svc.db, hash)
+    const storedTtl = row?.expires_at == null ? null : (row.expires_at - row.created_at) / 1000
+    if (!input.request_token || !row || row.item_id !== itemId || row.created_by !== who.identity ||
+        row.allow_download !== allowDownload || storedTtl !== ttl || row.revoked_at !== null ||
+        (row.expires_at !== null && row.expires_at <= now)) {
+      throw new HttpError('conflict', 'this share request cannot be reused')
+    }
+  }
   return { share: shareJson(row), url: `${svc.shareOrigin}/s/${token}` }
 }
 

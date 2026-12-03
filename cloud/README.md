@@ -13,13 +13,14 @@ npm run typecheck && npm test && npm run build
 
 - `src/server.ts` is the Worker entry: every request goes through `src/server/dispatch.ts`
   (hostname split, Origin check, Access JWT verification) before TanStack Start, the API or a
-  static asset sees it. It also exports `scheduled` (nightly cleanup of stale pending uploads).
+  static asset sees it. It also exports `scheduled` for stale upload and deferred object cleanup.
 - `src/server/**` is framework-free (hono, zod, jose, aws4fetch only). Tests target it with
   the Workers Vitest integration (`@cloudflare/vitest-plugin`: Miniflare D1 + R2).
 - `src/functions/*` are the explorer's server functions; all are built from `authedGet` /
   `authedPost` in `functions/auth.ts` (checked by `test/guard.test.ts`).
-- `wrangler.jsonc` holds placeholders only. Real ids, hostnames and Access values belong in
-  your deployment (untracked `wrangler.local.jsonc` or `--var`), never in git.
+- `wrangler.jsonc` keeps deployment placeholders in Git. For your private deployment, edit that
+  file locally before building. Vite reads that exact path. `npm run deploy` validates the generated
+  Worker config, including both custom domains, the D1 ID, and the R2 bucket binding.
 
 ## Local development
 
@@ -49,7 +50,10 @@ it, every app-host request is `401`. The header is ignored when `ENVIRONMENT=pro
 
 Uploads: `POST /api/uploads` returns presigned URLs that point back at the Worker
 (`http://localhost:8787/__local/put/...`, HMAC-signed, no auth headers needed). Single PUT
-below 64 MiB, multipart at or above it (32 MiB parts), exactly as in production.
+below 64 MiB and multipart at or above it (32 MiB parts), by default. Include all returned PUT
+headers. Single-file and thumbnail PUTs use `If-None-Match: *` so they cannot overwrite an
+existing object. Link creation also accepts an optional `request_token` from clients that
+need to recover a lost response. Reuse exactly the same token and options for that retry.
 
 ### Smoke test with curl
 
@@ -72,13 +76,15 @@ header-injecting extension, or exercise the same operations through the API.
 
 ## Tests
 
-`npm test` runs Vitest inside the Workers runtime with in-memory D1 and R2 and the local
-signer; the migration is applied in `test/setup.ts`. Multipart sizes are shrunk in
-`vitest.config.ts` (R2's 5 MiB part minimum still applies).
+`npm test` runs Worker tests with in-memory D1 and R2, then runs browser component tests.
+`test/setup.ts` applies the D1 migrations. `vitest.config.ts` lowers multipart sizes for the
+test run while keeping the 5 MiB R2 part minimum.
 
 ## Deploying
 
-Not wired up here. See `docs/CLOUD.md` (written in milestone 7).
+Follow [the Cloud setup guide](../docs/CLOUD.md) to create the Cloudflare resources, apply
+the migrations, configure Access, and deploy. Keep invocation logs disabled because the
+share URL path contains a bearer token. Application logs use sanitized operation names.
 
 The authenticated library is served at `/`. The marketing site is a separate
 Astro project in [`../site/`](../site/README.md), configured for `box.kieler.dev`.

@@ -328,23 +328,24 @@ impl fmt::Debug for Host {
 /// else where it would be next to this executable (an absolute path, so the Integration page
 /// can say "not found" instead of refusing to work), else the bare name.
 pub fn discover_ssx_exe() -> PathBuf {
-    let name = format!("ssx{}", std::env::consts::EXE_SUFFIX);
-    let sibling = std::env::current_exe()
+    let names = ["cli", "ssx"].map(|name| format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let executable = std::env::current_exe()
         .ok()
-        .and_then(|p| std::fs::canonicalize(p).ok())
-        .and_then(|p| p.parent().map(|d| d.join(&name)));
-    sibling
-        .clone()
-        .filter(|p| p.is_file())
-        .or_else(|| {
-            std::env::var_os("PATH").and_then(|p| {
-                std::env::split_paths(&p)
-                    .map(|d| d.join(&name))
-                    .find(|c| c.is_absolute() && c.is_file())
-            })
-        })
-        .or(sibling)
-        .unwrap_or_else(|| PathBuf::from(name))
+        .and_then(|path| path.canonicalize().ok());
+    let local = executable.as_deref().and_then(Path::parent);
+    local
+        .into_iter()
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+        .chain(
+            std::env::var_os("PATH")
+                .iter()
+                .flat_map(|paths| std::env::split_paths(paths))
+                .filter(|dir| dir.is_absolute())
+                .flat_map(|dir| names.iter().map(move |name| dir.join(name))),
+        )
+        .find(|candidate| candidate.is_file())
+        .or_else(|| local.map(|dir| dir.join(&names[0])))
+        .unwrap_or_else(|| PathBuf::from(&names[0]))
 }
 
 impl Host {

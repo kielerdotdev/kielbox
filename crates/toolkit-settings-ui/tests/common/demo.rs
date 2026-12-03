@@ -91,6 +91,7 @@ pub fn fill_history(db: &History, files_dir: &Path) {
         // every 5th entry has lost its file
         if i % 5 != 3 {
             std::fs::write(&path, b"demo").unwrap();
+            e.sha256 = Some(workflows::history::sha256_hex(b"demo"));
         }
         e.local_path = Some(path);
         e.size_bytes = Some(48_000 + (i as u64 * 91_337) % 2_400_000);

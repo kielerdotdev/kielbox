@@ -183,7 +183,7 @@ fn run(s: &mut State, tx: &mut Tx, target: Target) {
     s.palette = None;
     match target {
         Target::Page(page) => {
-            s.trash_open = false;
+            s.close_trash();
             s.go(page);
         }
         Target::Trash => {
@@ -195,16 +195,14 @@ fn run(s: &mut State, tx: &mut Tx, target: Target) {
         Target::Tool(tool) => crate::rune_tools::open_tool(s, tool),
         Target::Clip(path) => s.open(path),
         #[cfg(windows)]
-        Target::SaveReplay => s.capture.save_replay(&s.preferences, &mut s.notice),
+        Target::SaveReplay => s.save_replay(),
         #[cfg(windows)]
-        Target::ToggleReplay => {
-            s.capture
-                .toggle(false, &s.preferences, s.wake.clone(), &mut s.notice)
-        }
+        Target::ToggleReplay => s.toggle_capture(NativeMode::Replay),
         #[cfg(windows)]
-        Target::ToggleRecord => {
-            s.capture
-                .toggle(true, &s.preferences, s.wake.clone(), &mut s.notice)
+        Target::ToggleRecord => s.toggle_capture(NativeMode::Recording),
+        #[cfg(windows)]
+        Target::Screenshot(toolkit::core::workflow::CaptureTarget::Window) => {
+            crate::rune_tools::choose_screenshot_window(s)
         }
         #[cfg(windows)]
         Target::Screenshot(target) => crate::rune_tools::screenshot(s, target),

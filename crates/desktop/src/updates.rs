@@ -437,6 +437,9 @@ impl Backend for InstalledBackend {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
+        if restart && crate::installation::current().is_some_and(|state| state.managed) {
+            command.arg("/USECONFIGUREDWORKSPACE");
+        }
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW; no shell or process termination.
         command

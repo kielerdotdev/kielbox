@@ -13,14 +13,21 @@ export interface ShareRow {
   last_viewed_at: number | null
 }
 
-export async function insertShare(db: D1Database, s: Omit<ShareRow, 'revoked_at' | 'view_count' | 'last_viewed_at'>) {
-  await db
+export async function insertShare(
+  db: D1Database, s: Omit<ShareRow, 'revoked_at' | 'view_count' | 'last_viewed_at'>,
+): Promise<ShareRow | null> {
+  return db
     .prepare(
       `INSERT INTO shares (id, item_id, token_hash, created_at, created_by, expires_at, allow_download)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+       SELECT ?, id, ?, ?, ?, ?, ? FROM items WHERE id = ? AND status = 'ready'
+       ON CONFLICT(token_hash) DO NOTHING RETURNING *`,
     )
-    .bind(s.id, s.item_id, s.token_hash, s.created_at, s.created_by, s.expires_at, s.allow_download)
-    .run()
+    .bind(s.id, s.token_hash, s.created_at, s.created_by, s.expires_at, s.allow_download, s.item_id)
+    .first<ShareRow>()
+}
+
+export async function getShareByHash(db: D1Database, hash: string): Promise<ShareRow | null> {
+  return db.prepare('SELECT * FROM shares WHERE token_hash = ?').bind(hash).first<ShareRow>()
 }
 
 export async function getShare(db: D1Database, id: string): Promise<ShareRow | null> {
@@ -35,6 +42,15 @@ export async function listSharesForItem(db: D1Database, itemId: string): Promise
   return r.results
 }
 
+export async function listSharePageForItem(
+  db: D1Database, itemId: string, limit: number, cursor: { time: number; id: string } | null,
+): Promise<ShareRow[]> {
+  const where = cursor ? 'item_id = ? AND (created_at, id) < (?, ?)' : 'item_id = ?'
+  const args = cursor ? [itemId, cursor.time, cursor.id, limit] : [itemId, limit]
+  const r = await db.prepare(`SELECT * FROM shares WHERE ${where}
+                              ORDER BY created_at DESC, id DESC LIMIT ?`).bind(...args).all<ShareRow>()
+  return r.results
+}
 export async function revokeShare(db: D1Database, id: string, now: number): Promise<void> {
   await db.prepare(`UPDATE shares SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`).bind(now, id).run()
 }
@@ -73,7 +89,7 @@ export async function findByTokenHash(db: D1Database, hash: string): Promise<Sha
 
 export async function recordView(db: D1Database, id: string, now: number): Promise<void> {
   await db
-    .prepare(`UPDATE shares SET view_count = view_count + 1, last_viewed_at = ? WHERE id = ?`)
+    .prepare(`UPDATE shares SET view_count = view_count + 1, last_viewed_at = MAX(COALESCE(last_viewed_at, 0), ?) WHERE id = ?`)
     .bind(now, id)
     .run()
 }

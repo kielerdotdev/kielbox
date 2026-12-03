@@ -8,8 +8,8 @@
 //! 2. The include line the user must add ([`WriteReport::include_line`]).
 //! 3. [`install_main_include`]: appends a **marked block** containing that line to the
 //!    user's main config, idempotently; [`uninstall_main_include`] removes exactly that
-//!    block. The main config is edited in place (not replaced by a rename) so symlinked
-//!    dotfiles keep working, and it is never *created*: a fresh `~/.config/sway/config`
+//!    block. The main config's target is replaced atomically while symlinked dotfiles
+//!    keep working, and it is never *created*: a fresh `~/.config/sway/config`
 //!    would shadow the system default config.
 //!
 //! Only the blocks between the markers are ever modified or deleted.
@@ -17,7 +17,9 @@
 use std::{
     fmt::Write as _,
     fs,
+    io::{self, Write as _},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use crate::{chord::Chord, command::Command};
@@ -93,25 +95,65 @@ pub fn write_include_file(
     if fs::read_to_string(&path).is_ok_and(|existing| existing == content) {
         return Ok(WriteReport { path, include_line, changed: false });
     }
-    write_atomic(&path, content.as_bytes())?;
-    Ok(WriteReport { path, include_line, changed: true })
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(dir).map_err(io_err("creating", dir))?;
-    let tmp = dir.join(format!(
-        ".{}.tmp{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("ssx"),
-        std::process::id()
-    ));
-    fs::write(&tmp, bytes).map_err(io_err("writing", &tmp))?;
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        BindingError::Io { action: "replacing", path: path.to_owned(), source: e }
+    write_atomic(&path, content.as_bytes(), None)?;
+    Ok(WriteReport {
+        path,
+        include_line,
+        changed: true,
     })
 }
 
+fn write_atomic(path: &Path, bytes: &[u8], expected: Option<&str>) -> Result<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    // Keep a dotfile symlink intact by replacing the target it referenced when read.
+    let target = if expected.is_some() {
+        path.canonicalize().map_err(io_err("resolving", path))?
+    } else {
+        path.to_owned()
+    };
+    let dir = target.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir).map_err(io_err("creating", dir))?;
+    let tmp = dir.join(format!(
+        ".ssx-bindings-{}-{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(io_err("creating", &tmp))?;
+    let result = (|| {
+        if let Some(expected) = expected {
+            let permissions = fs::metadata(&target)
+                .map_err(io_err("reading", &target))?
+                .permissions();
+            file.set_permissions(permissions)
+                .map_err(io_err("setting permissions", &tmp))?;
+            if fs::read_to_string(path).map_err(io_err("reading", path))? != expected {
+                return Err(io_err("checking for concurrent edits", path)(
+                    io::Error::other("the configuration changed; retry the operation"),
+                ));
+            }
+        }
+        file.write_all(bytes).map_err(io_err("writing", &tmp))?;
+        file.sync_all().map_err(io_err("syncing", &tmp))?;
+        drop(file);
+        if let Some(expected) = expected
+            && (path.canonicalize().map_err(io_err("resolving", path))? != target
+                || fs::read_to_string(&target).map_err(io_err("reading", &target))? != expected)
+        {
+            return Err(io_err("checking for concurrent edits", path)(
+                io::Error::other("the configuration changed; retry the operation"),
+            ));
+        }
+        fs::rename(&tmp, &target).map_err(io_err("replacing", &target))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
 /// State of the wiring, for `ssx hotkeys status`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
@@ -225,7 +267,7 @@ pub fn install_main_include(dirs: &Dirs, target: Target) -> Result<MainConfigCha
         new,
         "{BLOCK_BEGIN}\n# Managed by ssx; `ssx hotkeys uninstall` removes this block.\n{line}\n{BLOCK_END}"
     );
-    fs::write(&main, new).map_err(io_err("writing", &main))?;
+    write_atomic(&main, new.as_bytes(), Some(&text))?;
     Ok(MainConfigChange::Changed)
 }
 
@@ -244,7 +286,7 @@ pub fn uninstall_main_include(dirs: &Dirs, target: Target) -> Result<MainConfigC
     };
     let Some((s, e)) = find_block(&text) else { return Ok(MainConfigChange::Unchanged) };
     let new = format!("{}{}", &text[..s], &text[e..]);
-    fs::write(&main, new).map_err(io_err("writing", &main))?;
+    write_atomic(&main, new.as_bytes(), Some(&text))?;
     Ok(MainConfigChange::Changed)
 }
 

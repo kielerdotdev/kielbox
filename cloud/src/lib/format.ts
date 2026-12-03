@@ -41,5 +41,5 @@ export const KIND_LABEL: Record<Kind, string> = {
 const shortDateFmt = new Intl.DateTimeFormat('en-GB', { month: 'short', day: 'numeric', timeZone: 'UTC' })
 export const formatShortDate = (ms: number) => shortDateFmt.format(ms)
 
-const linkStampFmt = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', timeZone: 'UTC' })
-export const formatLinkStamp = (ms: number) => linkStampFmt.format(ms)
+const linkStampFmt = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'UTC' })
+export const formatLinkStamp = (ms: number) => `${linkStampFmt.format(ms)} UTC`

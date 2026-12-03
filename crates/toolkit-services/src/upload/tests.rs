@@ -135,6 +135,7 @@ fn sxcu_upload_streams_the_file_reports_progress_and_returns_urls() {
     assert_eq!(
         out,
         UploadOutcome {
+            delivery: None,
             url: "https://cdn.example/a.png".into(),
             thumbnail_url: None,
             deletion_url: Some("https://cdn.example/del/1".into()),
@@ -218,12 +219,12 @@ fn secrets_are_resolved_from_the_store_at_upload_time() {
 }
 
 #[test]
-fn transient_server_errors_are_retried_and_permanent_ones_are_not() {
+fn explicit_rate_limits_retry_but_ambiguous_or_permanent_errors_do_not() {
     let mock = TestServer::start();
     mock.mount(
         Mock::given(method("PUT"))
             .and(path("/flaky"))
-            .respond_with(ResponseTemplate::new(503))
+            .respond_with(ResponseTemplate::new(429))
             .up_to_n_times(2),
     );
     mock.mount(
@@ -240,14 +241,14 @@ fn transient_server_errors_are_retried_and_permanent_ones_are_not() {
     let svc = service(&toml_text, cfg.path(), Arc::new(InMemorySecretStore::new()), &fast_retry());
     let file = png_file(cfg.path(), 10);
     svc.upload(&image_req("flaky", &file), &|_| {}, &CancelToken::new()).unwrap();
-    assert_eq!(mock.requests().len(), 3, "two 503s then success");
+    assert_eq!(mock.requests().len(), 3, "two refusals then success");
 
     let e = svc.upload(&image_req("gone", &file), &|_| {}, &CancelToken::new()).unwrap_err();
     assert!(matches!(&e, ServiceError::Failed { retryable: false, .. }), "{e:?}");
     assert!(e.to_string().contains("404") && e.to_string().starts_with("gone:"), "{e}");
     assert_eq!(mock.requests().len(), 4, "404 is not retried");
 
-    // Exhausted retries surface as retryable failures so the UI can offer "try again".
+    // The server may have committed the upload before returning an internal error.
     let mock2 = TestServer::start();
     mock2.mount(Mock::given(method("PUT")).respond_with(ResponseTemplate::new(500)));
     let svc = service(
@@ -257,8 +258,8 @@ fn transient_server_errors_are_retried_and_permanent_ones_are_not() {
         &fast_retry(),
     );
     let e = svc.upload(&image_req("down", &file), &|_| {}, &CancelToken::new()).unwrap_err();
-    assert!(matches!(e, ServiceError::Failed { retryable: true, .. }));
-    assert_eq!(mock2.requests().len(), 3);
+    assert!(matches!(e, ServiceError::Failed { retryable: false, .. }));
+    assert_eq!(mock2.requests().len(), 1);
 }
 
 #[test]

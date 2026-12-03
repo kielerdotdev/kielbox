@@ -1,5 +1,5 @@
 import { AwsClient } from 'aws4fetch'
-import { StorageError, type UploadSigner } from './signer'
+import { newObjectHeaders, StorageError, type UploadSigner } from './signer'
 
 export interface R2S3Options {
   accountId: string
@@ -70,7 +70,7 @@ export class R2S3Signer implements UploadSigner {
   }
 
   presignPut(key: string, contentType: string, ttlSeconds: number): Promise<string> {
-    return this.presign('PUT', this.objectUrl(key), ttlSeconds, { 'content-type': contentType })
+    return this.presign('PUT', this.objectUrl(key), ttlSeconds, newObjectHeaders(contentType))
   }
 
   presignPart(key: string, uploadId: string, partNumber: number, ttlSeconds: number): Promise<string> {

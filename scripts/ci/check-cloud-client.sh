@@ -20,6 +20,7 @@ trap 'exit 143' TERM
 port="${KIELBOX_CLOUD_TEST_PORT:-18787}"
 export KIELBOX_CLOUD_TEST_URL="http://localhost:$port"
 export KIELBOX_CLOUD_STATE="$state" CLOUDFLARE_ENV=dev
+TMPDIR="$state" cargo test --locked --manifest-path ../Cargo.toml -p cloud
 node_modules/.bin/wrangler d1 migrations apply DB --local --env dev --persist-to "$state"
 node_modules/.bin/vite dev --host 127.0.0.1 --port "$port" --strictPort >"$state/worker.log" 2>&1 &
 worker=$!

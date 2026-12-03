@@ -252,9 +252,9 @@ impl PlanFactory {
             let desktop = s.capture_desktop(&opts)?;
             Ok((desktop, s.monitors().unwrap_or_default(), s.windows().unwrap_or_default()))
         })?;
-        selector.set_mode(crate::overlay::PickMode::Rect);
         let picked = selector
             .pick(&PickRequest {
+                mode: Some(crate::overlay::PickMode::Rect),
                 desktop: &desktop,
                 monitors: &monitors,
                 windows: &windows,

@@ -6,13 +6,13 @@
 //! and `changed` is set so the caller reports [`crate::CloudError::SourceChanged`].
 
 use std::io::SeekFrom;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use futures_util::StreamExt as _;
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+use tokio::sync::{Mutex, OwnedMutexGuard, watch};
 use tokio_util::sync::CancellationToken;
 use upload::ProgressSink;
 use upload::body::CHUNK;
@@ -32,23 +32,26 @@ pub(crate) struct PartSink {
 }
 
 struct State {
-    file: tokio::fs::File,
+    file: OwnedMutexGuard<tokio::fs::File>,
     remaining: u64,
     sent: u64,
     sink: PartSink,
+    activity: watch::Sender<()>,
     failed: bool,
 }
 
-/// Open `path`, seek to `offset` and stream exactly `len` bytes.
+/// Seek an already opened source to `offset` and stream exactly `len` bytes.
 pub(crate) async fn ranged_body(
-    path: &Path,
+    file: Arc<Mutex<tokio::fs::File>>,
     offset: u64,
     len: u64,
     sink: PartSink,
+    activity: watch::Sender<()>,
 ) -> Result<reqwest::Body, CloudError> {
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .map_err(|e| CloudError::io(format!("opening {}", path.display()), e))?;
+    let mut file = tokio::select! {
+        () = sink.cancel.cancelled() => return Err(CloudError::Cancelled),
+        file = file.lock_owned() => file,
+    };
     file.seek(SeekFrom::Start(offset))
         .await
         .map_err(|e| CloudError::io("seeking in the file", e))?;
@@ -57,6 +60,7 @@ pub(crate) async fn ranged_body(
         remaining: len,
         sent: 0,
         sink,
+        activity,
         failed: false,
     };
     let stream = futures_util::stream::unfold(state, |mut st| async move {
@@ -106,6 +110,7 @@ impl State {
         self.sink
             .progress
             .report(self.sink.base + self.sent, Some(self.sink.total));
+        self.activity.send_replace(());
         Some(Ok(Bytes::from(buf)))
     }
 }

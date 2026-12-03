@@ -699,15 +699,23 @@ impl State {
         let captured = if let Some(captured) = options.as_mut().and_then(|o| o.captured.take()) {
             captured
         } else if let Some(explicit) = options.as_ref().and_then(|o| o.explicit.as_ref()) {
-            self.production().capturer.capture_explicit_with_cancel(explicit, cursor, &self.settings.capture.hdr, cancel)?
-        } else { self.production().capturer.capture(
-            &CaptureRequest {
-                target,
-                include_cursor: cursor,
-                hdr: self.settings.capture.hdr,
-            },
-            cancel,
-        )? };
+            self.production().capturer.capture_explicit_with_cancel(
+                explicit,
+                cursor,
+                &self.settings.capture.hdr,
+                cancel,
+            )?
+        } else {
+            self.production().capturer.capture(
+                &CaptureRequest {
+                    region_mode: None,
+                    target,
+                    include_cursor: cursor,
+                    hdr: self.settings.capture.hdr,
+                },
+                cancel,
+            )?
+        };
         if region || workflow.after_capture.contains(&AfterCapture::OpenEditor) {
             let origin = captured.frame.origin;
             let (tx, rx) = mpsc::sync_channel(1);

@@ -22,8 +22,27 @@ pub fn no_wake() -> Waker {
 
 /// A value being computed on another thread.
 pub struct Task<T> {
-    rx: Receiver<T>,
+    rx: Receiver<Result<T, WorkerError>>,
     done: bool,
+    failure: Option<WorkerError>,
+}
+
+/// Terminal failure that could not be returned by a task's own business logic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerError {
+    /// The OS did not start the thread.
+    Start,
+    /// The task ended before it could return a result.
+    Stopped,
+}
+
+impl fmt::Display for WorkerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Start => "The background task could not start.",
+            Self::Stopped => "The background task stopped unexpectedly.",
+        })
+    }
 }
 
 impl<T> fmt::Debug for Task<T> {
@@ -36,16 +55,24 @@ impl<T: Send + 'static> Task<T> {
     /// Runs `work` on a new thread; `wake` is called when it has finished.
     pub fn spawn(wake: &Waker, work: impl FnOnce() -> T + Send + 'static) -> Self {
         let (tx, rx) = mpsc::channel();
-        let wake = wake.clone();
-        let spawned = std::thread::Builder::new().name("ssx-task".to_owned()).spawn(move || {
-            let value = work();
-            let _ = tx.send(value);
+        let wake_task = wake.clone();
+        let started = std::thread::Builder::new()
+            .name("ssx-task".to_owned())
+            .spawn(move || {
+                let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                    .map_err(|_| WorkerError::Stopped);
+                let _ = tx.send(value);
+                wake_task();
+            });
+        let failure = started.is_err().then_some(WorkerError::Start);
+        if failure.is_some() {
             wake();
-        });
-        // If the OS refuses a thread the sender is dropped with the closure: the task then
-        // reports `None` forever, which callers treat as "never finished".
-        let _ = spawned;
-        Self { rx, done: false }
+        }
+        Self {
+            rx,
+            done: failure.is_some(),
+            failure,
+        }
     }
 }
 
@@ -56,13 +83,18 @@ impl<T> Task<T> {
             return None;
         }
         match self.rx.try_recv() {
-            Ok(v) => {
-                self.done = true;
-                Some(v)
-            }
+            Ok(v) => self.finish(v),
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => {
-                self.done = true;
+            Err(TryRecvError::Disconnected) => self.finish(Err(WorkerError::Stopped)),
+        }
+    }
+
+    fn finish(&mut self, result: Result<T, WorkerError>) -> Option<T> {
+        self.done = true;
+        match result {
+            Ok(value) => Some(value),
+            Err(error) => {
+                self.failure = Some(error);
                 None
             }
         }
@@ -79,15 +111,9 @@ impl<T> Task<T> {
             return None;
         }
         match self.rx.recv_timeout(timeout) {
-            Ok(v) => {
-                self.done = true;
-                Some(v)
-            }
+            Ok(v) => self.finish(v),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                self.done = true;
-                None
-            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => self.finish(Err(WorkerError::Stopped)),
         }
     }
 }
@@ -95,11 +121,15 @@ impl<T> Task<T> {
 /// A task slot that pages keep: at most one result in flight, replaced when a new one starts.
 pub struct Slot<T> {
     task: Option<Task<T>>,
+    failure: Option<WorkerError>,
 }
 
 impl<T> Default for Slot<T> {
     fn default() -> Self {
-        Self { task: None }
+        Self {
+            task: None,
+            failure: None,
+        }
     }
 }
 
@@ -114,6 +144,7 @@ impl<T> fmt::Debug for Slot<T> {
 impl<T: Send + 'static> Slot<T> {
     /// Starts `work`, abandoning the previous task's result.
     pub fn start(&mut self, wake: &Waker, work: impl FnOnce() -> T + Send + 'static) {
+        self.failure = None;
         self.task = Some(Task::spawn(wake, work));
     }
 }
@@ -124,9 +155,15 @@ impl<T> Slot<T> {
         let t = self.task.as_mut()?;
         let r = t.poll();
         if !t.is_running() {
+            self.failure = t.failure;
             self.task = None;
         }
         r
+    }
+
+    /// Takes the terminal worker failure, once.
+    pub fn take_failure(&mut self) -> Option<WorkerError> {
+        self.failure.take()
     }
 
     /// Whether something is running.
@@ -139,6 +176,7 @@ impl<T> Slot<T> {
         let t = self.task.as_mut()?;
         let r = t.wait(timeout);
         if !t.is_running() {
+            self.failure = t.failure;
             self.task = None;
         }
         r

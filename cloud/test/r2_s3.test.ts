@@ -18,6 +18,7 @@ describe('R2S3Signer presigning', () => {
     expect(url.searchParams.get('X-Amz-Date')).toBe('20260102T030405Z')
     expect(url.searchParams.get('X-Amz-Credential')).toBe('AKIDEXAMPLE/20260102/auto/s3/aws4_request')
     expect(url.searchParams.get('X-Amz-SignedHeaders')?.split(';')).toContain('content-type')
+    expect(url.searchParams.get('X-Amz-SignedHeaders')?.split(';')).toContain('if-none-match')
     expect(url.searchParams.get('X-Amz-Signature')).toMatch(/^[0-9a-f]{64}$/)
     expect(url.search).not.toContain('secret')
   })

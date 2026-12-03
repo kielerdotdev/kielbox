@@ -90,6 +90,7 @@ struct Session {
     choosing_path: bool,
     error: String,
     destination: CaptureDestination,
+    consent: Option<crate::rune_cloud::CaptureConsent>,
 }
 
 /// Utility callers capture their request/session identity in this callback and reject
@@ -177,8 +178,21 @@ pub fn supports_inline_capture(frame: &Frame, monitors: &[Monitor]) -> bool {
 }
 
 /// Freeze the complete desktop and start selecting. Any thread.
-pub fn begin(handle: &OverlayHandle<Shot>, frame: Frame, folder: PathBuf, monitors: Vec<Monitor>) {
-    begin_with_destination(handle, frame, folder, monitors, CaptureDestination::Library);
+pub fn begin(
+    handle: &OverlayHandle<Shot>,
+    frame: Frame,
+    folder: PathBuf,
+    monitors: Vec<Monitor>,
+    consent: Option<crate::rune_cloud::CaptureConsent>,
+) {
+    begin_with_destination(
+        handle,
+        frame,
+        folder,
+        monitors,
+        CaptureDestination::Library,
+        consent,
+    );
 }
 
 pub fn begin_for_utility(
@@ -194,6 +208,7 @@ pub fn begin_for_utility(
         folder,
         monitors,
         CaptureDestination::Utility(Box::new(complete)),
+        None,
     );
 }
 
@@ -203,6 +218,7 @@ fn begin_with_destination(
     folder: PathBuf,
     mut monitors: Vec<Monitor>,
     destination: CaptureDestination,
+    consent: Option<crate::rune_cloud::CaptureConsent>,
 ) {
     let rgba = frame
         .clone()
@@ -218,6 +234,7 @@ fn begin_with_destination(
         if start(s, frame, rgba.ok(), folder, Some(desktop)) {
             let session = s.session.as_mut().unwrap();
             session.destination = destination;
+            session.consent = consent;
             session.displays = monitors.into_iter().map(|monitor| monitor.rect).collect();
             #[cfg(windows)]
             {
@@ -289,6 +306,7 @@ fn start(
                 choosing_path: false,
                 error: String::new(),
                 destination: CaptureDestination::Library,
+                consent: None,
             });
             true
         }
@@ -521,10 +539,11 @@ fn poll(s: &mut Shot, _: f64, tx: &mut Tx) -> bool {
                 }
                 let destination =
                     std::mem::replace(&mut session.destination, CaptureDestination::Library);
+                let consent = session.consent.take();
                 if let Some(app) = &s.app {
                     app.update(move |s, _| {
                         if let Some(path) = path {
-                            s.refresh();
+                            s.finalized_capture(path.clone(), consent);
                             match destination {
                                 _ if how == Finish::Edit => {
                                     s.open(path);

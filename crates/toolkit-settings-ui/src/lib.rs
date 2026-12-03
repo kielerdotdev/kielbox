@@ -136,7 +136,7 @@ pub fn run(options: RunOptions) -> Result<(Outcome, PathBuf), RunError> {
     let host = Host::system(paths);
     let viewport = egui::ViewportBuilder::default()
         .with_inner_size([1120.0, 760.0])
-        .with_min_inner_size([900.0, 560.0])
+        .with_min_inner_size([480.0, 380.0])
         .with_title("RCR settings")
         .with_app_id("ssx-settings");
     let native = eframe::NativeOptions { viewport, ..eframe::NativeOptions::default() };

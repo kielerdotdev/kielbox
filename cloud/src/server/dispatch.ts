@@ -12,7 +12,9 @@ import { ConfigError, loadConfig, type AppEnv, type Config } from './env'
 import { errorResponse } from './errors'
 import { runCleanup } from './cleanup'
 import { handlePublic } from './public'
+import { renderStorageErrorPage, SHARE_PAGE_HEADERS } from './share_page'
 import { handleLocalStorage } from './storage/local'
+import { EXPLORER_NONCE_HEADER } from '../lib/csp'
 
 export type NextHandler = (request: Request) => Promise<Response> | Response
 
@@ -22,9 +24,7 @@ export interface DispatchDeps extends AuthDeps {
 }
 
 const EXPLORER_CSP =
-  "default-src 'self'; img-src 'self' blob: data:; media-src 'self'; style-src 'self' 'unsafe-inline'; " +
-  // Start injects inline hydration scripts and this installed version has no SSR nonce wiring.
-  "script-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+  "default-src 'self'; img-src 'self' blob: data:; media-src 'self'; style-src 'self' 'unsafe-inline'; "
 
 const api = createApi()
 
@@ -41,11 +41,12 @@ function misconfigured(e: unknown): Response {
   return new Response('server misconfigured', { status: 500, headers: { 'cache-control': 'no-store' } })
 }
 
-function withExplorerHeaders(response: Response): Response {
+function withExplorerHeaders(response: Response, nonce?: string): Response {
   const out = new Response(response.body, response)
   const type = out.headers.get('content-type') ?? ''
   if (type.includes('text/html')) {
-    out.headers.set('content-security-policy', EXPLORER_CSP)
+    const scripts = nonce ? `script-src 'self' 'nonce-${nonce}'; ` : "script-src 'self'; "
+    out.headers.set('content-security-policy', EXPLORER_CSP + scripts + "object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
     out.headers.set('referrer-policy', 'same-origin')
     out.headers.set('cache-control', 'private, no-store')
   }
@@ -76,7 +77,13 @@ async function dispatchInner(
   if (host === config.shareHost) {
     // The public page uses only this static font; all other assets stay private.
     if (isSafeMethod(request.method) && url.pathname === '/fonts/Geist.ttf') return env.ASSETS.fetch(request)
-    return handlePublic(request, buildServices(env, url, config), exec)
+    try {
+      return await handlePublic(request, buildServices(env, url, config), exec)
+    } catch {
+      tracedLog('error', 'public capture temporarily unavailable')
+      return new Response(request.method === 'HEAD' ? null : renderStorageErrorPage(),
+        { status: 503, headers: SHARE_PAGE_HEADERS })
+    }
   }
 
   if (host === config.appHost) {
@@ -101,7 +108,10 @@ async function dispatchInner(
       const asset = await env.ASSETS.fetch(request)
       if (asset.status !== 404) return withExplorerHeaders(asset)
     }
-    return withExplorerHeaders(await deps.next(request))
+    const nonce = crypto.randomUUID().replace(/-/g, '')
+    const headers = new Headers(request.headers)
+    headers.set(EXPLORER_NONCE_HEADER, nonce)
+    return withExplorerHeaders(await deps.next(new Request(request, { headers })), nonce)
   }
 
   return notFound()

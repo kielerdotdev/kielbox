@@ -62,6 +62,8 @@ pub trait RegionSelector: Send + Sync {
 /// What [`RegionSelector::pick`] is given.
 #[derive(Debug, Clone, Copy)]
 pub struct PickRequest<'a> {
+    /// Override the selector's default for this request.
+    pub mode: Option<crate::overlay::PickMode>,
     /// The frozen desktop.
     pub desktop: &'a Frame,
     /// Monitors (empty when the backend cannot enumerate them).
@@ -331,6 +333,7 @@ impl ScreenCapturer {
         &self,
         opts: CaptureOptions,
         tonemap: TonemapSettings,
+        region_mode: Option<workflows::ipc::RegionMode>,
         cancel: &CancelToken,
     ) -> Result<Captured, ServiceError> {
         let Some(selector) = &self.selector else {
@@ -351,6 +354,7 @@ impl ScreenCapturer {
         })?;
         cancel.check().map_err(|_| ServiceError::Cancelled)?;
         let req = PickRequest {
+            mode: region_mode.map(crate::overlay::PickMode::from),
             desktop: &desktop,
             monitors: &monitors,
             windows: &windows,
@@ -437,7 +441,9 @@ impl Capturer for ScreenCapturer {
         let opts = CaptureOptions { include_cursor: req.include_cursor };
         let tonemap = tonemap_settings(&req.hdr);
         let captured = match req.target {
-            CaptureTarget::Region => return self.capture_interactive(opts, tonemap, cancel),
+            CaptureTarget::Region => {
+                return self.capture_interactive(opts, tonemap, req.region_mode, cancel);
+            }
             CaptureTarget::Fullscreen => self.with(|s| {
                 s.set_tonemap(tonemap);
                 s.capture_desktop(&opts).map(Captured::new)
@@ -695,7 +701,12 @@ mod tests {
     }
 
     fn request(target: CaptureTarget) -> CaptureRequest {
-        CaptureRequest { target, include_cursor: false, hdr: HdrConfig::default() }
+        CaptureRequest {
+            target,
+            region_mode: None,
+            include_cursor: false,
+            hdr: HdrConfig::default(),
+        }
     }
 
     fn assert_matches_pattern(f: &Frame, origin: (i32, i32)) {
@@ -976,6 +987,7 @@ mod tests {
         let c = capturer(fake, LastRegionStore::none());
         let grey = |exposure_ev: f32| {
             let req = CaptureRequest {
+                region_mode: None,
                 target: CaptureTarget::Monitor,
                 include_cursor: false,
                 hdr: HdrConfig { exposure: exposure_ev, dither: false, ..HdrConfig::default() },

@@ -31,7 +31,7 @@ use std::{
 
 use image_types::Frame;
 
-use super::{CancelToken, ServiceError};
+use super::{CancelToken, FileStamp, ServiceError};
 use crate::{history::History, settings::DestinationType, settings::HdrConfig};
 
 // ---- capture -------------------------------------------------------------------------
@@ -57,6 +57,8 @@ pub enum CaptureTarget {
 pub struct CaptureRequest {
     /// What to capture.
     pub target: CaptureTarget,
+    /// Per-request region selection mode.
+    pub region_mode: Option<crate::ipc::RegionMode>,
     /// Include the mouse cursor.
     pub include_cursor: bool,
     /// Tone-mapping parameters. The returned frame **must be 8-bit sRGB**
@@ -263,11 +265,22 @@ pub struct UploadProgress {
     pub total: Option<u64>,
 }
 
+/// Proof that the uploader persisted a separate copy of the input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Delivery {
+    /// The remote provider confirmed storage.
+    Remote,
+    /// The uploader wrote to an independent local path.
+    LocalCopy(PathBuf),
+}
+
 /// What a successful upload returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UploadOutcome {
     /// Public URL. Must not be empty.
     pub url: String,
+    /// Proof of a separate copy, when available.
+    pub delivery: Option<Delivery>,
     /// Thumbnail URL, if the service makes one.
     pub thumbnail_url: Option<String>,
     /// URL that deletes the upload, if the service offers it.
@@ -277,7 +290,12 @@ pub struct UploadOutcome {
 impl UploadOutcome {
     /// An outcome with only a URL.
     pub fn url(url: impl Into<String>) -> Self {
-        Self { url: url.into(), thumbnail_url: None, deletion_url: None }
+        Self {
+            url: url.into(),
+            delivery: None,
+            thumbnail_url: None,
+            deletion_url: None,
+        }
     }
 }
 
@@ -377,6 +395,19 @@ pub trait FileSystem: Send + Sync {
     fn open_read(&self, path: &Path) -> io::Result<Box<dyn Read + Send>>;
     /// Removes a file. A missing file is `ErrorKind::NotFound`.
     fn remove_file(&self, path: &Path) -> io::Result<()>;
+    /// Captures the current file revision for a later deletion check.
+    fn file_stamp(&self, path: &Path) -> io::Result<FileStamp> {
+        FileStamp::from_reader(self.open_read(path)?.as_mut())
+    }
+    /// Removes only the exact file revision the caller observed.
+    fn remove_file_if_unchanged(&self, path: &Path, observed: &FileStamp) -> io::Result<()> {
+        if &self.file_stamp(path)? != observed {
+            return Err(io::Error::other(
+                "the capture changed during or after upload",
+            ));
+        }
+        self.remove_file(path)
+    }
     /// `true` if something exists at `path`.
     fn exists(&self, path: &Path) -> bool;
     /// `true` if `path` is a directory.
@@ -387,11 +418,62 @@ pub trait FileSystem: Send + Sync {
     fn create_dir_all(&self, path: &Path) -> io::Result<()>;
 }
 
+/// A folder upload's temporary archive. An optional owner keeps the temporary location alive.
+pub struct TemporaryArchive {
+    path: PathBuf,
+    owner: Option<Box<dyn Send + Sync>>,
+}
+
+impl TemporaryArchive {
+    /// An archive cleaned up through the workflow filesystem.
+    pub fn new(path: PathBuf) -> Self {
+        Self { path, owner: None }
+    }
+
+    /// Retains an owner that will clean up the archive when released.
+    pub fn owned(path: PathBuf, owner: impl Send + Sync + 'static) -> Self {
+        Self {
+            path,
+            owner: Some(Box::new(owner)),
+        }
+    }
+
+    /// Whether there is an owner for cleanup.
+    pub fn owns_cleanup(&self) -> bool {
+        self.owner.is_some()
+    }
+}
+
+impl std::ops::Deref for TemporaryArchive {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for TemporaryArchive {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl std::fmt::Debug for TemporaryArchive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TemporaryArchive")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Zips folders for `post_file`.
 pub trait Zipper: Send + Sync {
-    /// Creates a zip archive of `folder` in a temporary location and returns its path. The
-    /// engine deletes the archive when it has finished with it.
-    fn zip_folder(&self, folder: &Path, cancel: &CancelToken) -> Result<PathBuf, ServiceError>;
+    /// Creates a zip archive of `folder` in a temporary location.
+    fn zip_folder(
+        &self,
+        folder: &Path,
+        cancel: &CancelToken,
+    ) -> Result<TemporaryArchive, ServiceError>;
 }
 
 // ---- the bundle ----------------------------------------------------------------------
@@ -539,7 +621,7 @@ impl UrlOpener for Unsupported {
     }
 }
 impl Zipper for Unsupported {
-    fn zip_folder(&self, _: &Path, _: &CancelToken) -> Result<PathBuf, ServiceError> {
+    fn zip_folder(&self, _: &Path, _: &CancelToken) -> Result<TemporaryArchive, ServiceError> {
         no("zipping folders")
     }
 }
@@ -582,6 +664,12 @@ impl FileSystem for StdFileSystem {
     }
     fn remove_file(&self, path: &Path) -> io::Result<()> {
         std::fs::remove_file(path)
+    }
+    fn file_stamp(&self, path: &Path) -> io::Result<FileStamp> {
+        FileStamp::capture(path)
+    }
+    fn remove_file_if_unchanged(&self, path: &Path, observed: &FileStamp) -> io::Result<()> {
+        observed.remove(path)
     }
     fn exists(&self, path: &Path) -> bool {
         path.exists()

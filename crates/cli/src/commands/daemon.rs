@@ -76,14 +76,14 @@ pub fn spawn_detached(exe: &Path, app: &App) -> std::io::Result<std::process::Ch
 }
 
 /// The answer to a ping, if the app is up.
-fn ping() -> Option<(Daemon, String)> {
-    let d = Daemon::connect_always()?;
+fn ping(app: &App) -> Option<(Daemon, String)> {
+    let d = Daemon::connect_always(&app.paths)?;
     let v = d.ping()?;
     Some((d, v))
 }
 
 fn start(app: &App) -> CliResult<()> {
-    if let Some((_, version)) = ping() {
+    if let Some((_, version)) = ping(app) {
         err_line(&format!("screenshot-app {version} is already running"));
         return Ok(());
     }
@@ -92,13 +92,16 @@ fn start(app: &App) -> CliResult<()> {
         .map_err(|e| CliError::new(format!("cannot start {}: {e}", exe.display())))?;
     let started = Instant::now();
     loop {
-        if let Some((_, version)) = ping() {
-            err_line(&format!("screenshot-app {version} started (pid {})", child.id()));
+        if let Some((_, version)) = ping(app) {
+            err_line(&format!(
+                "screenshot-app {version} started (pid {})",
+                child.id()
+            ));
             return Ok(());
         }
         if let Ok(Some(status)) = child.try_wait() {
             // A second instance exiting 0 means another one won the race and is now up.
-            if status.success() && ping().is_some() {
+            if status.success() && ping(app).is_some() {
                 return Ok(());
             }
             return Err(CliError::new(format!("screenshot-app exited right away ({status})"))
@@ -115,8 +118,8 @@ fn start(app: &App) -> CliResult<()> {
     }
 }
 
-fn stop() -> CliResult<()> {
-    let Some((daemon, _)) = ping() else {
+fn stop(app: &App) -> CliResult<()> {
+    let Some((daemon, _)) = ping(app) else {
         err_line("screenshot-app is not running");
         return Ok(());
     };
@@ -128,7 +131,7 @@ fn stop() -> CliResult<()> {
         other => return Err(CliError::new(format!("unexpected answer: {other:?}"))),
     }
     let started = Instant::now();
-    while Daemon::connect_always().is_some() {
+    while Daemon::connect_always(&app.paths).is_some() {
         if started.elapsed() >= STOP_TIMEOUT {
             return Err(CliError::new(format!(
                 "screenshot-app is still running {} seconds after being asked to quit",
@@ -190,8 +193,8 @@ pub fn render_status(s: &DaemonStatus) -> String {
     out
 }
 
-fn status(json: bool) -> CliResult<()> {
-    let Some((daemon, _)) = ping() else {
+fn status(app: &App, json: bool) -> CliResult<()> {
+    let Some((daemon, _)) = ping(app) else {
         if json {
             out_line("{\"running\":false}");
         }
@@ -256,10 +259,10 @@ fn autostart_cmd(cmd: &AutostartCmd) -> CliResult<()> {
 pub fn run(app: &App, cmd: DaemonCmd) -> CliResult<()> {
     match cmd {
         DaemonCmd::Start => start(app),
-        DaemonCmd::Stop => stop(),
-        DaemonCmd::Status { json } => status(json),
+        DaemonCmd::Stop => stop(app),
+        DaemonCmd::Status { json } => status(app, json),
         DaemonCmd::Restart => {
-            stop()?;
+            stop(app)?;
             start(app)
         }
         DaemonCmd::Autostart { cmd } => autostart_cmd(&cmd),

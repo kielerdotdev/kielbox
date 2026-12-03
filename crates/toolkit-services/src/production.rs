@@ -212,6 +212,7 @@ mod tests {
             .capturer
             .capture(
                 &CaptureRequest {
+                    region_mode: None,
                     target: CaptureTarget::Region,
                     include_cursor: false,
                     hdr: Settings::default().capture.hdr,

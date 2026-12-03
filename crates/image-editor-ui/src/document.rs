@@ -9,6 +9,7 @@
 
 use std::{
     cell::Cell,
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -107,14 +108,40 @@ impl EditorDoc {
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("ssxe"));
+        const MAX_INPUT: u64 = 256 * 1024 * 1024;
+        let file = std::fs::File::open(path).map_err(|error| open_err(error.to_string()))?;
+        if file
+            .metadata()
+            .map_err(|error| open_err(error.to_string()))?
+            .len()
+            > MAX_INPUT
+        {
+            return Err(open_err("The input exceeds 256 MiB.".into()));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_INPUT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| open_err(error.to_string()))?;
+        if bytes.len() as u64 > MAX_INPUT {
+            return Err(open_err("The input exceeds 256 MiB.".into()));
+        }
         if is_project {
-            let doc = project::load(path).map_err(|e| open_err(e.to_string()))?;
+            let text = std::str::from_utf8(&bytes).map_err(|error| open_err(error.to_string()))?;
+            let doc = project::from_json(text).map_err(|e| open_err(e.to_string()))?;
             let mut d = Self::new(doc);
             d.source = Some(path.to_path_buf());
             d.project_path = Some(path.to_path_buf());
             return Ok(d);
         }
-        let bytes = std::fs::read(path).map_err(|e| open_err(e.to_string()))?;
+        let reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format()
+            .map_err(|error| open_err(error.to_string()))?;
+        let (width, height) = reader
+            .into_dimensions()
+            .map_err(|error| open_err(error.to_string()))?;
+        if u64::from(width) * u64::from(height) > 64_000_000 {
+            return Err(open_err("This image exceeds 64 megapixels.".into()));
+        }
         let frame = Frame::decode(&bytes).map_err(|e| open_err(e.to_string()))?;
         let mut d = Self::from_frame(frame).map_err(|e| open_err(e.to_string()))?;
         // An untouched, just-opened file has nothing to lose.

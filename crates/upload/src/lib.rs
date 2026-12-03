@@ -43,4 +43,6 @@ pub use progress::{NullProgress, ProgressSink, ThrottledProgress};
 pub use retry::{Jitter, RetryPolicy, RetryingUploader};
 pub use secrets::{InMemorySecretStore, SecretError, SecretStore};
 pub use shorten::ShorteningUploader;
-pub use types::{UploadKind, UploadRequest, UploadResult, UploadSource, Uploader, UrlShortener};
+pub use types::{
+    Delivery, UploadKind, UploadRequest, UploadResult, UploadSource, Uploader, UrlShortener,
+};

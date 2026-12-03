@@ -8,6 +8,7 @@
 
 use std::{
     path::{Path, PathBuf},
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
@@ -65,6 +66,9 @@ pub struct EditorApp {
     exiting: bool,
     /// Where the state file goes (`None` = the default location).
     prefs_path: Option<PathBuf>,
+    file_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    file_job: Option<mpsc::Receiver<FileResult>>,
+    close_after_file_job: bool,
 }
 
 impl std::fmt::Debug for EditorApp {
@@ -77,6 +81,11 @@ impl std::fmt::Debug for EditorApp {
 enum SaveTarget {
     Image(PathBuf),
     Project(PathBuf),
+}
+
+enum FileResult {
+    Open(PathBuf, Result<Box<EditorDoc>, String>),
+    Save(PathBuf, u64, Result<bool, ExportError>),
 }
 
 impl EditorApp {
@@ -112,9 +121,80 @@ impl EditorApp {
             temp_serial: 0,
             exiting: false,
             prefs_path: None,
+            file_wake: None,
+            file_job: None,
+            close_after_file_job: false,
         };
         app.install_document_state();
         app
+    }
+
+    /// Native windows run file reads and saves off the UI thread.
+    pub fn enable_file_worker(&mut self, wake: impl Fn() + Send + Sync + 'static) {
+        self.file_wake = Some(Arc::new(wake));
+    }
+
+    fn file_operation(&mut self, work: impl FnOnce() -> FileResult + Send + 'static) {
+        let Some(wake) = self.file_wake.clone() else {
+            self.complete_file_operation(work());
+            return;
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        let spawn = std::thread::Builder::new()
+            .name("image-editor-file".into())
+            .spawn(move || {
+                if let Ok(result) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+                    let _ = tx.send(result);
+                }
+                drop(tx);
+                wake();
+            });
+        match spawn {
+            Ok(_) => self.file_job = Some(rx),
+            Err(error) => {
+                self.state.after_save = None;
+                self.error("Could not start the file operation", error.to_string());
+            }
+        }
+    }
+
+    fn poll_file_operation(&mut self) {
+        let Some(job) = &self.file_job else { return };
+        match job.try_recv() {
+            Ok(result) => {
+                self.file_job = None;
+                self.complete_file_operation(result);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.file_job = None;
+                self.state.after_save = None;
+                self.error(
+                    "The file operation stopped",
+                    "Try the operation again.".into(),
+                );
+            }
+            Err(mpsc::TryRecvError::Empty) => return,
+        }
+        if self.close_after_file_job && self.file_job.is_none() && self.finished.is_none() {
+            self.close_after_file_job = false;
+            if self.state.dialog.is_none() {
+                self.request_close();
+            }
+        }
+    }
+
+    fn complete_file_operation(&mut self, result: FileResult) {
+        match result {
+            FileResult::Save(path, revision, result) => self.complete_save(&path, revision, result),
+            FileResult::Open(path, Ok(doc)) => {
+                self.state.prefs.last_dir = path.parent().map(Path::to_path_buf);
+                self.replace_document(*doc);
+                if matches!(self.state.dialog, Some(Dialog::Open(_))) {
+                    self.state.close_dialog();
+                }
+            }
+            FileResult::Open(_, Err(error)) => self.error("Cannot open the file", error),
+        }
     }
 
     /// Convenience for tests: fake services, ephemeral prefs.
@@ -180,6 +260,14 @@ impl EditorApp {
             theme::apply(ctx);
             self.themed = true;
         }
+        self.poll_file_operation();
+        if self.file_job.is_some() {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.close_after_file_job = true;
+            }
+            return;
+        }
         while let Some(reply) = self.services.dialogs.poll() {
             self.handle_dialog_reply(reply);
         }
@@ -216,6 +304,17 @@ impl EditorApp {
     /// Draws all panels, the canvas and the dialogs.
     pub fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        if self.file_job.is_some() {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.centered_and_justified(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Working with the file…");
+                    });
+                });
+            });
+            return;
+        }
         self.show_menubar(ui);
         self.show_toolbar(ui);
         self.show_props(ui);
@@ -540,11 +639,24 @@ impl EditorApp {
     /// Carries out one action.
     #[allow(clippy::too_many_lines)] // a flat dispatch table
     pub fn apply(&mut self, action: Action) {
-        // Actions that replace the document ask first when there is something to lose.
-        if action.replaces_document() && self.doc.is_dirty() && self.state.after_save.is_none() {
-            self.state.open_dialog(Dialog::Unsaved(Continuation::Run(action)));
+        if self.file_job.is_some() {
             return;
         }
+        // Actions that replace the document ask first when there is something to lose.
+        if action.replaces_document() {
+            self.doc.session.commit_text_edit();
+            self.refresh();
+            if self.doc.is_dirty() {
+                self.state
+                    .open_dialog(Dialog::Unsaved(Continuation::Run(action)));
+                return;
+            }
+        }
+        self.apply_inner(action);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn apply_inner(&mut self, action: Action) {
         match action {
             // ---- file ----
             Action::NewFromClipboard => match self.services.clipboard.image() {
@@ -559,16 +671,12 @@ impl EditorApp {
                 let dir = self.state.prefs.last_dir.clone();
                 self.services.dialogs.request(DialogPurpose::OpenDocument, dir.as_deref(), None);
             }
-            Action::OpenPath(p) => match EditorDoc::open(&p) {
-                Ok(d) => {
-                    self.state.prefs.last_dir = p.parent().map(Path::to_path_buf);
-                    self.replace_document(d);
-                    if matches!(self.state.dialog, Some(Dialog::Open(_))) {
-                        self.state.close_dialog();
-                    }
-                }
-                Err(e) => self.error("Cannot open the file", e.to_string()),
-            },
+            Action::OpenPath(path) => self.file_operation(move || {
+                let result = EditorDoc::open(&path)
+                    .map(Box::new)
+                    .map_err(|error| error.to_string());
+                FileResult::Open(path, result)
+            }),
             Action::Save => self.save(),
             Action::SaveAs => self.open_save_dialog(false),
             Action::SaveProject => match self.doc.project_path.clone() {
@@ -931,16 +1039,28 @@ impl EditorApp {
     fn write_to(&mut self, path: &Path, settings: export::ExportSettings) {
         self.doc.session.commit_text_edit();
         self.refresh();
-        let result = match SaveFormat::from_path(path) {
-            Some(SaveFormat::Project) => export::write_project(self.doc.doc(), path).map(|()| true),
-            Some(SaveFormat::Image(_)) => {
-                let frame = export::flatten(self.doc.doc());
-                export::write_image(&frame, path, settings).map(|()| false)
-            }
-            None => Err(ExportError::UnknownFormat(
-                path.extension().and_then(|e| e.to_str()).unwrap_or("").into(),
-            )),
-        };
+        let path = path.to_owned();
+        let document = self.doc.doc().clone();
+        let revision = self.doc.revision();
+        self.file_operation(move || {
+            let result = match SaveFormat::from_path(&path) {
+                Some(SaveFormat::Project) => export::write_project(&document, &path).map(|()| true),
+                Some(SaveFormat::Image(_)) => {
+                    let frame = export::flatten(&document);
+                    export::write_image(&frame, &path, settings).map(|()| false)
+                }
+                None => Err(ExportError::UnknownFormat(
+                    path.extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .into(),
+                )),
+            };
+            FileResult::Save(path, revision, result)
+        });
+    }
+
+    fn complete_save(&mut self, path: &Path, revision: u64, result: Result<bool, ExportError>) {
         match result {
             Ok(is_project) => {
                 if is_project {
@@ -948,18 +1068,18 @@ impl EditorApp {
                 } else {
                     self.doc.image_path = Some(path.to_path_buf());
                 }
-                self.doc.mark_saved();
+                if self.doc.revision() == revision {
+                    self.doc.mark_saved();
+                } else {
+                    self.state.after_save = None;
+                }
                 self.last_saved = Some(path.to_path_buf());
                 self.state.prefs.last_dir = path.parent().map(Path::to_path_buf);
                 self.state.toast(format!("Saved {}", path.display()));
                 if let Some(c) = self.state.after_save.take() {
                     match c {
                         Continuation::Close => self.finish_after_save(),
-                        Continuation::Run(a) => {
-                            self.state.after_save = Some(Continuation::Close);
-                            self.apply(a);
-                            self.state.after_save = None;
-                        }
+                        Continuation::Run(a) => self.apply_inner(a),
                     }
                 }
             }
@@ -994,11 +1114,9 @@ impl EditorApp {
                 Some(SaveTarget::Image(p) | SaveTarget::Project(p)) => {
                     self.state.after_save = Some(Continuation::Close);
                     self.write_to(&p, self.state.export_settings());
-                    self.state.after_save = None;
                 }
                 None => {
-                    // Ask where to save, then come back here.
-                    self.state.after_save = Some(Continuation::Run(Action::Done(Finish::Save)));
+                    self.state.after_save = Some(Continuation::Close);
                     self.open_save_dialog(false);
                 }
             },
@@ -1061,11 +1179,7 @@ impl EditorApp {
             UnsavedAnswer::Cancel => {}
             UnsavedAnswer::Discard => match cont {
                 Some(Continuation::Close) => self.request_close_discard(),
-                Some(Continuation::Run(act)) => {
-                    // Replace the document without asking again.
-                    self.doc.mark_saved();
-                    self.apply(act);
-                }
+                Some(Continuation::Run(act)) => self.apply_inner(act),
                 None => {}
             },
             UnsavedAnswer::Save => {

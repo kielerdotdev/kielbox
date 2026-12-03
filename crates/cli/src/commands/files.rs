@@ -69,12 +69,12 @@ fn run_files(
 
 /// `ssx post-file`.
 pub fn post_file(app: &App, args: PostFileArgs) -> CliResult<()> {
-    if args.coalesce && args.kind.is_none() && args.to.is_none() {
+    if args.coalesce && !args.json && args.kind.is_none() && args.to.is_none() {
         let action = match &args.workflow {
             Some(w) => PostAction::Workflow { workflow: w.clone() },
             None => PostAction::Upload,
         };
-        match forward_post_files(&args.paths, action) {
+        match forward_post_files(&app.paths, &args.paths, action) {
             Forward::Sent => {
                 tracing::info!("handed {} file(s) to the running ssx instance", args.paths.len());
                 return Ok(());
@@ -83,6 +83,10 @@ pub fn post_file(app: &App, args: PostFileArgs) -> CliResult<()> {
                 tracing::debug!("no running ssx instance, uploading from this process");
             }
             Forward::Failed(why) => tracing::warn!("{why}; uploading from this process instead"),
+            Forward::Uncertain(why) => {
+                return Err(CliError::new(why)
+                    .hint("Check the running app and upload history before retrying this batch"));
+            }
         }
     }
     let settings = app.load_settings()?;
@@ -99,13 +103,17 @@ pub fn post_video(app: &App, args: PostVideoArgs) -> CliResult<()> {
     // Uses `post_file` rather than the engine's recording input: that input treats the file
     // as one ssx just recorded, and such files are eligible for `delete_local_file`. A video
     // the user picked must never be deleted.
-    if let Err(e) =
-        apply_destination_flags(&mut wf, &settings, args.to.as_deref(), Some(KindArg::Video))
+    if let Some(path) = args
+        .paths
+        .iter()
+        .find(|p| !workflows::workflow::is_video_path(p))
     {
-        // No video and no file destination configured: the engine explains the same thing per
-        // file, with better context, so this is not worth failing early for.
-        tracing::debug!("{e}");
+        return Err(
+            CliError::usage(format!("{} is not a supported video file", path.display()))
+                .hint("Use post-file for other media and folders"),
+        );
     }
+    apply_destination_flags(&mut wf, &settings, args.to.as_deref(), Some(KindArg::Video))?;
     let session = Session::new(app, settings)?;
     run_files(app, &session, &wf, args.paths, &[], args.json)
 }

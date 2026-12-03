@@ -15,7 +15,7 @@
     "cf-typegen": "wrangler types",
     "migrate": "wrangler d1 migrations apply DB --local --env dev",
     "migrate:remote": "wrangler d1 migrations apply DB --remote",
-    "deploy": "npm run build && wrangler deploy"
+    "deploy": "npm run build && node scripts/verify-deploy-config.mjs && wrangler deploy"
   },
   "dependencies": {
     "@base-ui/react": "1.9.0",

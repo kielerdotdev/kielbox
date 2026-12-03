@@ -4,7 +4,12 @@
 //! `<config dir>/uploaders/<name>.sxcu`, so the set of destinations is visible, backed up
 //! and hand-editable together with `settings.toml`; the file stem is the uploader name.
 
-use std::path::{Path, PathBuf};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+use upload::sxcu::CustomUploader;
 
 use super::config::{self, Built};
 
@@ -96,6 +101,67 @@ pub struct Imported {
     pub warnings: Vec<String>,
 }
 
+/// Validates a definition for a new import and reports credentials by field name only.
+pub fn read_import(path: &Path) -> Result<(CustomUploader, Vec<String>), String> {
+    let (definition, mut warnings) = config::read_sxcu(path)?;
+    let checked = [
+        ("Headers", &definition.headers),
+        ("Parameters", &definition.parameters),
+        ("Arguments", &definition.arguments),
+    ];
+    for (group, fields) in checked {
+        for (field, value) in fields {
+            let name: String = field
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .flat_map(char::to_lowercase)
+                .collect();
+            let sensitive = matches!(
+                name.as_str(),
+                "authorization"
+                    | "proxyauthorization"
+                    | "cookie"
+                    | "apikey"
+                    | "key"
+                    | "accesskey"
+                    | "password"
+                    | "auth"
+                    | "authkey"
+                    | "session"
+                    | "signature"
+            ) || ["apikey", "token", "secret", "password"]
+                .iter()
+                .any(|suffix| name.ends_with(suffix));
+            if sensitive
+                && !value.is_empty()
+                && !value
+                    .strip_prefix(config::KEYRING_PREFIX)
+                    .is_some_and(valid_uploader_name)
+            {
+                return Err(format!(
+                    "{group}.{field} may contain a credential. Store its value in the OS credential store and replace the entire value with keyring:NAME before importing."
+                ));
+            }
+        }
+    }
+    let authority = definition
+        .request_url
+        .split_once("://")
+        .map_or(&definition.request_url[..], |(_, rest)| rest)
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    if authority.contains('@') {
+        return Err("The request URL contains embedded credentials. Move authentication into a header with a keyring reference before importing.".into());
+    }
+    if !definition.data.is_empty() || !definition.extra.is_empty() {
+        warnings.push(
+            "Review custom body data and additional settings for credentials before import.".into(),
+        );
+    }
+    Ok((definition, warnings))
+}
+
 /// Validates `source` and copies it to `<config dir>/uploaders/<name>.sxcu`.
 ///
 /// The name is `name` if given, else derived from the file's `Name` (or its file stem). An
@@ -106,7 +172,7 @@ pub fn import_sxcu(
     name: Option<&str>,
     overwrite: bool,
 ) -> Result<Imported, ImportError> {
-    let (def, warnings) = config::read_sxcu(source).map_err(ImportError::Invalid)?;
+    let (def, warnings) = read_import(source).map_err(ImportError::Invalid)?;
     let display_name = def.display_name();
     let name = match name {
         Some(n) if valid_uploader_name(n) => n.to_owned(),
@@ -127,10 +193,34 @@ pub fn import_sxcu(
     // Re-serialise instead of copying bytes: the stored file is then always in the canonical
     // ShareX form, whatever quirks (BOM, odd key case) the original had.
     let text = def.to_json_string();
-    let write = |source| ImportError::Write { path: dest.clone(), source };
-    std::fs::create_dir_all(sxcu_dir(config_dir)).map_err(write)?;
-    workflows::settings::atomic_write(&dest, text.as_bytes()).map_err(write)?;
-    Ok(Imported { name, path: dest, display_name, warnings })
+    let write = |source| ImportError::Write {
+        path: dest.clone(),
+        source,
+    };
+    let folder = sxcu_dir(config_dir);
+    std::fs::create_dir_all(&folder).map_err(write)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(&folder).map_err(write)?;
+    temporary.write_all(text.as_bytes()).map_err(write)?;
+    temporary.as_file().sync_all().map_err(write)?;
+    if overwrite {
+        temporary
+            .persist(&dest)
+            .map_err(|error| write(error.error))?;
+    } else {
+        temporary.persist_noclobber(&dest).map_err(|error| {
+            if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+                ImportError::Exists(dest.clone())
+            } else {
+                write(error.error)
+            }
+        })?;
+    }
+    Ok(Imported {
+        name,
+        path: dest,
+        display_name,
+        warnings,
+    })
 }
 
 /// Removes the imported `.sxcu` called `name`. Returns `false` if there was none.
@@ -163,6 +253,34 @@ mod tests {
         assert!(valid_uploader_name("a.b_c-d"));
         for bad in ["", "a b", "a/b", "a\\b", &"x".repeat(65)] {
             assert!(!valid_uploader_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn import_rejects_literal_credentials_and_accepts_references() {
+        let config = tempfile::tempdir().unwrap();
+        let source = config.path().join("source.sxcu");
+        let text = GOOD.replace(
+            r#""RequestMethod""#,
+            r#""Headers":{"Authorization":"credential-fixture"},"RequestMethod""#,
+        );
+        std::fs::write(&source, &text).unwrap();
+        let error = import_sxcu(config.path(), &source, None, false).unwrap_err();
+        assert!(error.to_string().contains("Headers.Authorization"));
+        assert!(!error.to_string().contains("credential-fixture"));
+        std::fs::write(
+            &source,
+            text.replace("credential-fixture", "keyring:test-auth"),
+        )
+        .unwrap();
+        let imported = import_sxcu(config.path(), &source, None, false).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                imported.path.metadata().unwrap().permissions().mode() & 0o077,
+                0
+            );
         }
     }
 

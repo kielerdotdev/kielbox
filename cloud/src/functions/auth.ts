@@ -9,15 +9,14 @@ import { env } from 'cloudflare:workers'
 import { authenticate } from '../server/auth/access'
 import { buildServices } from '../server/context'
 import { loadConfig, type AppEnv } from '../server/env'
-
-export const UNAUTHORIZED_MESSAGE = 'unauthorized'
+import { ACCESS_REQUIRED } from '../lib/access-session'
 
 export const authMiddleware = createMiddleware({ type: 'function' }).server(async ({ next }) => {
   const appEnv = env as unknown as AppEnv
   const request = getRequest()
   const config = loadConfig(appEnv)
   const identity = await authenticate(request, config)
-  if (!identity) throw new Error(UNAUTHORIZED_MESSAGE)
+  if (!identity) throw new Error(ACCESS_REQUIRED)
   return next({
     context: { identity, services: buildServices(appEnv, new URL(request.url), config) },
   })

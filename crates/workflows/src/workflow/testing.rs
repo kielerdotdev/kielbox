@@ -526,6 +526,7 @@ impl Uploaders for MockUploaders {
             return Ok(UploadOutcome::url(""));
         }
         Ok(UploadOutcome {
+            delivery: Some(super::Delivery::Remote),
             url: format!("https://{}.test/{}", req.destination, req.file_name),
             thumbnail_url: Some(format!("https://{}.test/t/{}", req.destination, req.file_name)),
             deletion_url: Some(format!("https://{}.test/del/{}", req.destination, req.file_name)),
@@ -703,7 +704,11 @@ pub struct MockZipper {
 }
 
 impl Zipper for MockZipper {
-    fn zip_folder(&self, folder: &Path, _cancel: &CancelToken) -> Result<PathBuf, ServiceError> {
+    fn zip_folder(
+        &self,
+        folder: &Path,
+        _cancel: &CancelToken,
+    ) -> Result<super::TemporaryArchive, ServiceError> {
         self.log.push(format!("zip:{}", folder.display()));
         if let Some(f) = lock(&self.fail).as_ref() {
             return Err(f.error());
@@ -711,11 +716,14 @@ impl Zipper for MockZipper {
         let name = folder
             .file_name()
             .map_or_else(|| "folder".to_owned(), |n| n.to_string_lossy().into_owned());
-        Ok(self.fs.write_unique(
-            Path::new("/tmp/ssx-zip"),
-            &format!("{name}.zip"),
-            b"PK fake zip",
-        )?)
+        self.fs
+            .write_unique(
+                Path::new("/tmp/ssx-zip"),
+                &format!("{name}.zip"),
+                b"PK fake zip",
+            )
+            .map(super::TemporaryArchive::new)
+            .map_err(ServiceError::from)
     }
 }
 

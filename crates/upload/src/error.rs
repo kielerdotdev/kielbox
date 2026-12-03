@@ -11,6 +11,12 @@ use crate::types::UploadKind;
 /// Everything that can go wrong while uploading.
 #[derive(Debug, thiserror::Error)]
 pub enum UploadError {
+    /// Connection establishment failed before the request was sent.
+    #[error("connection error: {message}")]
+    Connect {
+        /// Redacted transport error.
+        message: String,
+    },
     /// The request never produced an HTTP response (DNS, connect, TLS, reset, timeout...).
     #[error("network error: {message}")]
     Network {
@@ -105,6 +111,11 @@ impl UploadError {
         Self::Io { context: context.into(), source }
     }
 
+    /// Whether retrying does not depend on the operation being idempotent.
+    pub fn can_retry_without_idempotency(&self) -> bool {
+        matches!(self, Self::Connect { .. } | Self::RateLimited { .. })
+    }
+
     /// Whether repeating the *same* request has a realistic chance of succeeding.
     ///
     /// Transient transport failures, 408/425/429 and 5xx (except 501/505, which are
@@ -112,7 +123,7 @@ impl UploadError {
     /// responses are not: repeating them only wastes time or hammers a server.
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::Network { .. } | Self::RateLimited { .. } => true,
+            Self::Connect { .. } | Self::Network { .. } | Self::RateLimited { .. } => true,
             Self::Http { status, .. } => {
                 matches!(*status, 408 | 425 | 429 | 500 | 502 | 503 | 504 | 507..=599)
                     && !matches!(*status, 501 | 505)

@@ -1,7 +1,7 @@
 //! Existing annotation actor, with Rune pointer/key input and a bounded raster preview.
 use crate::{
     rune_theme::{self as theme, Btn, c, icons},
-    rune_ui::{JobResult, State as AppState, color},
+    rune_ui::{JobResult, NoticeKind, State as AppState, color},
 };
 use rune::{El, Key, KeyEvent, NativeSurface, TextEdit, col, el, row};
 use std::{path::PathBuf, sync::mpsc};
@@ -21,6 +21,8 @@ pub struct Annotation {
     pub has_objects: bool,
     active: a::Tool,
     save_path: Option<PathBuf>,
+    export_dialog_open: bool,
+    export_consent: Option<crate::rune_cloud::CaptureConsent>,
     pub message: String,
     pub text: TextEdit,
     serial: u64,
@@ -33,6 +35,8 @@ pub struct Annotation {
     saved_revision: u64,
     recovered_revision: u64,
     checkpoint_pending: bool,
+    recovery_failed: bool,
+    confirm_discard: bool,
     recovery_path: PathBuf,
     cursor: a::PointF,
     anchor: bool,
@@ -64,8 +68,7 @@ impl Annotation {
                 "image-{time}-{}-{sequence}.ssxe",
                 std::process::id()
             ));
-        let saved_revision = u64::from(matches!(&source, Source::Project(_)));
-        Self::with_recovery(Actor::new(source), wake, recovery_path, saved_revision)
+        Self::with_recovery(Actor::new(source), wake, recovery_path, 1)
     }
     pub fn desktop(frame: Frame, wake: rune::Waker) -> anyhow::Result<Self> {
         Self::with_recovery(Actor::desktop(frame), wake, PathBuf::new(), 0)
@@ -90,6 +93,8 @@ impl Annotation {
             has_objects: false,
             active: a::Tool::Select,
             save_path: None,
+            export_dialog_open: false,
+            export_consent: None,
             message: String::new(),
             text: TextEdit::new(""),
             serial: 0,
@@ -101,6 +106,8 @@ impl Annotation {
             saved_revision,
             recovered_revision: 0,
             checkpoint_pending: false,
+            recovery_failed: false,
+            confirm_discard: false,
             recovery_path,
             cursor: a::PointF::new(0.0, 0.0),
             anchor: false,
@@ -144,6 +151,10 @@ impl Annotation {
     /// Returns true only when the current editable revision is on disk.
     /// Call again after poll has processed the checkpoint acknowledgement.
     pub fn prepare_to_leave(&mut self) -> bool {
+        if self.export_dialog_open || self.save_path.is_some() {
+            self.message = "Finish choosing where to export the image before closing.".into();
+            return false;
+        }
         if !self.finish_placement() {
             return false;
         }
@@ -376,6 +387,8 @@ impl Annotation {
             }
             match result {
                 Ok(()) if recovery => {
+                    self.recovery_failed = false;
+                    self.confirm_discard = false;
                     self.recovered_revision = revision;
                     self.message = format!(
                         "Editable recovery saved at {}. Close or quit again to leave. Recovery retains original pixels.",
@@ -383,6 +396,8 @@ impl Annotation {
                     );
                 }
                 Ok(()) => {
+                    self.recovery_failed = false;
+                    self.confirm_discard = false;
                     self.saved_revision = revision;
                     self.message = format!(
                         "Editable project saved at {}. Original pixels are retained.",
@@ -393,6 +408,7 @@ impl Annotation {
                     }
                 }
                 Err(error) => {
+                    self.recovery_failed |= recovery;
                     self.message = format!(
                         "Editable save failed: {error}. Your work is still open. Retry Save editable or close to retry recovery."
                     )
@@ -405,15 +421,21 @@ impl Annotation {
             match event {
                 Event::Accepted(frame) | Event::Copied(frame) => self.accepted = Some(frame),
                 Event::Saved(path) => self.message = format!("Saved {}", path.display()),
-                Event::Error(e) => self.message = e,
+                Event::Error(e) => {
+                    self.save_path = None;
+                    self.export_consent = None;
+                    self.message = e;
+                }
                 _ => {}
             }
         }
         changed
     }
-    pub fn take_save(&mut self) -> Option<(PathBuf, Frame)> {
+    pub fn take_save(
+        &mut self,
+    ) -> Option<(PathBuf, Frame, Option<crate::rune_cloud::CaptureConsent>)> {
         let frame = self.accepted.take()?;
-        Some((self.save_path.take()?, frame))
+        Some((self.save_path.take()?, frame, self.export_consent.take()))
     }
 }
 pub(crate) fn tool_icon(tool: a::Tool) -> &'static rune::Icon {
@@ -499,7 +521,7 @@ pub fn view(s: &AppState) -> El {
         .child(theme::small(if a.dirty() {
             "Unsaved editable work"
         } else {
-            "Editable saved"
+            "No unsaved edits"
         }))
         .child(theme::spacer())
         .child(
@@ -542,11 +564,11 @@ pub fn view(s: &AppState) -> El {
                 .on(|_, tx| {
                     tx.save_file(
                         rune::FileDialogOptions::default().filter("Annotation project", &["ssxe"]),
-                        |s: &mut AppState, result, _| {
-                            if let Ok(Some(path)) = result
-                                && let Some(a) = &mut s.editor.annotation
-                            {
-                                a.save_editable(path);
+                        |s: &mut AppState, result, _| match result {
+                            Ok(Some(path)) => {
+                                if let Some(a) = &mut s.editor.annotation {
+                                    a.save_editable(path);
+                                }
                             }
                         },
                     )
@@ -556,18 +578,31 @@ pub fn view(s: &AppState) -> El {
         .child(
             Btn::new("annotation-save", "Export PNG…")
                 .primary()
-                .on(|_, tx| {
+                .disabled(a.export_dialog_open || a.save_path.is_some())
+                .on(|s, tx| {
+                    let consent = crate::rune_cloud::capture_consent(s);
+                    let Some(a) = &mut s.editor.annotation else {
+                        return;
+                    };
+                    if a.export_dialog_open || a.save_path.is_some() {
+                        return;
+                    }
+                    a.export_dialog_open = true;
                     tx.save_file(
                         rune::FileDialogOptions::default().filter("PNG", &["png"]),
-                        |s: &mut AppState, result, _| match result {
-                            Ok(Some(path)) => {
-                                if let Some(a) = &mut s.editor.annotation {
+                        move |s: &mut AppState, result, _| {
+                            let Some(a) = &mut s.editor.annotation else {
+                                return;
+                            };
+                            a.export_dialog_open = false;
+                            match result {
+                                Ok(Some(path)) if a.queue(Command::Accept) => {
                                     a.save_path = Some(path);
-                                    a.send(Command::Accept);
+                                    a.export_consent = consent;
                                 }
+                                Err(e) => a.message = e.to_string(),
+                                _ => {}
                             }
-                            Err(e) => s.notice = e.to_string(),
-                            _ => {}
                         },
                     )
                 })
@@ -700,13 +735,43 @@ pub fn view(s: &AppState) -> El {
     if !a.message.is_empty() {
         page = page.child(theme::small(a.message.clone()).px(24.0).pb(14.0));
     }
+    if a.recovery_failed && a.dirty() {
+        page = page.child(
+            row().px(24.0).pb(12.0).child(
+                Btn::new(
+                    "annotation-discard",
+                    if a.confirm_discard {
+                        "Confirm discard and close"
+                    } else {
+                        "Discard unsaved edits…"
+                    },
+                )
+                .on(|s, _| {
+                    let Some(a) = s.editor.annotation.as_mut() else {
+                        return;
+                    };
+                    if a.confirm_discard && !a.checkpoint_pending {
+                        a.saved_revision = a.revision;
+                        if s.editor.close() {
+                            s.go(crate::rune_ui::Page::Library);
+                        }
+                    } else {
+                        a.confirm_discard = true;
+                    }
+                })
+                .build(),
+            ),
+        );
+    }
     page
 }
 pub fn flush_save(s: &mut AppState) {
-    if let Some((path, frame)) = s.editor.annotation.as_mut().and_then(Annotation::take_save) {
+    if let Some((path, frame, consent)) =
+        s.editor.annotation.as_mut().and_then(Annotation::take_save)
+    {
         s.job(move || {
             toolkit::utilities::save_image(&path, &frame)
-                .map(|_| JobResult::Notice(format!("Saved {}", path.display())))
+                .map(|_| JobResult::Saved(path, consent))
                 .map_err(|e| format!("{e:#}"))
         });
     }

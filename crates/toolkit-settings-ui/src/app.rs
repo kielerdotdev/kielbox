@@ -357,16 +357,36 @@ impl SettingsApp {
             self.model.issues().clone().without_known_uploader_hints(|n| registry.get(n).is_some());
         let dirty_pages = self.model.dirty_pages();
 
-        egui::Panel::left("nav")
-            .exact_size(200.0)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::BAR_BG)
-                    .inner_margin(egui::Margin::symmetric(10, 12)),
-            )
-            .show(ui, |ui| self.nav(ui, &issues, &dirty_pages));
+        if ui.available_width() < 780.0 {
+            egui::Panel::top("nav-compact").show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for page in Page::ALL {
+                        let (errors, _) = issues.counts_for(page);
+                        let mut label = page.label().to_owned();
+                        if dirty_pages.contains(&page) {
+                            label.push_str(" *");
+                        }
+                        if errors > 0 {
+                            label.push_str(&format!(" ({errors})"));
+                        }
+                        if ui.selectable_label(self.page == page, label).clicked() {
+                            self.page = page;
+                        }
+                    }
+                });
+            });
+        } else {
+            egui::Panel::left("nav")
+                .exact_size(200.0)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::BAR_BG)
+                        .inner_margin(egui::Margin::symmetric(10, 12)),
+                )
+                .show(ui, |ui| self.nav(ui, &issues, &dirty_pages));
+        }
 
         egui::Panel::bottom("footer")
             .frame(

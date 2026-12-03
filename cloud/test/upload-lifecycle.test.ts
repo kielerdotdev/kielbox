@@ -1,9 +1,10 @@
 import { expect, it, vi } from 'vitest'
-import { runCleanup } from '../src/server/cleanup'
+import { runCleanup, STORAGE_RECHECK_MS } from '../src/server/cleanup'
 import { buildServices } from '../src/server/context'
 import { getItem } from '../src/server/db/items'
 import { MIB } from '../src/server/env'
 import { abortUpload, completeUpload, createUpload } from '../src/server/services/uploads'
+import { deleteItem } from '../src/server/services/items'
 import { StorageError } from '../src/server/storage/signer'
 import { APP, app, baseEnv, bytes, call } from './helpers'
 
@@ -79,6 +80,18 @@ it('keeps completed media when cron and abort act after the cron scan', async ()
   const media = await call(app(`/api/items/${id}/media`))
   expect(media.status).toBe(200)
   expect(new Uint8Array(await media.arrayBuffer())).toEqual(bytes(input.size))
+})
+
+it('hides deleted media even when object deletion fails and retries storage independently', async () => {
+  const { svc, row, id } = await setup()
+  await completeUpload(svc, id, undefined)
+  const bucket = override(svc.bucket, { delete: vi.fn().mockRejectedValueOnce(new Error('transient storage failure')) })
+  await deleteItem({ ...svc, bucket }, id)
+  expect(await getItem(svc.db, id)).toBeNull()
+  expect((await call(app(`/api/items/${id}/media`))).status).toBe(404)
+  expect(await svc.bucket.head(row.object_key)).not.toBeNull()
+  await runCleanup({ ...svc, now: () => svc.now() + STORAGE_RECHECK_MS + 1 })
+  expect(await svc.bucket.head(row.object_key)).toBeNull()
 })
 
 it.each(['abort', 'cron'] as const)('rejects completion when %s claims cleanup during the storage check', async (winner) => {

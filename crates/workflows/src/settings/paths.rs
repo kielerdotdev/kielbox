@@ -11,6 +11,7 @@ use std::{
 };
 
 use directories::ProjectDirs;
+use sha2::{Digest, Sha256};
 
 /// Environment variable that overrides the config directory.
 pub const CONFIG_DIR_ENV: &str = "SSX_CONFIG_DIR";
@@ -61,7 +62,37 @@ impl Paths {
     /// Everything under one root: config in `root`, data in `root/data`.
     pub fn rooted_at(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
-        Self { data_dir: root.join("data"), config_dir: root }
+        Self {
+            data_dir: root.join("data"),
+            config_dir: root,
+        }
+    }
+
+    /// Local daemon identity for the same config and data roots.
+    pub fn instance_id(&self) -> String {
+        fn resolved(path: &Path) -> PathBuf {
+            std::fs::canonicalize(path).unwrap_or_else(|_| {
+                if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+                    && !parent.as_os_str().is_empty()
+                {
+                    return resolved(parent).join(name);
+                }
+                std::path::absolute(path).unwrap_or_else(|_| path.to_owned())
+            })
+        }
+
+        let config = resolved(&self.config_dir);
+        let data = resolved(&self.data_dir);
+        let mut hash = Sha256::new();
+        hash.update(config.as_os_str().as_encoded_bytes());
+        hash.update([0]);
+        hash.update(data.as_os_str().as_encoded_bytes());
+        let digest = hash.finalize();
+        let suffix = digest[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        format!("ssx-{suffix}")
     }
 
     /// `settings.toml`.
@@ -95,6 +126,16 @@ impl AsRef<Path> for Paths {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daemon_identity_follows_the_profile_before_and_after_first_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = Paths::rooted_at(temp.path().join("first"));
+        let id = profile.instance_id();
+        assert_ne!(id, Paths::rooted_at(temp.path().join("second")).instance_id());
+        profile.ensure().unwrap();
+        assert_eq!(id, profile.instance_id());
+    }
 
     #[test]
     fn env_override_relocates_everything() {

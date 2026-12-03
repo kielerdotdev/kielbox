@@ -1,7 +1,7 @@
 /**
- * Kielbox Cloud Worker. Everything below is a placeholder: real ids, hostnames and routes
- * belong in the owner's deployment (an untracked wrangler.local.jsonc or `--var` flags), never
- * in git. See README.md.
+ * Kielbox Cloud Worker. Replace deployment placeholders in a private local edit of
+ * this file before building. Vite reads this tracked path and emits the deployment
+ * config that npm run deploy validates. See README.md.
  */
 {
 	"$schema": "node_modules/wrangler/config-schema.json",
@@ -9,7 +9,7 @@
 	"main": "./src/server.ts",
 	"compatibility_date": "2025-09-02",
 	"compatibility_flags": ["nodejs_compat"],
-	"observability": { "enabled": true },
+	"observability": { "enabled": true, "logs": { "invocation_logs": false } },
 	// A *.workers.dev URL would sit outside Cloudflare Access.
 	"workers_dev": false,
 	"preview_urls": false,

@@ -329,6 +329,7 @@ impl Uploader for HttpUploader {
             )));
         }
         Ok(UploadResult {
+            delivery: crate::Delivery::Unverified,
             url: public,
             thumbnail_url: None,
             deletion_url: None,

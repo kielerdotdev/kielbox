@@ -229,13 +229,11 @@ impl SecretStore for LayeredSecretStore {
 
     fn set(&self, key: &str, value: &str) -> Result<(), SecretError> {
         if let Some(p) = &self.primary {
-            match p.set(key, value) {
-                Ok(()) => return Ok(()),
-                Err(e) => self.warn_once(&format!("the {} refused the secret ({e})", p.name())),
-            }
-        } else {
-            self.warn_once("there is no OS credential store");
+            return p.set(key, value).map_err(|e| {
+                SecretError(format!("the {} refused to store {key:?}: {e}", p.name()))
+            });
         }
+        self.warn_once("there is no OS credential store");
         self.memory.set(key, value)
     }
 
@@ -369,12 +367,15 @@ mod tests {
     }
 
     #[test]
-    fn a_backend_that_fails_at_runtime_degrades_to_memory() {
+    fn a_backend_that_refuses_a_write_reports_failure_without_a_memory_copy() {
         let s = LayeredSecretStore::with_backend(Box::new(Broken)).with_env(|_| None);
-        assert_eq!(s.get("k").unwrap(), None, "read errors are logged, not propagated");
-        s.set("k", "v").unwrap();
-        assert_eq!(s.get("k").unwrap().as_deref(), Some("v"));
-        // Deleting is the one operation that must not pretend to succeed.
+        assert_eq!(
+            s.get("k").unwrap(),
+            None,
+            "read errors are logged, not propagated"
+        );
+        assert!(s.set("k", "v").is_err());
+        assert_eq!(s.get("k").unwrap(), None);
         assert!(s.delete("k").is_err());
     }
 

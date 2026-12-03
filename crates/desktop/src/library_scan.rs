@@ -58,7 +58,7 @@ pub struct LibraryScanner {
 }
 
 impl LibraryScanner {
-    pub fn new() -> Self {
+    pub fn new() -> std::io::Result<Self> {
         let latest = Arc::new(AtomicU64::new(0));
         let stopped = Arc::new(AtomicBool::new(false));
         let pending = Arc::new(Mutex::new(None::<Pending>));
@@ -92,11 +92,10 @@ impl LibraryScanner {
                         }
                     }
                 }
-            })
-            .expect("start Library scan worker");
+            })?;
         // Intentionally detached: a disconnected network filesystem may block an
         // OS call. The worker owns only bounded request/result slots and no UI.
-        Self {
+        Ok(Self {
             latest,
             stopped,
             pending,
@@ -104,7 +103,7 @@ impl LibraryScanner {
             wake: Some(wake),
             revision: 0,
             applied: 0,
-        }
+        })
     }
 
     pub fn request(&mut self, request: ScanRequest) {
@@ -298,7 +297,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let old = directory.path().join("old.png");
         let current = directory.path().join("current.png");
-        let mut scanner = LibraryScanner::new();
+        let mut scanner = LibraryScanner::new().unwrap();
         scanner.request(ScanRequest {
             root: directory.path().join("missing"),
             toolkit_files: vec![],
@@ -362,7 +361,7 @@ mod tests {
 
     #[test]
     fn terminal_cancel_rejects_late_result_and_cannot_admit_another_request() {
-        let mut scanner = LibraryScanner::new();
+        let mut scanner = LibraryScanner::new().unwrap();
         scanner.cancel();
         let revision = scanner.revision;
         // Model the worker passing its cancellation check immediately before

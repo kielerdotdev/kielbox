@@ -379,6 +379,27 @@ fn offline_edit_path_variants(path: &Path) -> Vec<PathBuf> {
 pub fn backup_edits(media: &Path) -> anyhow::Result<Option<PathBuf>> {
     backup_sidecar(&edit_path_for_open(media))
 }
+/// Move an unreadable or intentionally reset edit to adjacent recovery storage.
+/// The move is no-clobber so a prior recovery and the source media stay intact.
+pub(crate) fn quarantine_edit_sidecar(sidecar: &Path) -> anyhow::Result<Option<PathBuf>> {
+    let metadata = match std::fs::symlink_metadata(sidecar) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    anyhow::ensure!(
+        metadata.is_file() && !metadata.file_type().is_symlink(),
+        "The edit sidecar is not a regular file"
+    );
+    let parent = sidecar.parent().unwrap_or(Path::new("."));
+    let recovery = tempfile::Builder::new()
+        .prefix(".kielbox-edit-recovery-")
+        .tempdir_in(parent)?;
+    let destination = recovery.path().join(sidecar.file_name().unwrap());
+    move_file_noclobber(sidecar, &destination)?;
+    recovery.keep();
+    Ok(Some(destination))
+}
 /// Worker-only recovery copy of the newest unsaved edits. Never publishes over
 /// either the source or its existing sidecar, even if autosave is unavailable.
 pub fn backup_pending_edits(
@@ -520,6 +541,43 @@ pub struct TrashRecovery {
     pub moves: Vec<(PathBuf, PathBuf)>,
     pub warnings: Vec<String>,
 }
+pub(crate) type TrashEntry = Vec<(PathBuf, PathBuf)>;
+
+impl TrashRecovery {
+    pub(crate) fn entries(self) -> Vec<TrashEntry> {
+        let mut associated = std::collections::BTreeMap::new();
+        for (source, destination) in &self.moves {
+            if !is_image_recovery(source) {
+                associated.insert(
+                    (
+                        destination.parent().map(Path::to_owned),
+                        image_recovery_path(source),
+                    ),
+                    source.clone(),
+                );
+            }
+        }
+        let mut grouped: std::collections::BTreeMap<_, TrashEntry> =
+            std::collections::BTreeMap::new();
+        for (source, destination) in self.moves {
+            let batch = destination.parent().map(Path::to_owned);
+            let original = associated
+                .get(&(batch.clone(), source.clone()))
+                .unwrap_or(&source);
+            grouped
+                .entry((original.clone(), batch))
+                .or_default()
+                .push((source, destination));
+        }
+        grouped
+            .into_values()
+            .map(|mut entry| {
+                entry.sort_by_key(|(source, _)| is_image_recovery(source));
+                entry
+            })
+            .collect()
+    }
+}
 fn safe_restore_parent(source: &Path, root: &Path) -> bool {
     if !source.starts_with(root)
         || source.starts_with(root.join(".trash"))
@@ -537,6 +595,12 @@ fn safe_restore_parent(source: &Path, root: &Path) -> bool {
 }
 /// A bad or obsolete batch never prevents recovery of unrelated captures.
 pub fn trash_recovery(root: &Path) -> anyhow::Result<TrashRecovery> {
+    trash_recovery_with_cancel(root, || false)
+}
+pub(crate) fn trash_recovery_with_cancel(
+    root: &Path,
+    cancelled: impl Fn() -> bool,
+) -> anyhow::Result<TrashRecovery> {
     let mut result = TrashRecovery::default();
     let root = match root.canonicalize() {
         Ok(root) => root,
@@ -550,6 +614,7 @@ pub fn trash_recovery(root: &Path) -> anyhow::Result<TrashRecovery> {
         Err(e) => return Err(e.into()),
     };
     for entry in entries {
+        anyhow::ensure!(!cancelled(), "Trash scan cancelled");
         let batch_result = (|| -> anyhow::Result<()> {
             let entry = entry?;
             if !entry.file_type()?.is_dir() {
@@ -578,6 +643,9 @@ pub fn trash_recovery(root: &Path) -> anyhow::Result<TrashRecovery> {
                 journal.display()
             );
             for (source, destination) in record.moves {
+                if cancelled() {
+                    break;
+                }
                 let item = (|| -> anyhow::Result<()> {
                     anyhow::ensure!(
                         destination.parent() == Some(batch.as_path()),
@@ -616,26 +684,57 @@ pub fn recoverable_trash(root: &Path) -> anyhow::Result<Vec<(PathBuf, PathBuf)>>
     Ok(trash_recovery(root)?.moves)
 }
 
-pub fn restore(moved: &mut Vec<(PathBuf, PathBuf)>) -> anyhow::Result<()> {
+fn validate_restore(source: &Path, destination: &Path) -> anyhow::Result<PathBuf> {
+    anyhow::ensure!(
+        !source.try_exists()?,
+        "A file already exists at the original location"
+    );
+    let root = destination
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .ok_or_else(|| anyhow::anyhow!("Invalid trash location"))?
+        .canonicalize()?;
+    anyhow::ensure!(
+        safe_restore_parent(source, &root),
+        "Unsafe restore destination"
+    );
+    let metadata = std::fs::symlink_metadata(destination)?;
+    anyhow::ensure!(
+        metadata.is_file() && !metadata.file_type().is_symlink(),
+        "The trashed file is unavailable"
+    );
+    Ok(root)
+}
+
+pub fn restore(moved: &mut TrashEntry) -> anyhow::Result<()> {
+    for (source, destination) in moved.iter() {
+        validate_restore(source, destination)?;
+    }
+    let mut restored: TrashEntry = Vec::new();
     while let Some((source, destination)) = moved.last() {
-        anyhow::ensure!(
-            !source.exists(),
-            "A file already exists at the original location"
-        );
-        let root = destination
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
-            .ok_or_else(|| anyhow::anyhow!("Invalid trash location"))?
-            .canonicalize()?;
-        anyhow::ensure!(
-            safe_restore_parent(source, &root),
-            "Unsafe restore destination"
-        );
-        std::fs::create_dir_all(source.parent().unwrap())?;
-        anyhow::ensure!(safe_restore_parent(source, &root), "Restore parent changed");
-        move_file_noclobber(destination, source)?;
-        moved.pop();
+        let result = (|| {
+            let root = validate_restore(source, destination)?;
+            std::fs::create_dir_all(source.parent().unwrap())?;
+            anyhow::ensure!(safe_restore_parent(source, &root), "Restore parent changed");
+            move_file_noclobber(destination, source)
+        })();
+        if let Err(error) = result {
+            let mut rollback_error = None;
+            for (source, destination) in restored.into_iter().rev() {
+                match move_file_noclobber(&source, &destination) {
+                    Ok(()) => moved.push((source, destination)),
+                    Err(error) => rollback_error = Some(error),
+                }
+            }
+            return Err(match rollback_error {
+                Some(rollback) => error.context(format!(
+                    "Partial restore could not be rolled back: {rollback:#}"
+                )),
+                None => error,
+            });
+        }
+        restored.push(moved.pop().unwrap());
     }
     Ok(())
 }
@@ -1088,5 +1187,26 @@ mod tests {
         restore(&mut recovered).unwrap();
         assert_eq!(std::fs::read(&original).unwrap(), b"capture");
         assert!(recoverable_trash(directory.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn persistent_restore_groups_editable_recovery_and_preflights_conflicts() {
+        let directory = tempfile::tempdir().unwrap();
+        let image = directory.path().join("capture.png");
+        let editable = image_recovery_path(&image);
+        std::fs::write(&image, b"original").unwrap();
+        std::fs::write(&editable, b"edit").unwrap();
+        trash(std::slice::from_ref(&image), directory.path()).unwrap();
+        let mut entries = trash_recovery(directory.path()).unwrap().entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].len(), 2);
+
+        std::fs::write(&image, b"conflict").unwrap();
+        assert!(restore(&mut entries[0]).is_err());
+        assert!(!editable.exists());
+        std::fs::remove_file(&image).unwrap();
+        restore(&mut entries[0]).unwrap();
+        assert_eq!(std::fs::read(&image).unwrap(), b"original");
+        assert_eq!(std::fs::read(&editable).unwrap(), b"edit");
     }
 }

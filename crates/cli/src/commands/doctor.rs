@@ -752,7 +752,7 @@ pub fn gather(app: &App) -> CliResult<Report> {
 
     let det = detect(&env, Platform::current());
     let (bindings, _) = bindings_from_settings(&settings, "ssx");
-    let daemon = daemon_info();
+    let daemon = daemon_info(app);
     let helpers = HelpersInfo {
         overlay: HelperInfo::of(&OverlaySelector::discovery()),
         settings_ui: HelperInfo::of(&toolkit_services::discover_helper(
@@ -799,7 +799,7 @@ pub fn gather(app: &App) -> CliResult<Report> {
     Ok(report)
 }
 
-fn daemon_info() -> DaemonInfo {
+fn daemon_info(app: &App) -> DaemonInfo {
     let autostart = match autostart::Context::system().and_then(|c| autostart::status(&c)) {
         Ok(autostart::State::Enabled { .. }) => "enabled".to_owned(),
         Ok(autostart::State::Disabled) => "disabled".to_owned(),
@@ -818,7 +818,9 @@ fn daemon_info() -> DaemonInfo {
         hotkey_problems: Vec::new(),
         autostart,
     };
-    let Some(d) = Daemon::connect_always() else { return info };
+    let Some(d) = Daemon::connect_always(&app.paths) else {
+        return info;
+    };
     let Some(version) = d.ping() else { return info };
     info.running = true;
     info.version = Some(version);

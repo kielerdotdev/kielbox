@@ -209,9 +209,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Starts a helper program detached from us (its exit is reaped by a tiny thread).
-fn spawn_helper(path: &Path, args: &[&str]) -> std::io::Result<()> {
-    let mut child =
-        std::process::Command::new(path).args(args).stdin(std::process::Stdio::null()).spawn()?;
+fn spawn_helper(path: &Path, args: &[&str], config_dir: &Path) -> std::io::Result<()> {
+    let mut child = std::process::Command::new(path)
+        .args(args)
+        .env(workflows::settings::CONFIG_DIR_ENV, config_dir)
+        .stdin(std::process::Stdio::null())
+        .spawn()?;
     let name = path.display().to_string();
     let _ = std::thread::Builder::new().name("ssx-helper-reaper".into()).spawn(move || match child
         .wait()
@@ -466,7 +469,7 @@ impl App {
     fn open_helper(&self, base: &str, env: &str, args: &[&str], missing: &str) {
         match helpers::discover(base, env).into_path() {
             Some(p) => {
-                if let Err(e) = spawn_helper(&p, args) {
+                if let Err(e) = spawn_helper(&p, args, &self.paths.config_dir) {
                     self.say(
                         NotificationLevel::Error,
                         "ssx",
@@ -495,7 +498,7 @@ impl App {
             ),
             ShowTarget::Settings => {
                 if let Some(p) = helpers::discover("toolkit-settings-ui", "SSX_SETTINGS_UI").into_path() {
-                    if let Err(e) = spawn_helper(&p, &[]) {
+                    if let Err(e) = spawn_helper(&p, &[], &self.paths.config_dir) {
                         self.say(NotificationLevel::Error, "ssx", &format!("cannot start {}: {e}", p.display()));
                     }
                     return;
@@ -617,6 +620,7 @@ impl App {
 
     /// Looks at the settings file now (the watcher, `ReloadSettings`).
     pub fn reload_settings(&self) {
+        let mut reload = lock(&self.reload);
         let text = match read_settings_text(&self.settings_file) {
             Ok(t) => t,
             Err(e) => {
@@ -625,10 +629,10 @@ impl App {
             }
         };
         let current = self.rt.settings();
-        let outcome = lock(&self.reload).evaluate(text.as_deref(), &current);
+        let outcome = reload.evaluate(text.as_deref(), &current);
         match outcome {
             ReloadOutcome::Unchanged => {
-                if !lock(&self.reload).is_rejecting() {
+                if !reload.is_rejecting() {
                     *lock(&self.settings_problem) = None;
                 }
             }
@@ -819,7 +823,7 @@ pub fn run(args: Args) -> ExitCode {
     let _log = logging::init(&paths.data_dir, &args);
     tracing::info!("screenshot-app {} starting (pid {})", env!("CARGO_PKG_VERSION"), std::process::id());
 
-    let server = match Instance::acquire(APP_ID) {
+    let server = match Instance::acquire(&paths.instance_id()) {
         Ok(Acquired::Primary(server)) => server,
         Ok(Acquired::Secondary(client)) => return forward_to_running(&client),
         Err(e) => {

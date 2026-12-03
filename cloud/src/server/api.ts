@@ -5,7 +5,7 @@ import { ZodError, type ZodType } from 'zod'
 import type { RequestContext } from './context'
 import { HttpError, errorResponse } from './errors'
 import { streamObject } from './media'
-import { ULID_RE } from './ids'
+import { ULID_RE } from '../lib/ids'
 import {
   completeSchema,
   createShareSchema,
@@ -13,7 +13,9 @@ import {
   listQuerySchema,
   partsRequestSchema,
   patchItemSchema,
-} from './schemas'
+  MAX_COMPLETION_PARTS,
+  MAX_ETAG_LENGTH,
+} from '../lib/contracts'
 import * as itemsSvc from './services/items'
 import * as sharesSvc from './services/shares'
 import * as uploads from './services/uploads'
@@ -22,6 +24,8 @@ type Bindings = { rc: RequestContext }
 type Ctx = Context<{ Bindings: Bindings }>
 
 const MAX_BODY_BYTES = 64 * 1024
+// One bounded array of maximal ETags, including JSON's worst-case character escaping.
+const MAX_COMPLETION_BYTES = 64 + MAX_COMPLETION_PARTS * (48 + MAX_ETAG_LENGTH * 6)
 const JSON_TYPE = /^application\/json\s*(;|$)/i
 
 function hasBody(request: Request): boolean {
@@ -30,14 +34,35 @@ function hasBody(request: Request): boolean {
 }
 
 /** Parse and validate a JSON body. An absent body counts as `{}` only when `optional`. */
-async function body<T>(c: Ctx, schema: ZodType<T>, optional = false): Promise<T> {
+async function body<T>(
+  c: Ctx, schema: ZodType<T>, optional = false, maxBytes = MAX_BODY_BYTES,
+): Promise<T> {
   const req = c.req.raw
   let raw: unknown = {}
   if (hasBody(req)) {
-    const text = await req.text()
-    if (new TextEncoder().encode(text).length > MAX_BODY_BYTES) {
+    if (Number(req.headers.get('content-length')) > maxBytes) {
       throw new HttpError('too_large', 'request body is too large')
     }
+    const reader = req.body!.getReader()
+    const decoder = new TextDecoder()
+    const chunks: string[] = []
+    let bytes = 0
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        bytes += value.byteLength
+        if (bytes > maxBytes) {
+          void reader.cancel().catch(() => undefined)
+          throw new HttpError('too_large', 'request body is too large')
+        }
+        chunks.push(decoder.decode(value, { stream: true }))
+      }
+    } finally {
+      reader.releaseLock()
+    }
+    chunks.push(decoder.decode())
+    const text = chunks.join('')
     try {
       raw = text === '' ? {} : JSON.parse(text)
     } catch {
@@ -91,7 +116,7 @@ export function createApi() {
 
   api.get('/me', (c) => {
     const { identity, kind } = who(c)
-    return c.json({ identity, kind, limits: uploads.limits(svc(c)) })
+    return c.json({ identity, kind, limits: uploads.limits(svc(c)), idempotent_share_create: true })
   })
 
   api.post('/uploads', async (c) => {
@@ -103,7 +128,7 @@ export function createApi() {
     return c.json(await uploads.signParts(svc(c), itemId(c), input.part_numbers))
   })
   api.post('/uploads/:id/complete', async (c) => {
-    const input = await body(c, completeSchema, true)
+    const input = await body(c, completeSchema, true, MAX_COMPLETION_BYTES)
     return c.json(await uploads.completeUpload(svc(c), itemId(c), input.parts))
   })
   api.delete('/uploads/:id', async (c) => {
@@ -140,7 +165,7 @@ export function createApi() {
       contentType: row.content_type,
       filename: row.filename,
       download: new URL(c.req.url).searchParams.get('download') === '1',
-      cacheControl: 'private, no-cache',
+      cacheControl: 'private, no-store',
     })
   })
   api.on(['GET', 'HEAD'], '/items/:id/thumb', async (c) => {
@@ -151,7 +176,7 @@ export function createApi() {
       contentType: 'image/jpeg',
       filename: 'thumbnail.jpg',
       download: false,
-      cacheControl: 'private, max-age=86400',
+      cacheControl: 'private, no-store',
     })
   })
 

@@ -1,4 +1,5 @@
 //! Native tray commands feed the existing UI loop; capture stays on its worker.
+use crate::rune_capture::NativeMode;
 use std::sync::mpsc;
 use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder,
@@ -25,7 +26,7 @@ pub struct Tray {
 pub struct TrayState {
     pub active: bool,
     pub stopping: bool,
-    pub recording: bool,
+    pub native_mode: NativeMode,
     pub replay_ready: bool,
     pub replay_seconds: u64,
 }
@@ -74,7 +75,7 @@ impl TrayState {
             Mode::Stopping
         } else if !self.replay_ready {
             Mode::Starting
-        } else if self.recording {
+        } else if self.native_mode == NativeMode::Recording {
             Mode::Recording
         } else {
             Mode::Replay
@@ -123,6 +124,7 @@ impl Presentation {
     fn new(state: TrayState, hotkeys: &[String; 7]) -> Self {
         let mode = state.mode();
         let ready = state.active && !state.stopping && state.replay_ready;
+        let recording = state.native_mode == NativeMode::Recording;
         let replay_label = if ready && state.replay_seconds > 0 {
             format!("Save last {}s", state.replay_seconds)
         } else if state.active && !state.stopping && !state.replay_ready {
@@ -134,7 +136,7 @@ impl Presentation {
             mode,
             status: match mode {
                 Mode::Off => "Instant replay is off",
-                Mode::Starting if state.recording => "Starting recording…",
+                Mode::Starting if recording => "Starting recording…",
                 Mode::Starting => "Starting instant replay…",
                 Mode::Replay => "Instant replay is on",
                 Mode::Recording => "Recording · instant replay is on",
@@ -151,20 +153,22 @@ impl Presentation {
                 },
                 &hotkeys[0],
             ),
-            toggle_enabled: !state.active || (!state.stopping && !state.recording),
+            toggle_enabled: !state.active || (!state.stopping && !recording),
             record: shortcut(
                 if mode == Mode::Stopping {
                     "Finishing capture…"
-                } else if mode == Mode::Starting && state.recording {
+                } else if mode == Mode::Starting && recording {
                     "Cancel starting recording"
                 } else if mode == Mode::Recording {
                     "Stop recording"
+                } else if state.active {
+                    "Turn off replay to start recording"
                 } else {
                     "Start recording"
                 },
                 &hotkeys[2],
             ),
-            record_enabled: mode != Mode::Stopping,
+            record_enabled: !state.active || (!state.stopping && recording),
             region: shortcut("Screenshot region", &hotkeys[3]),
             fullscreen: shortcut("Screenshot full screen", &hotkeys[4]),
         }
@@ -397,7 +401,7 @@ mod tests {
             assert_eq!(shown.replay_enabled, off.replay_enabled);
             let native = labels(TrayState {
                 active: true,
-                recording: true,
+                native_mode: NativeMode::Recording,
                 replay_ready: true,
                 ..Default::default()
             })
@@ -413,7 +417,7 @@ mod tests {
     fn inactive_stats_cannot_enable_capture_actions_or_change_labels() {
         let off = labels(TrayState::default());
         let stale = labels(TrayState {
-            recording: true,
+            native_mode: NativeMode::Recording,
             stopping: true,
             replay_ready: true,
             replay_seconds: 120,
@@ -434,7 +438,7 @@ mod tests {
         assert!(!starting.replay_enabled);
         let starting_recording = labels(TrayState {
             active: true,
-            recording: true,
+            native_mode: NativeMode::Recording,
             ..Default::default()
         });
         assert_eq!(starting_recording.mode, Mode::Starting);
@@ -452,7 +456,7 @@ mod tests {
         assert!(replay.replay_enabled && replay.toggle_enabled);
         let recording = labels(TrayState {
             active: true,
-            recording: true,
+            native_mode: NativeMode::Recording,
             replay_ready: true,
             ..TrayState::default()
         });
@@ -462,7 +466,7 @@ mod tests {
         let stopping = labels(TrayState {
             active: true,
             stopping: true,
-            recording: true,
+            native_mode: NativeMode::Recording,
             replay_ready: true,
             ..TrayState::default()
         });
@@ -474,12 +478,13 @@ mod tests {
     fn capture_phase_matrix_never_claims_recording_before_first_frame() {
         for active in [false, true] {
             for stopping in [false, true] {
-                for recording in [false, true] {
+                for native_mode in [NativeMode::Replay, NativeMode::Recording] {
+                    let recording = native_mode == NativeMode::Recording;
                     for replay_ready in [false, true] {
                         let state = TrayState {
                             active,
                             stopping,
-                            recording,
+                            native_mode,
                             replay_ready,
                             replay_seconds: 0,
                         };
@@ -494,7 +499,7 @@ mod tests {
                         );
                         assert_eq!(shown.mode == Mode::Stopping, active && stopping);
                         assert_eq!(shown.replay_enabled, active && !stopping && replay_ready);
-                        assert_eq!(shown.record_enabled, !active || !stopping);
+                        assert_eq!(shown.record_enabled, !active || (!stopping && recording));
                         if shown.mode == Mode::Starting && recording {
                             assert!(!shown.status.starts_with("Recording"));
                             assert_eq!(shown.record, "Cancel starting recording");

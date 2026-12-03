@@ -25,15 +25,17 @@ pub struct Thumb {
     pub ready: bool,
     /// Decoded or failed: the worker is done with it.
     settled: bool,
+    generation: u64,
 }
 
 struct Queue {
-    paths: VecDeque<(PathBuf, rune::Pixels)>,
+    paths: VecDeque<(PathBuf, u64, rune::Pixels)>,
     stop: bool,
 }
 
 struct Done {
     path: PathBuf,
+    generation: u64,
     duration: Option<f64>,
     ok: bool,
 }
@@ -44,6 +46,7 @@ pub struct Thumbs {
     queue: Option<Arc<(Mutex<Queue>, Condvar)>>,
     results: Option<mpsc::Receiver<Done>>,
     worker: Option<std::thread::JoinHandle<()>>,
+    generation: u64,
 }
 
 impl Drop for Thumbs {
@@ -52,13 +55,22 @@ impl Drop for Thumbs {
             queue.0.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
             queue.1.notify_all();
         }
-        if let Some(worker) = self.worker.take() {
+        if let Some(worker) = self
+            .worker
+            .take()
+            .filter(std::thread::JoinHandle::is_finished)
+        {
             let _ = worker.join();
         }
     }
 }
 
 impl Thumbs {
+    /// An explicit catalogue refresh also retries previously unavailable thumbnails.
+    pub(crate) fn invalidate(&mut self, changed: impl Fn(&Path) -> bool) {
+        self.map
+            .retain(|path, thumb| !changed(path) && (!thumb.settled || thumb.ready));
+    }
     fn start(&mut self, wake: rune::Waker) {
         let queue = Arc::new((
             Mutex::new(Queue {
@@ -97,6 +109,8 @@ impl Thumbs {
         for path in files.iter() {
             if !self.map.contains_key(path) {
                 let pixels = rune::Pixels::new();
+                self.generation = self.generation.wrapping_add(1);
+                let generation = self.generation;
                 self.map.insert(
                     path.clone(),
                     Thumb {
@@ -104,13 +118,18 @@ impl Thumbs {
                         duration: None,
                         ready: false,
                         settled: false,
+                        generation,
                     },
                 );
-                wanted.push_back((path.clone(), pixels));
+                wanted.push_back((path.clone(), generation, pixels));
             }
         }
         let mut q = queue.0.lock().unwrap_or_else(|e| e.into_inner());
-        q.paths.retain(|(p, _)| listed.contains(p));
+        q.paths.retain(|(p, generation, _)| {
+            self.map
+                .get(p)
+                .is_some_and(|thumb| thumb.generation == *generation)
+        });
         q.paths.extend(wanted);
         drop(q);
         queue.1.notify_all();
@@ -134,7 +153,9 @@ impl Thumbs {
         };
         let mut changed = false;
         for done in results.try_iter() {
-            if let Some(thumb) = self.map.get_mut(&done.path) {
+            if let Some(thumb) = self.map.get_mut(&done.path)
+                && thumb.generation == done.generation
+            {
                 thumb.ready = done.ok;
                 thumb.settled = true;
                 thumb.duration = done.duration;
@@ -148,7 +169,7 @@ impl Thumbs {
 /// Decodes queued captures in order, filling each one's pixel buffer, until stopped.
 fn work(queue: Arc<(Mutex<Queue>, Condvar)>, tx: mpsc::Sender<Done>, wake: rune::Waker) {
     loop {
-        let (path, pixels) = {
+        let (path, generation, pixels) = {
             let mut q = queue.0.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if q.stop {
@@ -168,7 +189,15 @@ fn work(queue: Arc<(Mutex<Queue>, Condvar)>, tx: mpsc::Sender<Done>, wake: rune:
             }
             None => (false, None),
         };
-        if tx.send(Done { path, duration, ok }).is_err() {
+        if tx
+            .send(Done {
+                path,
+                generation,
+                duration,
+                ok,
+            })
+            .is_err()
+        {
             return;
         }
         wake();
@@ -181,6 +210,14 @@ pub(crate) type Image = (u32, u32, Vec<u8>);
 /// has already decoded it. Reads one small file; never decodes, so callers run it on a worker.
 pub(crate) fn cached(path: &Path) -> Option<(Image, Option<f64>)> {
     read_cache(&cache_path(path)?)
+}
+
+pub(crate) fn for_upload(path: &Path, stopped: &dyn Fn() -> bool) -> Option<(Image, Option<f64>)> {
+    if stopped() || !recordings::is_supported(path) {
+        return None;
+    }
+    let result = load(path, stopped);
+    if stopped() { None } else { result }
 }
 
 fn load(path: &Path, stopped: &dyn Fn() -> bool) -> Option<(Image, Option<f64>)> {

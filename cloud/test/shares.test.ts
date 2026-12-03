@@ -1,8 +1,10 @@
 import { env as rawEnv } from 'cloudflare:workers'
 import { describe, expect, it, vi } from 'vitest'
-import { sha256Hex, base64urlDecode } from '../src/server/ids'
+import { sha256Hex, base64urlDecode, newShareToken } from '../src/lib/ids'
+import { buildServices } from '../src/server/context'
+import { getSharePage } from '../src/server/services/items'
 import type { AppEnv } from '../src/server/env'
-import { app, bytes, call, json, uploadItem } from './helpers'
+import { APP, app, baseEnv, bytes, call, json, uploadItem } from './helpers'
 
 const db = (rawEnv as unknown as AppEnv).DB
 
@@ -14,6 +16,32 @@ async function makeShare(itemId: string, body: unknown = {}) {
 const shareReq = (url: string, suffix = '', init?: RequestInit) => call(new Request(url + suffix, init))
 
 describe('creating shares', () => {
+  it('recovers the same link after a repeated create and rejects conflicting options', async () => {
+    const item = await uploadItem()
+    const token = newShareToken()
+    const request = { request_token: token, expires_in_seconds: 3600 }
+    const first = await makeShare(item.id, request)
+    expect(await makeShare(item.id, request)).toEqual(first)
+    const changed = await call(app(`/api/items/${item.id}/shares`, json({ ...request, allow_download: false })))
+    expect(changed.status).toBe(409)
+    const history = await getSharePage(buildServices(baseEnv, new URL(APP)), item.id)
+    expect(history.shares.map((share) => share.id)).toEqual([first.share.id])
+  })
+
+  it('pages history without gaps or duplicates and preserves the existing API list', async () => {
+    const item = await uploadItem()
+    await Promise.all(Array.from({ length: 21 }, () => makeShare(item.id)))
+    const svc = buildServices(baseEnv, new URL(APP))
+    const first = await getSharePage(svc, item.id)
+    expect(first.shares).toHaveLength(20)
+    expect(first.next_cursor).not.toBeNull()
+    const last = await getSharePage(svc, item.id, first.next_cursor!)
+    expect(last.shares).toHaveLength(1)
+    expect(last.next_cursor).toBeNull()
+    const all = await (await call(app(`/api/items/${item.id}/shares`))).json() as { shares: { id: string }[] }
+    expect(all.shares.map((share) => share.id)).toEqual([...first.shares, ...last.shares].map((share) => share.id))
+  })
+
   it('returns the token once and stores only its SHA-256', async () => {
     const item = await uploadItem()
     const { share, url } = await makeShare(item.id)
@@ -115,6 +143,7 @@ describe('share host', () => {
     const { share, url } = await makeShare(item.id)
     await shareReq(url)
     await shareReq(url)
+    await shareReq(url, '', { method: 'HEAD' })
     await shareReq(url, '/media')
     await shareReq(url, '/thumb')
     const row = await db.prepare('SELECT view_count, last_viewed_at FROM shares WHERE id = ?').bind(share.id).first<any>()
@@ -133,7 +162,7 @@ describe('share host', () => {
     expect(html).toContain('&lt;img src=x onerror=alert(2)&gt;.mp4')
   })
 
-  it('renders images with <img> and no video markup', async () => {
+  it('renders screenshot markup without a video player', async () => {
     const item = await uploadItem({ content_type: 'image/png', filename: 's.png', kind: 'screenshot', title: 'Shot' })
     const { url } = await makeShare(item.id)
     const html = await (await shareReq(url)).text()

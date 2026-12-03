@@ -613,6 +613,7 @@ impl Uploader for S3Uploader {
             extra.insert("etag".to_owned(), etag.trim_matches('"').to_owned());
         }
         Ok(UploadResult {
+            delivery: crate::Delivery::Remote,
             url: self.public_url(&target, &key),
             thumbnail_url: None,
             deletion_url: None,

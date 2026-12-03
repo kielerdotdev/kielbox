@@ -15,8 +15,8 @@ use workflows::{
     ipc::{CaptureKind, Request},
     settings::{AfterCapture, InputKind, Settings},
     workflow::{
-        CaptureRequest, CaptureTarget as CoreTarget, Captured, Capturer as _, Clipboard as _,
-        EditResult, Editor as _, Input,
+        CancelToken, CaptureRequest, CaptureTarget as CoreTarget, Captured, Capturer as _,
+        Clipboard as _, EditResult, Editor as _, Input,
     },
 };
 use toolkit_services::ExplicitTarget;
@@ -93,7 +93,8 @@ pub fn run(app: &App, args: CaptureArgs) -> CliResult<()> {
     let CaptureArgs { target, opts } = args;
     if let CaptureTarget::Region { rect: None, mode } = &target
         && hands_over_to_the_app(&opts)
-        && let Some(daemon) = Daemon::connect()
+        && app.backend()?.is_none()
+        && let Some(daemon) = Daemon::connect(&app.paths)
     {
         tracing::info!("handing the region capture to the running ssx app");
         return capture_via_app(app, &daemon, *mode, &opts);
@@ -143,9 +144,18 @@ fn take_screenshot(
     let hdr = settings.capture.hdr;
     let capturer = &session.services.capturer;
     let by_trait = |t: CoreTarget| {
-        capturer.capture(&CaptureRequest { target: t, include_cursor: cursor, hdr }, &app.cancel)
+        capturer.capture(
+            &CaptureRequest {
+                target: t,
+                region_mode: None,
+                include_cursor: cursor,
+                hdr,
+            },
+            &app.cancel,
+        )
     };
-    let explicit = |t: ExplicitTarget| capturer.capture_explicit(&t, cursor, &hdr);
+    let explicit =
+        |t: ExplicitTarget| capturer.capture_explicit_with_cancel(&t, cursor, &hdr, &app.cancel);
     let captured = match target {
         CaptureTarget::Fullscreen => by_trait(CoreTarget::Fullscreen),
         CaptureTarget::Monitor { id: None } => by_trait(CoreTarget::Monitor),
@@ -199,7 +209,7 @@ pub fn finish_image(
 
     let result = if let Some(out) = &opts.output {
         let path = with_default_extension(out, format);
-        write_image(&captured.frame, &path, format, settings)?;
+        write_image(&captured.frame, &path, format, settings, &app.cancel)?;
         // The engine has nothing to copy for a file we wrote ourselves, so copy here.
         let copy_error = if opts.copy {
             session
@@ -244,7 +254,9 @@ pub fn write_image(
     path: &Path,
     format: workflows::settings::ImageFormatKind,
     settings: &Settings,
+    cancel: &CancelToken,
 ) -> CliResult<()> {
+    cancel.check().map_err(|_| CliError::cancelled())?;
     let bytes = frame
         .encode(EncodeOptions {
             format: format.to_types(),
@@ -256,6 +268,7 @@ pub fn write_image(
         std::fs::create_dir_all(dir)
             .map_err(|e| CliError::new(format!("cannot create {}: {e}", dir.display())))?;
     }
+    cancel.check().map_err(|_| CliError::cancelled())?;
     workflows::settings::atomic_write(path, &bytes)
         .map_err(|e| CliError::new(format!("cannot write {}: {e}", path.display())))
 }

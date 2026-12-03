@@ -20,7 +20,7 @@ use workflows::{
 use toolkit_services::{
     UploadService, UploaderInfo,
     upload::{
-        ImportError, Imported, config::read_sxcu, import_sxcu, remove_sxcu, sxcu_dir,
+        ImportError, Imported, import_sxcu, read_import, remove_sxcu, sxcu_dir,
         sxcu_files::sanitize_name,
     },
 };
@@ -232,8 +232,11 @@ impl ImportPreview {
 
 /// Parses and validates `path` the way an import would.
 pub fn preview_import(path: &Path) -> ImportPreview {
-    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    match read_sxcu(path) {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match read_import(path) {
         Ok((def, warnings)) => {
             let display_name = def.display_name();
             let base = if def.name.trim().is_empty() { stem } else { def.name.clone() };
@@ -480,6 +483,7 @@ impl Default for FakeTester {
             steps: vec![(0, 1000), (500, 1000), (1000, 1000)],
             delay: std::time::Duration::ZERO,
             result: Ok(UploadOutcome {
+                delivery: Some(workflows::workflow::Delivery::Remote),
                 url: "https://i.example.com/ssx-test.png".to_owned(),
                 thumbnail_url: None,
                 deletion_url: Some("https://i.example.com/delete/abc".to_owned()),

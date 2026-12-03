@@ -112,7 +112,8 @@ pub fn run(request: EditorRequest) -> Result<EditorOutcome, RunError> {
                 move || ctx.request_repaint()
             };
             let services = Services::system(wake.clone());
-            let app = EditorApp::new(doc, output, prefs, services, dev, wake);
+            let mut app = EditorApp::new(doc, output, prefs, services, dev, wake.clone());
+            app.enable_file_worker(wake);
             Ok(Box::new(Shell { app, slot: slot2 }))
         }),
     )

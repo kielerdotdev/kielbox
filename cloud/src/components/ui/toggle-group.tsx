@@ -12,15 +12,18 @@ export function ToggleGroup<T extends string>({
   onValueChange,
   choices,
   label,
+  disabled,
 }: {
   value: T
   onValueChange: (value: T) => void
   choices: Choice<T>[]
   label: string
+  disabled?: boolean
 }) {
   return (
     <Base
       aria-label={label}
+      disabled={disabled}
       value={[value]}
       onValueChange={(next) => {
         const picked = next.find((v) => v !== value) ?? next[0]

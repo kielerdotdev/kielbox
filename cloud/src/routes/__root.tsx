@@ -1,10 +1,12 @@
 import type { QueryClient } from '@tanstack/react-query'
 import { createRootRouteWithContext, HeadContent, Link, Outlet, Scripts } from '@tanstack/react-router'
 import { Brand } from '../components/Brand'
-import type { ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { ToastProvider } from '../components/ui/toast'
 import { TooltipProvider } from '../components/ui/tooltip'
 import { getMe } from '../functions/me'
+import { ACCESS_EVENT, ACCESS_REQUIRED } from '../lib/access-session'
+import { Button } from '../components/ui/button'
 import appCss from '../styles.css?url'
 
 export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()({
@@ -38,19 +40,27 @@ function RootDocument({ children }: { children: ReactNode }) {
 
 function RootLayout() {
   const me = Route.useLoaderData()
+  const [accessRequired, setAccessRequired] = useState(false)
+  useEffect(() => {
+    const show = () => setAccessRequired(true)
+    window.addEventListener(ACCESS_EVENT, show)
+    return () => window.removeEventListener(ACCESS_EVENT, show)
+  }, [])
   return (
     <div id="app-root">
       <TooltipProvider>
         <ToastProvider>
+          <a className="skip-link" href="#main-content">Skip to content</a>
           <header className="app-header">
             <Link to="/" className="brand-link">
               <Brand />
             </Link>
-            <span className="app-identity" data-testid="identity">
+            <span className="app-identity" title={me.identity} data-testid="identity">
               {me.identity}
             </span>
           </header>
-          <main className="app-main">
+          <main id="main-content" tabIndex={-1} className="app-main">
+            {accessRequired ? <div className="access-banner" role="status"><p>{ACCESS_REQUIRED}</p><Button onClick={() => window.location.reload()}>Continue to sign in</Button></div> : null}
             <Outlet />
           </main>
         </ToastProvider>

@@ -63,6 +63,18 @@ pub enum PickMode {
     Monitor,
 }
 
+impl From<workflows::ipc::RegionMode> for PickMode {
+    fn from(mode: workflows::ipc::RegionMode) -> Self {
+        match mode {
+            workflows::ipc::RegionMode::Rect => Self::Rect,
+            workflows::ipc::RegionMode::Ellipse => Self::Ellipse,
+            workflows::ipc::RegionMode::Freeform => Self::Freeform,
+            workflows::ipc::RegionMode::Window => Self::Window,
+            workflows::ipc::RegionMode::Monitor => Self::Monitor,
+        }
+    }
+}
+
 impl PickMode {
     /// The overlay's own mode.
     pub fn to_overlay(self) -> SelectMode {
@@ -192,6 +204,7 @@ pub fn outcome_to_picked(outcome: OverlayOutcome) -> Option<Picked> {
 impl RegionSelector for OverlaySelector {
     fn select(&self, monitors: &[Monitor], desktop: &Frame) -> Result<Option<Rect>, ServiceError> {
         let req = PickRequest {
+            mode: None,
             desktop,
             monitors,
             windows: &[],
@@ -202,7 +215,12 @@ impl RegionSelector for OverlaySelector {
     }
 
     fn pick(&self, req: &PickRequest<'_>) -> Result<Option<Picked>, ServiceError> {
-        let mode = self.mode();
+        let mode = req.mode.unwrap_or_else(|| self.mode());
+        if mode == PickMode::Window && req.windows.is_empty() {
+            return Err(ServiceError::Unsupported(
+                "No selectable windows are available. Choose rectangle or monitor capture.".into(),
+            ));
+        }
         let input = OverlayInput {
             desktop: req.desktop.clone(),
             monitors: req.monitors.to_vec(),
@@ -497,6 +515,7 @@ mod tests {
             let sel = OverlaySelector::with_helper(fake_helper(d.path(), &answer(&want)));
             let got = sel
                 .pick(&PickRequest {
+                    mode: None,
                     desktop: &input().desktop,
                     monitors: &[],
                     windows: &[],
@@ -523,6 +542,7 @@ mod tests {
             let (f, c) = req(&CancelToken::new());
             let none = cancelled
                 .pick(&PickRequest {
+                    mode: None,
                     desktop: f,
                     monitors: &[],
                     windows: &[],
@@ -539,6 +559,7 @@ mod tests {
             ));
             let e = reported
                 .pick(&PickRequest {
+                    mode: None,
                     desktop: f,
                     monitors: &[],
                     windows: &[],
@@ -556,6 +577,7 @@ mod tests {
             ));
             let msg = crashed
                 .pick(&PickRequest {
+                    mode: None,
                     desktop: f,
                     monitors: &[],
                     windows: &[],
@@ -569,6 +591,7 @@ mod tests {
             let missing = OverlaySelector::with_helper("/nonexistent/screenshot-overlay");
             let msg = missing
                 .pick(&PickRequest {
+                    mode: None,
                     desktop: f,
                     monitors: &[],
                     windows: &[],
@@ -596,6 +619,7 @@ mod tests {
             let frame = input().desktop;
             let e = sel
                 .pick(&PickRequest {
+                    mode: None,
                     desktop: &frame,
                     monitors: &[],
                     windows: &[],
@@ -620,6 +644,7 @@ mod tests {
             let frame = input().desktop;
             let e = sel
                 .pick(&PickRequest {
+                    mode: None,
                     desktop: &frame,
                     monitors: &[],
                     windows: &[],
@@ -639,6 +664,7 @@ mod tests {
             let frame = input().desktop;
             let ask = |sel: &OverlaySelector| {
                 let _ = sel.pick(&PickRequest {
+                    mode: None,
                     desktop: &frame,
                     monitors: &[],
                     windows: &[],

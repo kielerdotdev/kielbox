@@ -230,7 +230,7 @@ impl Run<'_> {
         if !is_dir || item.halted.is_some() {
             return;
         }
-        let mut zip: Option<PathBuf> = None;
+        let mut zip = None;
         let report = self.step(Some(idx), StepKind::Zip, || {
             let z = self.svc.zipper.zip_folder(&path, self.cancel)?;
             let detail = format!("zipped {} into {}", path_str(&path), path_str(&z));
@@ -240,8 +240,8 @@ impl Run<'_> {
         if let Some(z) = zip {
             item.origin = Origin::Folder;
             item.kind = EntryKind::File;
-            item.ephemeral = Some(z.clone());
-            item.local_path = Some(z);
+            item.local_path = Some(z.to_path_buf());
+            item.ephemeral = Some(z);
             item.created = true;
         }
         item.push(report);
@@ -250,14 +250,13 @@ impl Run<'_> {
     /// Removes the temporary archive of a zipped folder. Idempotent; failures only logged.
     fn cleanup(&self, item: &mut Item) {
         if let Some(zip) = item.ephemeral.take() {
-            match self.svc.fs.remove_file(&zip) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    tracing::warn!(path = %zip.display(), error = %e, "could not remove temporary archive");
-                }
+            if !zip.owns_cleanup()
+                && let Err(e) = self.svc.fs.remove_file(&zip)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(path = %zip.display(), error = %e, "could not remove temporary archive");
             }
-            if item.local_path.as_deref() == Some(zip.as_path()) {
+            if item.local_path.as_deref() == Some(zip.as_ref()) {
                 item.local_path = None;
                 item.created = false;
             }
@@ -294,6 +293,7 @@ impl Run<'_> {
                     item.encoded = None;
                     item.edited = true;
                     item.file_matches_content = false;
+                    item.delivery = None;
                     Ok(Some("edited".to_owned()))
                 }
                 EditResult::Cancelled => Err(StepEnd::Cancelled),
@@ -384,6 +384,7 @@ impl Run<'_> {
             item.local_path = Some(path);
             item.created = true;
             item.file_matches_content = true;
+            item.delivery = None;
             Ok(Some(detail))
         })
     }
@@ -409,6 +410,7 @@ impl Run<'_> {
             item.local_path = Some(chosen);
             item.created = true;
             item.file_matches_content = true;
+            item.delivery = None;
             Ok(Some(detail))
         })
     }
@@ -418,6 +420,7 @@ impl Run<'_> {
     fn upload(&self, item: &mut Item) -> StepReport {
         let idx = item.index;
         self.step(Some(idx), StepKind::Upload, || {
+            item.delivery = None;
             let ty = item.destination_type();
             // Stream the file when it *is* the content; otherwise send the bytes.
             let use_file = item.local_path.is_some()
@@ -469,6 +472,14 @@ impl Run<'_> {
                 (None, Some(p)) => UploadSource::LocalFile(p),
                 (None, None) => return Err(StepEnd::fail(FailureKind::Internal, "nothing to upload")),
             };
+            let stamp = if let UploadSource::LocalFile(path) = source
+                && item.created
+                && self.wf.after_capture.contains(&AfterCapture::DeleteLocalFile)
+            {
+                self.svc.fs.file_stamp(path).ok()
+            } else {
+                None
+            };
             let mime = mime_for(ext.as_deref());
             let req = UploadRequest { destination: &uploader, kind: ty, file_name: &file_name, mime, source };
             let progress = |p: UploadProgress| self.progress(Some(idx), StepKind::Upload, p.sent, p.total);
@@ -480,6 +491,7 @@ impl Run<'_> {
                 ));
             }
             let detail = format!("uploaded via {uploader}: {}", out.url);
+            item.delivery = out.delivery.clone().zip(stamp);
             item.url = Some(out.url.clone());
             item.upload = Some(out);
             item.uploader = Some(uploader);
@@ -491,17 +503,24 @@ impl Run<'_> {
     fn delete_local(&self, item: &mut Item) -> StepReport {
         let idx = Some(item.index);
         let kind = StepKind::DeleteLocalFile;
-        if !item.confirmed {
-            return self.skipped(idx, kind, SkipReason::UploadNotConfirmed);
-        }
         let Some(path) = item.local_path.clone() else {
             return self.skipped(idx, kind, SkipReason::NoLocalFile);
         };
         if !item.created || self.protected.contains(&path) {
             return self.skipped(idx, kind, SkipReason::NotCreatedByWorkflow);
         }
+        let Some((delivery, stamp)) = item.delivery.as_ref() else {
+            return self.skipped(idx, kind, SkipReason::UploadNotConfirmed);
+        };
+        if let Delivery::LocalCopy(copy) = delivery
+            && (copy == &path
+                || std::fs::canonicalize(&path).is_ok_and(|p| &p == copy)
+                || self.svc.fs.file_stamp(copy).is_err())
+        {
+            return self.skipped(idx, kind, SkipReason::UploadNotConfirmed);
+        }
         self.step(idx, kind, || {
-            match self.svc.fs.remove_file(&path) {
+            match self.svc.fs.remove_file_if_unchanged(&path, stamp) {
                 Ok(()) => {}
                 // Already gone: the goal state is reached (idempotent).
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -512,11 +531,9 @@ impl Run<'_> {
                     ));
                 }
             }
-            if item.ephemeral.as_deref() == Some(path.as_path()) {
-                item.ephemeral = None;
-            }
             item.local_path = None;
             item.created = false;
+            item.delivery = None;
             Ok(Some(format!("deleted {}", path_str(&path))))
         })
     }

@@ -22,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use workflows::workflow::{CancelToken, ServiceError, Zipper};
+use workflows::workflow::{CancelToken, ServiceError, TemporaryArchive, Zipper};
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 /// Limits for [`FolderZipper`].
@@ -223,7 +223,11 @@ fn mode_of(_: &fs::Metadata) -> u32 {
 }
 
 impl Zipper for FolderZipper {
-    fn zip_folder(&self, folder: &Path, cancel: &CancelToken) -> Result<PathBuf, ServiceError> {
+    fn zip_folder(
+        &self,
+        folder: &Path,
+        cancel: &CancelToken,
+    ) -> Result<TemporaryArchive, ServiceError> {
         cancel.check().map_err(|_| ServiceError::Cancelled)?;
         let root = fs::canonicalize(folder)
             .map_err(|e| ServiceError::failed(format!("cannot open {}: {e}", folder.display())))?;
@@ -246,14 +250,12 @@ impl Zipper for FolderZipper {
         let archive = dir.path().join(format!("{top}.zip"));
         // On any failure the directory (and the partial archive) is removed by `dir`'s drop.
         self.write(&nodes, &archive, cancel)?;
-        let kept = dir.keep();
-        Ok(kept.join(format!("{top}.zip")))
+        Ok(TemporaryArchive::owned(archive, dir))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read as _;
 
     use super::*;
 
@@ -313,6 +315,18 @@ mod tests {
             names.iter().all(|n| !n.contains("..") && !n.starts_with('/') && !n.contains('\\'))
         );
         cleanup(&zip);
+    }
+
+    #[test]
+    fn dropping_the_archive_removes_its_private_directory() {
+        let t = tree();
+        let archive = FolderZipper::default()
+            .zip_folder(&t.path().join("my folder"), &CancelToken::new())
+            .unwrap();
+        let directory = archive.parent().unwrap().to_owned();
+        assert!(directory.is_dir());
+        drop(archive);
+        assert!(!directory.exists());
     }
 
     #[test]

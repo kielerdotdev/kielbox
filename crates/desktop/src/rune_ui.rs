@@ -7,7 +7,6 @@ use crate::{
     setup_diagnostics as diagnostics,
 };
 use rune::{AppHandle, Color, Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
-use ::toolkit::core::workflow::CancelToken;
 use std::{
     cell::{Ref, RefCell},
     collections::BTreeMap,
@@ -74,11 +73,30 @@ pub enum JobResult {
     Notice(String),
     Trash(Vec<(PathBuf, PathBuf)>),
     Restored(Vec<(PathBuf, PathBuf)>, String),
-    Capture(PathBuf, Option<String>),
+    EditBackup(PathBuf, u64, u64),
     /// A screenshot saved straight to the library.
-    Saved,
+    Saved(PathBuf, Option<crate::rune_cloud::CaptureConsent>),
+    #[cfg(windows)]
+    WindowTargets(u64, Result<Vec<toolkit::types::WindowInfo>, String>),
+    #[cfg(windows)]
+    RegionDelivered(Option<(PathBuf, Option<crate::rune_cloud::CaptureConsent>, bool)>),
+    #[cfg(windows)]
+    RegionDeliveryFailed(String),
+    #[cfg(windows)]
+    ScreenshotFinished(Result<ScreenshotResult, String>),
     /// Work that reports elsewhere (the screenshot overlay).
     Quiet,
+}
+#[cfg(windows)]
+pub(crate) enum ScreenshotResult {
+    Saved(PathBuf, Option<crate::rune_cloud::CaptureConsent>),
+    Region(
+        toolkit::types::Frame,
+        PathBuf,
+        Option<crate::rune_cloud::CaptureConsent>,
+    ),
+    Cancelled,
+    OverlayOpened,
 }
 struct FileJob {
     result: mpsc::Receiver<Result<JobResult, String>>,
@@ -148,7 +166,13 @@ pub struct State {
     pub library_page: usize,
     library_results: RefCell<Option<LibraryResults>>,
     pub trash_open: bool,
-    pub recovery: Vec<(PathBuf, PathBuf)>,
+    recovery: Vec<recordings::TrashEntry>,
+    trash_scan: Option<(
+        CancelToken,
+        mpsc::Receiver<anyhow::Result<recordings::TrashRecovery>>,
+    )>,
+    trash_error: Option<String>,
+    trash_page: usize,
     saved_preferences: Preferences,
     pub file_times: BTreeMap<PathBuf, SystemTime>,
     pub library_width: f32,
@@ -167,6 +191,7 @@ pub struct State {
     rename_error: Option<&'static str>,
     pub files: Vec<PathBuf>,
     scanner: Option<LibraryScanner>,
+    library_scan_error: Option<String>,
     pub editor: crate::rune_editor::State,
     pub tools: crate::rune_tools::State,
     pub disk: crate::rune_tools::Disk,
@@ -179,6 +204,26 @@ pub struct State {
     pub cloud: crate::rune_cloud::State,
     #[cfg(windows)]
     pub shot: Option<rune::OverlayHandle<crate::rune_shot::Shot>>,
+    #[cfg(windows)]
+    window_picker: Option<Result<Vec<toolkit::types::WindowInfo>, String>>,
+    #[cfg(windows)]
+    window_picker_revision: u64,
+    #[cfg(windows)]
+    window_picker_open: bool,
+    #[cfg(windows)]
+    pub(crate) selected_region: Option<(
+        std::sync::Arc<toolkit::types::Frame>,
+        PathBuf,
+        Option<crate::rune_cloud::CaptureConsent>,
+    )>,
+    #[cfg(windows)]
+    pub(crate) region_delivery_pending: bool,
+    #[cfg(windows)]
+    region_delivery_error: Option<String>,
+    #[cfg(windows)]
+    region_save_dialog: bool,
+    #[cfg(windows)]
+    pub(crate) screenshot_pending: bool,
     pub handle: Option<AppHandle<State>>,
     pub wake: rune::Waker,
     pub headless: bool,
@@ -190,6 +235,8 @@ pub struct State {
     pub updates: Option<crate::updates::Updates>,
     #[cfg(windows)]
     update_dialog_open: bool,
+    #[cfg(windows)]
+    pending_workspace: Option<PathBuf>,
     #[cfg(windows)]
     hotkeys: Option<crate::hotkeys::Hotkeys>,
     #[cfg(windows)]
@@ -218,6 +265,9 @@ impl State {
             library_results: RefCell::new(None),
             trash_open: false,
             recovery: vec![],
+            trash_scan: None,
+            trash_error: None,
+            trash_page: 0,
             saved_preferences: preferences.clone(),
             file_times: BTreeMap::new(),
             library_width: 0.0,
@@ -236,6 +286,7 @@ impl State {
             rename_error: None,
             files: vec![],
             scanner: None,
+            library_scan_error: None,
             editor: Default::default(),
             tools: Default::default(),
             disk: Default::default(),
@@ -247,6 +298,22 @@ impl State {
             cloud,
             #[cfg(windows)]
             shot: None,
+            #[cfg(windows)]
+            window_picker: None,
+            #[cfg(windows)]
+            window_picker_revision: 0,
+            #[cfg(windows)]
+            window_picker_open: false,
+            #[cfg(windows)]
+            selected_region: None,
+            #[cfg(windows)]
+            region_delivery_pending: false,
+            #[cfg(windows)]
+            region_delivery_error: None,
+            #[cfg(windows)]
+            region_save_dialog: false,
+            #[cfg(windows)]
+            screenshot_pending: false,
             handle: None,
             wake: std::sync::Arc::new(|| {}),
             headless,
@@ -258,6 +325,8 @@ impl State {
             updates: None,
             #[cfg(windows)]
             update_dialog_open: false,
+            #[cfg(windows)]
+            pending_workspace: None,
             #[cfg(windows)]
             hotkeys: None,
             #[cfg(windows)]
@@ -275,6 +344,16 @@ impl State {
         }
     }
     pub fn refresh(&mut self) {
+        if self.scanner.is_none() && !self.headless {
+            match LibraryScanner::new() {
+                Ok(scanner) => self.scanner = Some(scanner),
+                Err(error) => {
+                    self.library_scan_error =
+                        Some(format!("Could not start Library scan: {error}"));
+                    return;
+                }
+            }
+        }
         if let Some(scanner) = &mut self.scanner {
             scanner.request(ScanRequest {
                 root: self.preferences.folder.clone(),
@@ -282,6 +361,49 @@ impl State {
                 imported_files: self.preferences.imported_files.clone(),
             });
         }
+    }
+    pub(crate) fn finalized_capture(
+        &mut self,
+        path: PathBuf,
+        consent: Option<crate::rune_cloud::CaptureConsent>,
+    ) {
+        self.refresh();
+        if let Some(consent) = consent
+            && crate::preferences::lookup_key(&path)
+                .starts_with(crate::preferences::lookup_key(&self.preferences.folder))
+        {
+            crate::rune_cloud::finalized(self, path, consent);
+        }
+    }
+    #[cfg(windows)]
+    pub(crate) fn toggle_capture(&mut self, mode: NativeMode) {
+        let consent = crate::rune_cloud::capture_consent(self);
+        self.capture.toggle(
+            mode,
+            &self.preferences,
+            self.wake.clone(),
+            &mut self.notice,
+            consent,
+        );
+    }
+    #[cfg(windows)]
+    pub(crate) fn save_replay(&mut self) {
+        let consent = crate::rune_cloud::capture_consent(self);
+        self.capture
+            .save_replay(&self.preferences, &mut self.notice, consent);
+    }
+    #[cfg(windows)]
+    pub(crate) fn toggle_screencast(&mut self) {
+        let consent = crate::rune_cloud::capture_consent(self);
+        self.capture
+            .quick(&self.preferences, &mut self.notice, consent);
+    }
+    #[cfg(windows)]
+    pub(crate) fn begin_window_picker(&mut self) -> u64 {
+        self.window_picker_open = true;
+        self.window_picker = None;
+        self.window_picker_revision = self.window_picker_revision.wrapping_add(1);
+        self.window_picker_revision
     }
     fn rename_clip(&mut self) {
         let Some(path) = self.rename_path.as_ref() else { return };
@@ -311,39 +433,63 @@ impl State {
         true
     }
     pub fn load_trash(&mut self) {
-        match recordings::trash_recovery(&self.preferences.folder) {
-            Ok(recovery) => {
-                self.recovery = recovery.moves;
-                if !recovery.warnings.is_empty() {
-                    self.notify(
-                        NoticeKind::Error,
-                        format!(
-                            "Some Trash entries need manual recovery: {}",
-                            recovery.warnings.join("; ")
-                        ),
-                    );
-                }
-            }
-            Err(error) => self.notice = format!("Could not read Trash: {error:#}"),
+        if let Some((cancel, _)) = self.trash_scan.take() {
+            cancel.cancel();
         }
+        self.trash_error = None;
+        let root = self.preferences.folder.clone();
+        let cancel = CancelToken::new();
+        let scan_cancel = cancel.clone();
+        let wake = self.wake.clone();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        match std::thread::Builder::new()
+            .name("kielbox-trash-scan".into())
+            .spawn_traced(move || {
+                let _ = sender.send(recordings::trash_recovery_with_cancel(&root, || {
+                    scan_cancel.is_cancelled()
+                }));
+                wake();
+            }) {
+            Ok(_) => self.trash_scan = Some((cancel, receiver)),
+            Err(error) => self.trash_error = Some(format!("Could not start Trash scan: {error}")),
+        }
+    }
+    pub(crate) fn close_trash(&mut self) {
+        if let Some((cancel, _)) = self.trash_scan.take() {
+            cancel.cancel();
+        }
+        self.trash_open = false;
+        self.trash_page = 0;
+        self.recovery.clear();
+    }
+    fn poll_trash(&mut self) -> bool {
+        let Some((_, receiver)) = &self.trash_scan else {
+            return false;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(anyhow::anyhow!("Trash scan stopped unexpectedly"))
+            }
+        };
+        self.trash_scan = None;
+        match result {
+            Ok(recovery) => {
+                if !recovery.warnings.is_empty() {
+                    self.trash_error = Some(format!(
+                        "Some Trash entries need manual recovery: {}",
+                        recovery.warnings.join("; ")
+                    ));
+                }
+                self.recovery = recovery.entries();
+            }
+            Err(error) => self.trash_error = Some(format!("Could not read Trash: {error:#}")),
+        }
+        true
     }
     pub fn request_quit(&mut self, tx: &mut Tx) {
         if !self.prepare_shutdown() {
-            let reason = self
-                .editor
-                .annotation
-                .as_ref()
-                .map(|a| a.message.as_str())
-                .filter(|message| !message.is_empty())
-                .unwrap_or(&self.editor.message);
-            self.notify(
-                NoticeKind::Error,
-                if reason.is_empty() {
-                    "Finish or Cancel capture, stop recording, and finish active jobs before quitting.".to_owned()
-                } else {
-                    reason.to_owned()
-                },
-            );
             if let Some(handle) = &self.handle {
                 handle.open();
             }
@@ -353,33 +499,65 @@ impl State {
     }
     pub fn prepare_shutdown(&mut self) -> bool {
         if !self.editor.prepare_to_leave() {
+            self.page = Page::Editor;
             return false;
         }
-        let mut blocked =
-            !self.jobs.is_empty() || self.editor.playing() || crate::rune_shot::shutdown_blocked();
+        if self.tools.busy() {
+            self.go(Page::Tools);
+            self.notify(
+                NoticeKind::Error,
+                "Finish or cancel the current utility task, then try again.",
+            );
+            return false;
+        }
         #[cfg(windows)]
         {
-            blocked |= self.capture.status().0 != Status::Off;
+            if self.capture.status().0 != Status::Off {
+                self.go(Page::Capture);
+                self.notify(
+                    NoticeKind::Error,
+                    "Stop recording or replay and wait for saves to finish, then try again.",
+                );
+                return false;
+            }
+            if self.selected_region.is_some() || crate::rune_shot::shutdown_blocked() {
+                self.notify(
+                    NoticeKind::Error,
+                    "Finish or cancel the screenshot, then try again.",
+                );
+                return false;
+            }
         }
-        if !blocked {
-            // An upload in flight never blocks quitting: stop it and let it discard the
-            // half-finished item, within the worker's grace period.
-            self.cloud.shutdown();
+        if !self.jobs.is_empty() {
+            self.notify(
+                NoticeKind::Error,
+                "Wait for the current file operation to finish, then try again.",
+            );
+            return false;
         }
-        !blocked
+        // An upload in flight never blocks quitting: stop it and let it discard the
+        // half-finished item, within the worker's grace period.
+        self.cloud.shutdown();
+        true
     }
     pub fn shutdown_blocked(&self) -> bool {
         let mut blocked = !self.jobs.is_empty()
-            || self.editor.playing()
+            || self.tools.busy()
             || self.editor.annotation.as_ref().is_some_and(|a| a.dirty())
             || crate::rune_shot::shutdown_blocked();
         #[cfg(windows)]
         {
-            blocked |= self.capture.status().0 != Status::Off;
+            blocked |= self.capture.status().0 != Status::Off || self.selected_region.is_some();
         }
         blocked
     }
     pub fn job(&mut self, work: impl FnOnce() -> Result<JobResult, String> + Send + 'static) {
+        self.try_job(work);
+    }
+    pub(crate) fn try_job(
+        &mut self,
+        work: impl FnOnce() -> Result<JobResult, String> + Send + 'static,
+    ) -> bool {
         let (tx, rx) = mpsc::sync_channel(1);
         let wake = self.wake.clone();
         match std::thread::Builder::new()
@@ -388,11 +566,17 @@ impl State {
                 let _ = tx.send(work());
                 wake();
             }) {
-            Ok(worker) => self.jobs.push(FileJob {
+            Ok(worker) => {
+                self.jobs.push(FileJob {
                 result: rx,
                 worker: Some(worker),
-            }),
-            Err(e) => self.notice = e.to_string(),
+                });
+                true
+            }
+            Err(e) => {
+                self.notice = e.to_string();
+                false
+            }
         }
     }
     fn set_binding_row(&mut self, row: Option<usize>) {
@@ -417,6 +601,9 @@ impl State {
 
     /// Go to a rail section.
     pub fn go(&mut self, page: Page) {
+        if page != Page::Library && self.trash_open {
+            self.close_trash();
+        }
         if page != Page::Settings && self.binding_row.is_some() {
             self.set_binding_row(None);
         }
@@ -523,9 +710,22 @@ impl State {
             ),
             |s: &mut State, result, _| match result {
                 Ok(Some(path)) => {
-                    s.preferences.imported_files.insert(path.clone());
-                    s.save_preferences();
-                    s.refresh();
+                    if s.preferences.imported_files.len() < crate::preferences::MAX_IMPORTED_FILES
+                        || s.preferences.imported_files.contains(&path)
+                    {
+                        s.preferences.imported_files.insert(path.clone());
+                        if s.save_preferences() {
+                            s.refresh();
+                        }
+                    } else {
+                        s.notify(
+                            NoticeKind::Error,
+                            format!(
+                                "Opened without adding to Library. The import limit is {} files.",
+                                crate::preferences::MAX_IMPORTED_FILES,
+                            ),
+                        );
+                    }
                     s.open(path);
                 }
                 Err(e) => s.notice = e.to_string(),
@@ -546,7 +746,6 @@ pub fn setup(s: &mut State, wake: rune::Waker) {
         s.settings_tab = 3;
         s.notice = "Welcome to Kielbox. Choose Use existing data to open an earlier workspace on your next launch, or keep the current data folder and start capturing.".into();
     }
-    s.scanner = Some(LibraryScanner::new());
     s.refresh();
     s.cloud.start(s.wake.clone(), &s.preferences);
     if let Some(notice) = crate::preferences::take_startup_notice() {
@@ -582,20 +781,23 @@ pub fn setup(s: &mut State, wake: rune::Waker) {
 }
 pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     let mut changed = s.diagnostics.poll();
+    changed |= s.poll_trash();
     if let Some(scanner) = &mut s.scanner {
         if let Some(mut result) = scanner.poll() {
             s.library_results.get_mut().take();
-            s.file_times.append(&mut result.modified);
-            if let Some(e) = result.apply(&mut s.files) {
-                s.notify(
-                    NoticeKind::Error,
-                    format!("Could not scan {}: {:?}", e.root.display(), e.kind),
-                );
+            s.thumbs
+                .invalidate(|path| s.file_times.get(path) != result.modified.get(path));
+            if result.root_error.is_some() {
+                s.file_times.append(&mut result.modified);
+            } else {
+                s.file_times = std::mem::take(&mut result.modified);
             }
+            s.library_scan_error = result
+                .apply(&mut s.files)
+                .map(|e| format!("Could not scan {}: {:?}", e.root.display(), e.kind));
             if s.rename_path.as_ref().is_some_and(|path| !s.files.contains(path)) {
                 s.rename_path = None;
             }
-            crate::rune_cloud::scanned(s);
 
             changed = true;
         }
@@ -617,13 +819,25 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         match result {
             Ok(JobResult::Notice(v)) => s.notify(NoticeKind::Success, v),
             Ok(JobResult::Trash(moved)) => {
+                let before = s.preferences.imported_files.len();
+                s.preferences.imported_files.retain(|imported| {
+                    !moved.iter().any(|(source, _)| {
+                        crate::preferences::lookup_key(source)
+                            == crate::preferences::lookup_key(imported)
+                    })
+                });
+                if s.preferences.imported_files.len() != before {
+                    s.save_preferences();
+                }
                 s.removed = moved;
                 s.notify(NoticeKind::Success, "Moved to capture trash.");
                 s.refresh();
             }
             Ok(JobResult::Restored(remaining, message)) => {
                 s.removed = remaining;
-                s.load_trash();
+                if s.trash_open {
+                    s.load_trash();
+                }
                 s.notify(
                     if s.removed.is_empty() {
                         NoticeKind::Success
@@ -634,25 +848,96 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
                 );
                 s.refresh();
             }
-            Ok(JobResult::Capture(path, clipboard_error)) => {
-                s.refresh();
-                s.open(path);
-                if let Some(error) = clipboard_error {
-                    s.notify(NoticeKind::Error, format!("Screenshot saved. {error}"));
-                } else {
-                    s.notify(NoticeKind::Success, "Screenshot saved and copied.");
+            Ok(JobResult::EditBackup(path, session, revision)) => {
+                s.editor.edit_backup_saved(&path, session, revision);
+                s.notify(
+                    NoticeKind::Success,
+                    format!("Editable backup saved to {}.", path.display()),
+                );
+            }
+            Ok(JobResult::Saved(path, consent)) => {
+                let message = format!("Saved {}.", path.display());
+                s.finalized_capture(path, consent);
+                s.notify(NoticeKind::Success, message);
+            }
+            #[cfg(windows)]
+            Ok(JobResult::WindowTargets(revision, windows)) => {
+                if s.window_picker_open && s.window_picker_revision == revision {
+                    s.window_picker = Some(windows);
                 }
             }
-            Ok(JobResult::Saved) => {
-                s.refresh();
-                s.notify(NoticeKind::Success, "Screenshot saved to the library.");
+            #[cfg(windows)]
+            Ok(JobResult::RegionDelivered(output)) => {
+                s.selected_region = None;
+                s.region_delivery_pending = false;
+                if let Some((path, consent, open)) = output {
+                    s.finalized_capture(path.clone(), consent);
+                    s.notify(
+                        NoticeKind::Success,
+                        format!("Screenshot saved to {}.", path.display()),
+                    );
+                    if open {
+                        s.open(path);
+                    }
+                } else {
+                    s.notify(NoticeKind::Success, "Screenshot copied.");
+                }
+            }
+            #[cfg(windows)]
+            Ok(JobResult::RegionDeliveryFailed(error)) => {
+                s.region_delivery_pending = false;
+                s.region_delivery_error = Some(error);
+            }
+            #[cfg(windows)]
+            Ok(JobResult::ScreenshotFinished(outcome)) => {
+                s.screenshot_pending = false;
+                match outcome {
+                    Ok(ScreenshotResult::Saved(path, consent)) => {
+                        let message = format!("Screenshot saved to {}.", path.display());
+                        s.finalized_capture(path, consent);
+                        s.notify(NoticeKind::Success, message);
+                    }
+                    Ok(ScreenshotResult::Region(frame, folder, consent)) => {
+                        s.selected_region = Some((std::sync::Arc::new(frame), folder, consent));
+                        s.region_delivery_error = None;
+                        if let Some(handle) = &s.handle {
+                            handle.open();
+                        }
+                    }
+                    Ok(ScreenshotResult::Cancelled) => {
+                        s.notify(NoticeKind::Success, "Capture cancelled.")
+                    }
+                    Ok(ScreenshotResult::OverlayOpened) => {}
+                    Err(error) => s.notify(NoticeKind::Error, error),
+                }
             }
             Ok(JobResult::Quiet) => {}
             Err(e) => s.notify(NoticeKind::Error, e),
         }
     }
+    #[cfg(windows)]
+    if s.jobs.is_empty() && s.screenshot_pending {
+        s.screenshot_pending = false;
+        changed = true;
+    }
+    #[cfg(windows)]
+    if s.jobs.is_empty() && s.region_delivery_pending {
+        s.region_delivery_pending = false;
+        s.region_delivery_error = Some(
+            "Screenshot delivery stopped unexpectedly. Your selection is still available.".into(),
+        );
+        changed = true;
+    }
+    #[cfg(windows)]
+    if s.jobs.is_empty() && s.window_picker_open && s.window_picker.is_none() {
+        s.window_picker = Some(Err("Could not list windows. Refresh to try again.".into()));
+        changed = true;
+    }
     changed |= crate::rune_cloud::poll(s, tx);
     changed |= s.editor.poll();
+    if let Some((path, consent)) = s.editor.take_exported() {
+        s.finalized_capture(path, consent);
+    }
     let visible = visible_thumbnail_paths(s);
     s.thumbs.sync(&visible, &s.wake);
     changed |= s.thumbs.poll();
@@ -667,7 +952,11 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     #[cfg(windows)]
     {
         let mut capture_notices = Vec::new();
-        changed |= s.capture.poll(&mut capture_notices);
+        let mut finalized = Vec::new();
+        changed |= s.capture.poll(&mut capture_notices, &mut finalized);
+        for (path, consent) in finalized {
+            s.finalized_capture(path, consent);
+        }
         for (kind, message) in capture_notices {
             s.notify(kind, message);
         }
@@ -686,16 +975,10 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
             changed = true;
             use crate::hotkeys::Event;
             match event {
-                Event::ToggleReplay => {
-                    s.capture
-                        .toggle(false, &s.preferences, s.wake.clone(), &mut s.notice)
-                }
-                Event::ToggleRecord => {
-                    s.capture
-                        .toggle(true, &s.preferences, s.wake.clone(), &mut s.notice)
-                }
-                Event::SaveReplay => s.capture.save_replay(&s.preferences, &mut s.notice),
-                Event::ToggleQuickRecord => s.capture.quick(&s.preferences, &mut s.notice),
+                Event::ToggleReplay => s.toggle_capture(NativeMode::Replay),
+                Event::ToggleRecord => s.toggle_capture(NativeMode::Recording),
+                Event::SaveReplay => s.save_replay(),
+                Event::ToggleQuickRecord => s.toggle_screencast(),
                 Event::Screenshot(target) => crate::rune_tools::screenshot(s, target),
                 Event::BindingCaptured(row, result) => {
                     if s.binding_row == Some(row) {
@@ -735,15 +1018,10 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
                         h.open();
                     }
                 }
-                "toggle-replay" => {
-                    s.capture
-                        .toggle(false, &s.preferences, s.wake.clone(), &mut s.notice)
-                }
-                "record" => s
-                    .capture
-                    .toggle(true, &s.preferences, s.wake.clone(), &mut s.notice),
-                "replay" => s.capture.save_replay(&s.preferences, &mut s.notice),
-                "quick-record" => s.capture.quick(&s.preferences, &mut s.notice),
+                "toggle-replay" => s.toggle_capture(NativeMode::Replay),
+                "record" => s.toggle_capture(NativeMode::Recording),
+                "replay" => s.save_replay(),
+                "quick-record" => s.toggle_screencast(),
                 "fullscreen" => crate::rune_tools::screenshot(
                     s,
                     toolkit::core::workflow::CaptureTarget::Fullscreen,
@@ -769,6 +1047,165 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     }
     changed
 }
+
+#[cfg(windows)]
+fn window_picker(s: &State) -> El {
+    use toolkit::core::workflow::CaptureTarget;
+    let close = |s: &mut State| s.window_picker_open = false;
+    let mut list = col().w_full().gap(6.0);
+    match &s.window_picker {
+        None => list = list.child(theme::small("Looking for windows…").role("status")),
+        Some(Err(error)) => list = list.child(theme::small(error.clone()).wrap().role("alert")),
+        Some(Ok(windows)) if windows.is_empty() => {
+            list = list.child(
+                theme::small("No other visible windows. Open an app and refresh this list.").wrap(),
+            )
+        }
+        Some(Ok(windows)) => {
+            for window in windows {
+                let id = window.id.clone();
+                list = list.child(
+                    Btn::new(format!("capture-window-{id}"), window.title.clone())
+                        .wide()
+                        .on(move |s, _| {
+                            close(s);
+                            crate::rune_tools::screenshot_with_window(
+                                s,
+                                CaptureTarget::Window,
+                                Some(id.clone()),
+                            );
+                        })
+                        .build(),
+                );
+            }
+        }
+    }
+    let panel = theme::floating(
+        col()
+            .key("screenshot-window-picker")
+            .role("dialog")
+            .label("Choose window to capture")
+            .modal(true, close)
+            .w(510.0)
+            .padding(16.0)
+            .gap(12.0),
+    )
+    .on_press(|_: &mut State| {})
+    .child(theme::h1("Choose window to capture"))
+    .child(scroll(list).max_h(310.0))
+    .child(
+        row()
+            .gap(8.0)
+            .child(
+                Btn::new("refresh-screenshot-windows", "Refresh windows")
+                    .on(|s, _| crate::rune_tools::choose_screenshot_window(s))
+                    .build(),
+            )
+            .child(
+                Btn::new("close-screenshot-windows", "Cancel")
+                    .on(|s, _| close(s))
+                    .build(),
+            ),
+    );
+    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(theme::black(0.45))
+        .on_press(close)
+        .child(row().w_full().pt(60.0).justify_center().child(panel))
+}
+
+#[cfg(windows)]
+fn region_delivery(s: &State) -> El {
+    use crate::rune_tools::{RegionDelivery, deliver_selected_region};
+    let close = |s: &mut State| {
+        if !s.region_delivery_pending && !s.region_save_dialog {
+            s.selected_region = None;
+        }
+    };
+    let frame = &s.selected_region.as_ref().unwrap().0;
+    let busy = s.region_delivery_pending || s.region_save_dialog;
+    let mut panel = theme::floating(
+        col()
+            .key("screenshot-region-delivery")
+            .role("dialog")
+            .label("Finish screenshot")
+            .modal(true, close)
+            .w(480.0)
+            .padding(16.0)
+            .gap(12.0),
+    )
+    .on_press(|_: &mut State| {})
+    .child(theme::h1("Finish screenshot"))
+    .child(theme::small(format!(
+        "{} × {} px selected",
+        frame.width(),
+        frame.height()
+    )));
+    if let Some(error) = &s.region_delivery_error {
+        panel = panel.child(theme::small(error.clone()).wrap().role("alert"));
+    }
+    if busy {
+        panel = panel.child(theme::small("Finishing screenshot…").role("status"));
+    }
+    panel = panel.child(
+        row()
+            .gap(8.0)
+            .flex_wrap()
+            .child(
+                Btn::new("region-delivery-copy", "Copy only")
+                    .disabled(busy)
+                    .on(|s, _| deliver_selected_region(s, RegionDelivery::Copy))
+                    .build(),
+            )
+            .child(
+                Btn::new("region-delivery-save", "Save")
+                    .disabled(busy)
+                    .on(|s, _| deliver_selected_region(s, RegionDelivery::Save))
+                    .build(),
+            )
+            .child(
+                Btn::new("region-delivery-save-as", "Save elsewhere…")
+                    .disabled(busy)
+                    .on(|s, tx| {
+                        if s.region_save_dialog {
+                            return;
+                        }
+                        s.region_save_dialog = true;
+                        tx.save_file(
+                            rune::FileDialogOptions::default().filter("PNG", &["png"]),
+                            |s: &mut State, answer, _| {
+                                s.region_save_dialog = false;
+                                match answer {
+                                    Ok(Some(path)) => {
+                                        deliver_selected_region(s, RegionDelivery::SaveAs(path))
+                                    }
+                                    Err(error) => s.region_delivery_error = Some(error.to_string()),
+                                    _ => {}
+                                }
+                            },
+                        );
+                    })
+                    .build(),
+            )
+            .child(
+                Btn::new("region-delivery-edit", "Save and edit")
+                    .primary()
+                    .disabled(busy)
+                    .on(|s, _| deliver_selected_region(s, RegionDelivery::Edit))
+                    .build(),
+            )
+            .child(
+                Btn::new("region-delivery-cancel", "Cancel")
+                    .ghost()
+                    .disabled(busy)
+                    .on(|s, _| close(s))
+                    .build(),
+            ),
+    );
+    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(theme::black(0.45))
+        .on_press(close)
+        .child(row().w_full().pt(60.0).justify_center().child(panel))
+}
 #[tracing::instrument(skip_all, parent = None, name = "ui.keyboard")]
 pub fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     #[cfg(windows)]
@@ -786,6 +1223,10 @@ pub fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
+    #[cfg(windows)]
+    if s.window_picker_open || s.selected_region.is_some() || s.update_dialog_open {
+        return false;
+    }
     if matches!(event.key, Key::Command('k')) {
         crate::rune_palette::toggle(s);
         return true;
@@ -793,15 +1234,15 @@ pub fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if s.palette.is_some() {
         return crate::rune_palette::key(s, event, tx);
     }
+    if matches!(event.key, Key::Command('o')) {
+        s.browse(tx);
+        return true;
+    }
     if tx.focused().is_some() {
         return false;
     }
     if s.page == Page::Editor {
         return s.editor.key(event);
-    }
-    if matches!(event.key, Key::Command('o')) {
-        s.browse(tx);
-        return true;
     }
     false
 }
@@ -864,6 +1305,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.update_dialog_open && let Some(updates) = &s.updates {
         root = root.child(update_dialog(updates));
     }
+    #[cfg(windows)]
+    if s.window_picker_open {
+        root = root.child(window_picker(s));
+    }
+    #[cfg(windows)]
+    if s.selected_region.is_some() {
+        root = root.child(region_delivery(s));
+    }
     if let Some(palette) = crate::rune_palette::view(s) {
         root = root.child(palette);
     }
@@ -874,6 +1323,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     Off,
+    Starting,
+    Paused,
     Ready,
     Recording,
     Saving,
@@ -930,6 +1381,8 @@ fn rail(s: &State) -> El {
     let (status, time) = capture_status(s);
     let (tint, word, name) = match status {
         Status::Off => (theme::T3, "Off", "Capture off"),
+        Status::Starting => (theme::BUSY, "Starting", "Starting capture"),
+        Status::Paused => (theme::BUSY, "Paused", "Screencast paused"),
         Status::Ready => (theme::ACCENT, "Ready", "Replay ready"),
         Status::Recording => (theme::REC, "REC", "Recording"),
         Status::Saving => (theme::BUSY, "Saving", "Saving capture"),
@@ -1120,14 +1573,14 @@ fn titlebar(s: &State, trailing: f32) -> El {
         .child(tabs)
         .child(el().grow(1.0).min_w(12.0))
         .child(search);
-    let (status, _) = capture_status(s);
-    if status == Status::Ready && s.page != Page::Capture {
+    #[cfg(windows)]
+    if s.capture.can_save_replay() && s.page != Page::Capture {
         bar = bar.child(el().w(6.0)).child(
             Btn::new("titlebar-save-replay", "Save replay")
                 .primary()
                 .on(|s, _| {
                     #[cfg(windows)]
-                    s.capture.save_replay(&s.preferences, &mut s.notice);
+                    s.save_replay();
                     #[cfg(not(windows))]
                     let _ = s;
                 })
@@ -1271,6 +1724,7 @@ fn library(s: &State) -> El {
     if s.trash_open {
         return trash_view(s);
     }
+    let pending = s.scanner.as_ref().is_some_and(LibraryScanner::is_pending);
     let header = row()
         .w_full()
         .gap(28.0)
@@ -1302,8 +1756,16 @@ fn library(s: &State) -> El {
                     .w(220.0),
                 )
                 .child(
-                    Btn::icon_only("refresh", "Refresh", &icons::RESCAN)
-                        .on(|s, _| s.refresh())
+                    Btn::icon_only("refresh", if pending { "Cancel Library scan" } else { "Refresh Library" }, if pending { &icons::CLOSE } else { &icons::RESCAN })
+                        .on(move |s, _| {
+                            if pending {
+                                s.scanner = None;
+                                s.library_scan_error = Some("Library scan cancelled. Refresh when your capture folder is available.".into());
+                            } else {
+                                s.thumbs.invalidate(|_| true);
+                                s.refresh();
+                            }
+                        })
                         .build(),
                 )
                 .child(
@@ -1377,7 +1839,20 @@ fn library(s: &State) -> El {
         }
         body = body.child(grid);
     }
-    if count == 0 {
+    if pending {
+        body = body.child(
+            theme::small(if s.files.is_empty() {
+                "Scanning your capture folder…"
+            } else {
+                "Refreshing Library… Showing the previous results."
+            })
+            .role("status"),
+        );
+    }
+    if let Some(error) = &s.library_scan_error {
+        body = body.child(theme::small(error.clone()).wrap().role("alert"));
+    }
+    if count == 0 && !pending && s.library_scan_error.is_none() {
         body = body.child(empty_library(s));
     }
     page()
@@ -1442,6 +1917,8 @@ fn clip_card(s: &State, i: usize, path: &std::path::Path, title: String, stamp: 
     let open = path.to_path_buf();
     let favorite = path.to_path_buf();
     let remove = path.to_path_buf();
+    let remove_reference = !crate::preferences::lookup_key(path)
+        .starts_with(crate::preferences::lookup_key(&s.preferences.folder));
     let rename = path.to_path_buf();
     let rename_title = title.clone();
     let image = recordings::is_image(path);
@@ -1559,10 +2036,22 @@ fn clip_card(s: &State, i: usize, path: &std::path::Path, title: String, stamp: 
                     .build(),
                 )
                 .child(
-                    Btn::icon_only(format!("trash-{i}"), "Move to trash", &icons::TRASH)
+                    Btn::icon_only(format!("trash-{i}"), if remove_reference { "Remove from Library" } else { "Move to trash" }, &icons::TRASH)
                         .h(24.0)
                         .on(move |s, _| {
                             let path = remove.clone();
+                            if remove_reference {
+                                let identity = crate::preferences::lookup_key(&path);
+                                s.preferences.imported_files.retain(|imported| crate::preferences::lookup_key(imported) != identity);
+                                if s.save_preferences() {
+                                    s.files.retain(|file| file != &path);
+                                    s.file_times.remove(&path);
+                                    s.library_results.get_mut().take();
+                                    s.notify(NoticeKind::Success, "Removed from Library. The source file is still in its original location.");
+                                    s.refresh();
+                                }
+                                return;
+                            }
                             // Close/checkpoint the selected document before moving its recovery.
                             if s.editor.path.as_ref() == Some(&path) && !s.editor.close() {
                                 s.page = Page::Editor;
@@ -1765,7 +2254,7 @@ fn settings_capture(s: &State) -> El {
             s.save_preferences();
         })
     };
-    let heights = [720, 1080, 1440, 2160];
+    let heights = crate::preferences::CAPTURE_HEIGHTS;
     let rates = [30, 60, 120];
     let bitrates = [15_000_000, 25_000_000, 50_000_000];
     let lengths = [30, 60, 120, 300];
@@ -1784,7 +2273,7 @@ fn settings_capture(s: &State) -> El {
                     .iter()
                     .map(|h| (format!("{h}p"), p.height == *h))
                     .collect(),
-                |s, i| s.preferences.height = [720, 1080, 1440, 2160][i],
+                |s, i| s.preferences.height = crate::preferences::CAPTURE_HEIGHTS[i],
             ),
             false,
         ))
@@ -1951,27 +2440,50 @@ fn shortcut_status(s: &State, i: usize) -> Option<String> {
     }
 }
 fn trash_view(s: &State) -> El {
-    let mut body = col().gap(12.0).child(theme::small(format!(
-        "{} recoverable files. Existing files are never replaced.",
-        s.recovery.len()
-    )));
-    for (i, (source, _)) in s.recovery.iter().enumerate() {
+    let total = s.recovery.len();
+    let page_size = 100;
+    let offset = s.trash_page.min(total.saturating_sub(1) / page_size) * page_size;
+    let mut body = col().gap(12.0);
+    if s.trash_scan.is_some() {
+        body = body.child(theme::small("Looking for recoverable captures…").role("status"));
+    }
+    if let Some(error) = &s.trash_error {
+        body = body.child(theme::small(error.clone()).wrap().role("alert"));
+    }
+    if total == 0 && s.trash_scan.is_none() && s.trash_error.is_none() {
+        body = body.child(theme::small("Trash is empty."));
+    }
+    for (i, entry) in s.recovery.iter().enumerate().skip(offset).take(page_size) {
+        let Some((source, _)) = entry.first() else {
+            continue;
+        };
+        let entry = entry.clone();
+        let label = if entry.len() > 1 {
+            "Restore capture and editable work"
+        } else {
+            "Restore"
+        };
         body = body.child(
             row()
                 .gap(12.0)
-                .child(theme::small(source.display().to_string()).grow(1.0))
                 .child(
-                    Btn::new(format!("restore-{i}"), "Restore")
+                    theme::small(source.display().to_string())
+                        .wrap()
+                        .wrap_anywhere()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    Btn::new(format!("restore-{i}"), label)
+                        .disabled(s.trash_scan.is_some() || !s.jobs.is_empty())
                         .on(move |s, _| {
-                            let Some(pair) = s.recovery.get(i).cloned() else {
-                                return;
-                            };
+                            let mut moves = entry.clone();
                             s.job(move || {
-                                let mut moves = vec![pair];
-                                recordings::restore(&mut moves).map_err(|e| {
-                                    format!("Restore failed; file remains in Trash: {e:#}")
-                                })?;
-                                Ok(JobResult::Restored(moves, "Restored capture.".into()))
+                                let message = match recordings::restore(&mut moves) {
+                                    Ok(()) => "Restored capture.".into(),
+                                    Err(error) => format!("Restore incomplete: {error:#}"),
+                                };
+                                Ok(JobResult::Restored(moves, message))
                             });
                         })
                         .build(),
@@ -1981,9 +2493,32 @@ fn trash_view(s: &State) -> El {
     page()
         .child(heading("Trash"))
         .child(
-            Btn::new("trash-back", "Back to Library")
-                .on(|s, _| s.trash_open = false)
-                .build(),
+            row()
+                .gap(8.0)
+                .flex_wrap()
+                .child(
+                    Btn::new("trash-back", "Back to Library")
+                        .on(|s, _| s.close_trash())
+                        .build(),
+                )
+                .child(
+                    Btn::new("trash-refresh", "Refresh Trash")
+                        .disabled(s.trash_scan.is_some())
+                        .on(|s, _| s.load_trash())
+                        .build(),
+                )
+                .child(
+                    Btn::new("trash-previous", "Previous")
+                        .disabled(offset == 0)
+                        .on(move |s, _| s.trash_page = (offset / page_size).saturating_sub(1))
+                        .build(),
+                )
+                .child(
+                    Btn::new("trash-next", "Next")
+                        .disabled(offset + page_size >= total)
+                        .on(move |s, _| s.trash_page = offset / page_size + 1)
+                        .build(),
+                ),
         )
         .child(scroll(body))
 }
@@ -2130,6 +2665,9 @@ fn settings_storage(s: &State) -> El {
             "Capture folder",
             Some(&s.preferences.folder.display().to_string()),
             Btn::new("choose-folder", "Choose…")
+                .disabled(
+                    recorder_busy(s) || !s.jobs.is_empty() || crate::rune_shot::shutdown_blocked(),
+                )
                 .on(|_, tx| {
                     tx.open_folder(
                         rune::FileDialogOptions::default(),
@@ -2138,6 +2676,7 @@ fn settings_storage(s: &State) -> El {
                                 s.preferences.folder = path.clone();
                                 if s.save_preferences() {
                                     recordings::set_root(path);
+                                    s.scanner = None;
                                     s.refresh();
                                 }
                             }
@@ -2151,7 +2690,20 @@ fn settings_storage(s: &State) -> El {
         ));
     #[cfg(windows)]
     if let Some(installation) = crate::installation::current() {
-        content = content.child(theme::hr()).child(theme::setting("Data workspace", Some(&installation.working_directory.display().to_string()),
+        let current = installation.working_directory.display();
+        let workspace_summary = if let Some(next) = &s.pending_workspace {
+            format!(
+                "Current workspace: {current}\nNext launch: {}",
+                next.display()
+            )
+        } else if installation.first_run {
+            format!(
+                "Current workspace: {current}\nChoose an existing workspace to continue with earlier data. It opens after you restart Kielbox."
+            )
+        } else {
+            current.to_string()
+        };
+        content = content.child(theme::hr()).child(theme::setting("Data workspace", Some(&workspace_summary),
             Btn::new("use-existing-data", "Use existing data…")
                 .disabled(installation.configuration_path.is_none())
                 .on(|_, tx| tx.open_folder(rune::FileDialogOptions::default(), |s: &mut State, result, _| {
@@ -2159,7 +2711,10 @@ fn settings_storage(s: &State) -> El {
                         Ok(Some(path)) => {
                             if let Some(installation) = crate::installation::current() {
                                 match installation.remember_working_directory(&path) {
-                                    Ok(path) => s.notify(NoticeKind::Success, format!("Data workspace selected: {}. Quit safely and reopen Kielbox to activate it. Existing files stay in place.", path.display())),
+                                    Ok(path) => {
+                                        s.notify(NoticeKind::Success, format!("Data workspace selected: {}. Quit safely and reopen Kielbox to activate it. Existing files stay in place.", path.display()));
+                                        s.pending_workspace = Some(path);
+                                    }
                                     Err(error) => s.notify(NoticeKind::Error, error),
                                 }
                             }
@@ -2309,8 +2864,6 @@ fn update_actions(updates: &crate::updates::Updates, key_prefix: &str) -> El {
                 .on(|s, tx| {
                     s.update_dialog_open = false;
                     if !s.prepare_shutdown() {
-                        s.notice =
-                            "Finish or Cancel capture, stop recording, and finish active jobs before updating.".into();
                         return;
                     }
                     if let Some(update) =

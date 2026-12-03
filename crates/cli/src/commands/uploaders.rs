@@ -1,7 +1,7 @@
 //! `ssx uploaders`: list, import, remove and test destinations; manage their secrets.
 
 use std::{
-    io::{IsTerminal, Read},
+    io::{BufRead, BufReader, IsTerminal, Read},
     path::Path,
 };
 
@@ -90,8 +90,9 @@ fn import(app: &App, file: &Path, name: Option<&str>, force: bool) -> CliResult<
     let settings = app.load_settings()?;
     let imported = import_sxcu(&app.paths.config_dir, file, name, force).map_err(|e| {
         let hint = match &e {
-            ImportError::Exists(_) => Some("pass --force to replace it, or --name to import it under another name"),
-            ImportError::Invalid(_) => Some("ShareX 12.3.1 and older files are not supported; export the uploader again from a current ShareX"),
+            ImportError::Exists(_) => {
+                Some("pass --force to replace it, or --name to import it under another name")
+            }
             _ => None,
         };
         let err = CliError::new(e.to_string());
@@ -196,17 +197,23 @@ fn check_secret_name(name: &str) -> CliResult<()> {
 
 /// Reads a secret from standard input: a prompt on a terminal, the first line of a pipe.
 fn read_secret_from_stdin(prompt: &str) -> CliResult<String> {
+    const LIMIT: usize = 64 * 1024;
     let stdin = std::io::stdin();
-    if stdin.is_terminal() {
-        err_line(prompt);
+    let read_error = |e| CliError::new(format!("cannot read the secret: {e}"));
+    let value = if stdin.is_terminal() {
+        rpassword::prompt_password(prompt).map_err(read_error)?
+    } else {
+        let mut line = Vec::new();
+        BufReader::new(stdin.lock().take((LIMIT + 2) as u64))
+            .read_until(b'\n', &mut line)
+            .map_err(read_error)?;
+        let text = String::from_utf8(line)
+            .map_err(|_| CliError::usage("the secret must be valid UTF-8"))?;
+        text.trim_end_matches(['\r', '\n']).to_owned()
+    };
+    if value.len() > LIMIT {
+        return Err(CliError::usage("the secret exceeds 64 KiB"));
     }
-    let mut text = String::new();
-    stdin
-        .lock()
-        .take(64 * 1024)
-        .read_to_string(&mut text)
-        .map_err(|e| CliError::new(format!("cannot read the secret from standard input: {e}")))?;
-    let value = text.lines().next().unwrap_or("").trim_end_matches('\r').to_owned();
     if value.is_empty() {
         return Err(CliError::new("no secret was given on standard input")
             .hint("pipe it in: printf %s \"$TOKEN\" | ssx uploaders secret set NAME"));
@@ -219,10 +226,10 @@ fn secret(app: &App, cmd: SecretCmd) -> CliResult<()> {
     match cmd {
         SecretCmd::Set { name } => {
             check_secret_name(&name)?;
-            let value = read_secret_from_stdin(&format!(
-                "Type the secret for {name:?} and press Enter (the input is visible):"
-            ))?;
-            secrets.set(&name, &value).map_err(|e| CliError::new(e.to_string()))?;
+            let value = read_secret_from_stdin(&format!("Secret for {name:?} (input hidden): "))?;
+            secrets
+                .set(&name, &value)
+                .map_err(|e| CliError::new(e.to_string()))?;
             let st = secrets.status();
             if st.persistent {
                 out_line(&format!(

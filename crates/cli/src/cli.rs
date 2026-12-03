@@ -337,7 +337,7 @@ pub enum KindArg {
 #[derive(Debug, Args)]
 pub struct PostFileArgs {
     /// Hand the files to the running cli instance if there is one (it merges requests that
-    /// arrive within a few hundred milliseconds into one batch); otherwise run here
+    /// arrive within a few hundred milliseconds into one batch). JSON output runs here.
     #[arg(long)]
     pub coalesce: bool,
     /// Send everything through this kind of destination instead of choosing by extension

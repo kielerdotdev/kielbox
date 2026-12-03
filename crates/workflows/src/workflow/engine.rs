@@ -98,6 +98,7 @@ pub enum VideoSource {
 pub struct Engine {
     pub(super) settings: Arc<Settings>,
     pub(super) naming: Naming,
+    region_mode: Option<crate::ipc::RegionMode>,
 }
 
 /// Longest a `run_command` may run.
@@ -254,7 +255,17 @@ impl<'a> Run<'a> {
 impl Engine {
     /// An engine using `settings` and `naming`.
     pub fn new(settings: Settings, naming: Naming) -> Self {
-        Self { settings: Arc::new(settings), naming }
+        Self {
+            settings: Arc::new(settings),
+            naming,
+            region_mode: None,
+        }
+    }
+
+    /// Selects the overlay behavior for this engine instance.
+    pub fn with_region_mode(mut self, mode: Option<crate::ipc::RegionMode>) -> Self {
+        self.region_mode = mode;
+        self
     }
 
     /// The settings snapshot in use.
@@ -430,7 +441,12 @@ impl Engine {
         };
         let cap = &self.settings.capture;
         let delay = Duration::from_millis(u64::from(cap.delay_ms));
-        let req = CaptureRequest { target, include_cursor: cap.show_cursor, hdr: cap.hdr };
+        let req = CaptureRequest {
+            target,
+            region_mode: self.region_mode,
+            include_cursor: cap.show_cursor,
+            hdr: cap.hdr,
+        };
         let mut captured: Option<Captured> = None;
         let report = run.step(None, StepKind::Capture, || {
             if !delay.is_zero() && !run.cancel.sleep(delay) {

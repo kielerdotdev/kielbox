@@ -18,8 +18,9 @@ mod client;
 mod error;
 mod model;
 
-pub use client::CloudClient;
+pub use client::{CloudClient, content_type_for, validate_base};
 pub use error::CloudError;
 pub use model::{
     CloudConfig, IdentityKind, Item, ItemKind, Limits, ListQuery, Me, NewUpload, Page, Share,
+    ShareRequest,
 };

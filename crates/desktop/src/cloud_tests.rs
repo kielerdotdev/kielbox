@@ -223,6 +223,7 @@ fn thumbnails_are_valid_jpegs() {
 struct Rig {
     handle: Handle,
     state_path: PathBuf,
+    base_state_path: PathBuf,
     store: Arc<InMemorySecretStore>,
     seen: Vec<Event>,
     dir: tempfile::TempDir,
@@ -238,8 +239,16 @@ fn rig_at(api: &MockServer, with_token: bool, grace: Duration, state_path: Optio
     let state_path = state_path.map_or_else(|| dir.path().join("cloud.json"), Path::to_path_buf);
     let store = Arc::new(InMemorySecretStore::new());
     if with_token {
-        store.set(CLIENT_ID_KEY, ID).unwrap();
-        store.set(CLIENT_SECRET_KEY, SECRET).unwrap();
+        let pair = Credentials {
+            client_id: ID.into(),
+            client_secret: SECRET.into(),
+        };
+        store
+            .set(
+                &credential_key(&api.uri()),
+                &serde_json::to_string(&pair).unwrap(),
+            )
+            .unwrap();
     }
     let secrets = store.clone();
     let handle = Handle::spawn(WorkerConfig {
@@ -263,7 +272,8 @@ fn rig_at(api: &MockServer, with_token: bool, grace: Duration, state_path: Optio
     }));
     Rig {
         handle,
-        state_path,
+        state_path: profile_state_path(&state_path, &api.uri()),
+        base_state_path: state_path,
         store,
         seen: Vec::new(),
         dir,
@@ -422,7 +432,7 @@ async fn upload_reports_progress_records_the_file_and_survives_a_restart() {
     );
 
     // A fresh worker reads the file and reports the upload; changing the file hides it.
-    let mut again = rig_at(&api, true, SHUTDOWN_GRACE, Some(&rig.state_path));
+    let mut again = rig_at(&api, true, SHUTDOWN_GRACE, Some(&rig.base_state_path));
     again
         .wait(
             "Loaded",
@@ -431,7 +441,7 @@ async fn upload_reports_progress_records_the_file_and_survives_a_restart() {
         .await;
     drop(again);
     std::fs::write(&clip, b"edited in place").unwrap();
-    let mut third = rig_at(&api, true, SHUTDOWN_GRACE, Some(&rig.state_path));
+    let mut third = rig_at(&api, true, SHUTDOWN_GRACE, Some(&rig.base_state_path));
     third
         .wait(
             "Loaded",
@@ -614,6 +624,14 @@ async fn sharing_creates_a_link_once_then_reuses_it_and_notices_a_changed_file()
             "url":"https://share.example.com/s/TOKEN"})))
         .mount(&api)
         .await;
+    Mock::given(method("GET"))
+        .and(path("/api/items/ITEM1/shares"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "shares": [{"id":"S1","item_id":"ITEM1","created_at":1,"expires_at":FAR_FUTURE_MS,
+                        "revoked_at":null,"allow_download":true,"view_count":0}]
+        })))
+        .mount(&api)
+        .await;
     Mock::given(method("DELETE"))
         .and(path("/api/shares/S1"))
         .respond_with(ResponseTemplate::new(204))
@@ -641,10 +659,9 @@ async fn sharing_creates_a_link_once_then_reuses_it_and_notices_a_changed_file()
     }
     let creates = received(&api, "POST", "/api/items/ITEM1/shares").await;
     assert_eq!(creates.len(), 1, "the second copy reuses the stored link");
-    assert_eq!(
-        serde_json::from_slice::<Value>(&creates[0].body).unwrap(),
-        json!({"expires_in_seconds": 604_800})
-    );
+    let sent: Value = serde_json::from_slice(&creates[0].body).unwrap();
+    assert_eq!(sent["expires_in_seconds"], 604_800);
+    assert_eq!(sent["request_token"].as_str().unwrap().len(), 43);
     let (state, _) = StateFile::load(&rig.state_path);
     assert_eq!(
         state.items[&StateFile::key(&clip)]
@@ -718,7 +735,8 @@ async fn testing_saves_typed_credentials_only_when_they_work() {
     };
     let message = result.unwrap_err();
     assert!(!message.contains("wrong") && !message.contains(SECRET));
-    assert_eq!(rig.store.get(CLIENT_SECRET_KEY).unwrap(), None);
+    let key = credential_key(&api.uri());
+    assert_eq!(rig.store.get(&key).unwrap(), None);
 
     // Right secret: connected, saved under the documented keys.
     rig.handle.send(Command::Test {
@@ -734,11 +752,9 @@ async fn testing_saves_typed_credentials_only_when_they_work() {
     let tested = result.unwrap();
     assert_eq!(tested.identity, "kielbox-desktop");
     assert_eq!(tested.saved_in.as_deref(), Some("test store"));
-    assert_eq!(rig.store.get(CLIENT_ID_KEY).unwrap().as_deref(), Some(ID));
-    assert_eq!(
-        rig.store.get(CLIENT_SECRET_KEY).unwrap().as_deref(),
-        Some(SECRET)
-    );
+    let saved: Credentials = serde_json::from_str(&rig.store.get(&key).unwrap().unwrap()).unwrap();
+    assert_eq!(saved.client_id, ID);
+    assert_eq!(saved.client_secret, SECRET);
     rig.wait("saved credentials", |e| {
         matches!(e, Event::Credentials { saved_in: Some(_) })
     })
@@ -756,9 +772,64 @@ async fn testing_saves_typed_credentials_only_when_they_work() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_different_origin_does_not_receive_existing_credentials() {
+    let original = MockServer::start().await;
+    let replacement = MockServer::start().await;
+    let mut rig = rig(&original, true, SHUTDOWN_GRACE);
+    rig.handle.send(Command::Test {
+        url: replacement.uri(),
+        credentials: None,
+    });
+    let event = rig
+        .wait("rejected address change", |e| matches!(e, Event::Tested(_)))
+        .await;
+    assert!(matches!(event, Event::Tested(Err(message)) if message.contains("service token")));
+    assert!(replacement.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ready_item_is_recovered_from_the_pending_receipt_after_restart() {
+    let api = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let clip = dir.path().join("clip.mp4");
+    std::fs::write(&clip, b"x").unwrap();
+    let stamp = Stamp::of(&clip).unwrap();
+    let base = dir.path().join("cloud.json");
+    let mut state = StateFile::default();
+    state.pending.insert(
+        StateFile::key(&clip),
+        PendingUpload {
+            item_id: "RECOVERED".into(),
+            size: stamp.size,
+            modified_ms: stamp.modified_ms,
+        },
+    );
+    state.save(&profile_state_path(&base, &api.uri())).unwrap();
+    Mock::given(method("GET"))
+        .and(path("/api/items/RECOVERED"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"item": item_json("RECOVERED")})),
+        )
+        .mount(&api)
+        .await;
+
+    let mut rig = rig_at(&api, true, SHUTDOWN_GRACE, Some(&base));
+    assert!(rig.handle.send(Command::Upload(clip.clone())));
+    assert!(
+        matches!(rig.uploaded(&clip).await, Event::Uploaded { item_id, .. } if item_id == "RECOVERED")
+    );
+    assert!(received(&api, "POST", "/api/uploads").await.is_empty());
+    assert!(StateFile::load(&rig.state_path).0.pending.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn uploads_fail_clearly_without_an_address_or_a_token() {
     let api = MockServer::start().await;
     let mut rig = rig(&api, false, SHUTDOWN_GRACE);
+    rig.wait("initial credentials", |e| {
+        matches!(e, Event::Credentials { saved_in: None })
+    })
+    .await;
     let clip = rig.file("clip.mp4", 10);
     rig.handle.send(Command::Upload(clip.clone()));
     let Event::Failed { message, .. } = rig
@@ -773,8 +844,10 @@ async fn uploads_fail_clearly_without_an_address_or_a_token() {
         url: String::new(),
         share_days: 7,
     });
-    rig.store.set(CLIENT_ID_KEY, ID).unwrap();
-    rig.store.set(CLIENT_SECRET_KEY, SECRET).unwrap();
+    rig.wait("disconnected", |e| {
+        matches!(e, Event::Credentials { saved_in: None })
+    })
+    .await;
     rig.handle.send(Command::Upload(clip));
     let Event::Failed { message, .. } = rig
         .wait("Failed", |e| matches!(e, Event::Failed { .. }))

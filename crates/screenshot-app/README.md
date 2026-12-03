@@ -96,7 +96,7 @@ latency of the hotkey thread and the settings watcher's fallback).
 
 ## IPC summary
 
-Line-delimited JSON over the `ipc` socket (`$XDG_RUNTIME_DIR/ssx/ssx.sock`, a named pipe on
+Line-delimited JSON over the `ipc` socket (`$XDG_RUNTIME_DIR/ssx/ssx-<profile>.sock`, a named pipe on
 Windows). Types are in `workflows::ipc`; every request carries `v` and `seq`.
 
 | Request | Answer |

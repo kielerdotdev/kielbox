@@ -45,7 +45,7 @@ use upload::{
 use crate::runtime::SharedRuntime;
 
 pub use config::Built;
-pub use sxcu_files::{ImportError, Imported, import_sxcu, remove_sxcu, sxcu_dir};
+pub use sxcu_files::{ImportError, Imported, import_sxcu, read_import, remove_sxcu, sxcu_dir};
 
 /// Where a registry entry came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,7 +95,8 @@ pub struct UploadService {
     entries: BTreeMap<String, Entry>,
     runtime: SharedRuntime,
     secrets: Arc<dyn SecretStore>,
-    context: OnceLock<Result<UploadContext, String>>,
+    context: Arc<OnceLock<Result<UploadContext, String>>>,
+    retry: RetryPolicy,
 }
 
 impl std::fmt::Debug for UploadService {
@@ -167,7 +168,21 @@ impl UploadService {
             let built = config::build(name, table, config_dir).map(|b| wrap_retry(b, policy));
             entries.insert(name.clone(), Entry { origin: Origin::Settings, built });
         }
-        Self { entries, runtime: SharedRuntime::new(), secrets, context: OnceLock::new() }
+        Self {
+            entries,
+            runtime: SharedRuntime::new(),
+            secrets,
+            context: Arc::default(),
+            retry: policy.clone(),
+        }
+    }
+
+    /// Rebuilds the destination registry from current files while retaining the transport.
+    pub fn refreshed(&self, settings: &Settings, config_dir: &Path) -> Self {
+        let mut service = Self::new(settings, config_dir, self.secrets.clone(), &self.retry);
+        service.runtime = self.runtime.clone();
+        service.context = self.context.clone();
+        service
     }
 
     /// Uses `runtime` instead of a private one (embedders that already own one).
@@ -309,7 +324,12 @@ pub fn map_upload_error(destination: &str, e: UploadError) -> ServiceError {
             "{destination}: authentication failed: {message}. Check the credentials of the uploader \
              (secrets are set with `ssx uploaders secret set <name>`)"
         )),
-        other if other.is_retryable() => ServiceError::retryable(format!("{destination}: {other}")),
+        other if other.can_retry_without_idempotency() => {
+            ServiceError::retryable(format!("{destination}: {other}"))
+        }
+        other if other.is_retryable() => ServiceError::failed(format!(
+            "{destination}: {other}. Check the destination before retrying this upload."
+        )),
         other => ServiceError::failed(format!("{destination}: {other}")),
     }
 }
@@ -379,6 +399,13 @@ impl Uploaders for UploadService {
             ))),
             Ok(r) => Ok(UploadOutcome {
                 url: r.url,
+                delivery: match r.delivery {
+                    upload::Delivery::Unverified => None,
+                    upload::Delivery::Remote => Some(workflows::workflow::Delivery::Remote),
+                    upload::Delivery::LocalCopy(path) => {
+                        Some(workflows::workflow::Delivery::LocalCopy(path))
+                    }
+                },
                 thumbnail_url: r.thumbnail_url.filter(|u| !u.is_empty()),
                 deletion_url: r.deletion_url.filter(|u| !u.is_empty()),
             }),

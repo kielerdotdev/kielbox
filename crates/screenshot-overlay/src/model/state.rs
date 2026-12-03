@@ -766,6 +766,9 @@ impl SelectionModel {
             _ if !ev.pressed => {}
             Key::Escape => self.end(Finish::Cancelled),
             Key::Enter => self.confirm_key(),
+            Key::Tab if self.cfg.options.mode == SelectMode::Window => {
+                self.cycle_window(self.mods.shift);
+            }
             Key::Tab => self.cycle_monitor(self.mods.shift),
             Key::Left | Key::Right | Key::Up | Key::Down => self.nudge(ev.key),
             Key::Char('c') if self.cfg.options.allow_color_pick => {
@@ -813,6 +816,24 @@ impl SelectionModel {
         self.end(Finish::Selected { rect, shape, window: self.snapped });
     }
 
+    fn cycle_window(&mut self, backwards: bool) {
+        let n = self.eligible.len();
+        if n == 0 {
+            return;
+        }
+        let current = match self.hover {
+            Some(Hover::Window(index)) => self.eligible.iter().position(|&i| i == index),
+            _ => None,
+        };
+        let next = match (current, backwards) {
+            (Some(current), false) => (current + 1) % n,
+            (Some(current), true) => (current + n - 1) % n,
+            (None, false) => 0,
+            (None, true) => n - 1,
+        };
+        self.hover = Some(Hover::Window(self.eligible[next]));
+    }
+
     fn cycle_monitor(&mut self, backwards: bool) {
         let n = self.cfg.monitors.len();
         let current = self.mon_focus.or_else(|| self.cursor.and_then(|c| self.monitor_at(c)));
@@ -824,7 +845,7 @@ impl SelectionModel {
         };
         self.mon_focus = Some(next);
         match self.cfg.options.mode {
-            SelectMode::Monitor => self.update_hover(),
+            SelectMode::Monitor => self.hover = Some(Hover::Monitor(next)),
             SelectMode::Rect | SelectMode::Ellipse => {
                 if let Some(r) = self.cfg.monitors[next].rect.intersect(self.cfg.bounds) {
                     self.sel = Some(r);
@@ -919,8 +940,18 @@ impl SelectionModel {
                 s.selection.or(s.highlight)
             };
             if let Some(r) = subject {
-                let lines =
-                    vec![format!("{} x {}", r.width, r.height), format!("{}, {}", r.x, r.y)];
+                let mut lines = vec![
+                    format!("{} x {}", r.width, r.height),
+                    format!("{}, {}", r.x, r.y),
+                ];
+                if opts.mode == SelectMode::Window
+                    && let Some(Hover::Window(index)) = self.hover
+                {
+                    let title = self.cfg.windows[index].title.trim();
+                    if !title.is_empty() {
+                        lines.insert(0, title.chars().take(40).collect());
+                    }
+                }
                 let area = self
                     .cursor
                     .and_then(|c| self.monitor_at(c))

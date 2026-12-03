@@ -1,14 +1,14 @@
 import { tracedLog } from '../telemetry'
 import type { Identity } from '../auth/access'
-import { cleanUpload } from '../cleanup'
+import { cleanUpload, STORAGE_RECHECK_MS } from '../cleanup'
 import type { Services } from '../context'
 import { extensionFor } from '../content_types'
 import * as items from '../db/items'
 import { HttpError } from '../errors'
 import { MIB } from '../env'
-import { ulid } from '../ids'
-import type { CreateUploadInput } from '../schemas'
-import { StorageError } from '../storage/signer'
+import { ulid } from '../../lib/ids'
+import type { CreateUploadInput } from '../../lib/contracts'
+import { newObjectHeaders, StorageError } from '../storage/signer'
 import { itemJson } from './format'
 
 const SINGLE_TTL = 15 * 60
@@ -36,14 +36,13 @@ function stem(filename: string): string {
   return s.trim() || filename
 }
 
-const thumbKeyFor = (id: string) => `u/${id}/thumb.jpg`
-
 export async function createUpload(svc: Services, who: Identity, input: CreateUploadInput) {
   if (input.size > svc.config.maxUploadBytes) {
     throw new HttpError('too_large', `size exceeds the ${svc.config.maxUploadBytes} byte limit`)
   }
   const ext = extensionFor(input.content_type)
   if (!ext) throw new HttpError('unsupported_type', 'content type is not supported')
+  const signer = svc.signer
 
   const now = svc.now()
   const id = ulid(now)
@@ -67,31 +66,32 @@ export async function createUpload(svc: Services, who: Identity, input: CreateUp
     created_by: who.identity,
     upload_id: null,
     part_size: partSize,
+    thumb_requested: input.thumbnail ? 1 : 0,
   })
 
   let uploadId: string | null = null
   try {
     let upload: Record<string, unknown>
     if (multipart && partSize) {
-      uploadId = await svc.signer.createMultipart(objectKey, input.content_type)
+      uploadId = await signer.createMultipart(objectKey, input.content_type)
       await items.setUploadId(svc.db, id, uploadId, partSize)
       upload = { mode: 'multipart', part_size: partSize, part_count: Math.ceil(input.size / partSize) }
     } else {
-      const url = await svc.signer.presignPut(objectKey, input.content_type, SINGLE_TTL)
+      const url = await signer.presignPut(objectKey, input.content_type, SINGLE_TTL)
       upload = {
         mode: 'single',
         url,
-        headers: { 'content-type': input.content_type },
+        headers: newObjectHeaders(input.content_type),
         expires_at: now + SINGLE_TTL * 1000,
       }
     }
     const body: Record<string, unknown> = { item_id: id, upload }
     if (input.thumbnail) {
-      const url = await svc.signer.presignPut(thumbKeyFor(id), 'image/jpeg', THUMB_TTL)
+      const url = await signer.presignPut(items.thumbObjectKey(id), 'image/jpeg', THUMB_TTL)
       body.thumbnail_upload = {
         mode: 'single',
         url,
-        headers: { 'content-type': 'image/jpeg' },
+        headers: newObjectHeaders('image/jpeg'),
         expires_at: now + THUMB_TTL * 1000,
       }
     }
@@ -189,13 +189,14 @@ export async function completeUpload(
   }
 
   let thumbKey: string | null = null
-  const thumb = await svc.bucket.head(thumbKeyFor(id))
+  const expectedThumb = items.thumbObjectKey(id)
+  const thumb = await svc.bucket.head(expectedThumb)
   if (thumb) {
-    if (thumb.size <= MAX_THUMB_BYTES) thumbKey = thumbKeyFor(id)
-    else await svc.bucket.delete(thumbKeyFor(id))
+    if (thumb.size <= MAX_THUMB_BYTES) thumbKey = expectedThumb
+    else await svc.bucket.delete(expectedThumb)
   }
 
-  const ready = await items.markReady(svc.db, id, thumbKey) ?? await completionRow(svc, id)
+  const ready = await items.markReady(svc.db, id, thumbKey, svc.now() + STORAGE_RECHECK_MS) ?? await completionRow(svc, id)
   return { item: itemJson(ready) }
 }
 

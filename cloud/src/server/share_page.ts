@@ -30,12 +30,15 @@ body{margin:0;min-height:100vh;background:#141414;color:#f2f2f2;font:440 14px/20
 main{width:100%;max-width:960px;margin:0 auto;display:flex;flex-direction:column;gap:18px}
 h1{margin:0;font-size:20px;line-height:28px;font-weight:600;letter-spacing:-.012em;overflow-wrap:anywhere;text-wrap:pretty}
 video,img{display:block;width:100%;max-height:75vh;object-fit:contain;background:#0e0e0e;border-radius:8px;box-shadow:0 0 0 .5px rgba(255,255,255,.1)}
-video{aspect-ratio:16/9}
+video,img:not([width]){aspect-ratio:16/9}
+img{height:auto}
 .meta{display:flex;flex-wrap:wrap;gap:16px 24px;align-items:center}
 .caption{flex:1 1 260px;min-width:0}
 .caption p{margin:2px 0 0;color:#a8a8a8;font-size:12.5px;line-height:18px;font-variant-numeric:tabular-nums}
 a.button{display:inline-flex;align-items:center;gap:7px;height:28px;padding:0 10px;background:rgba(255,255,255,.06);color:#f2f2f2;text-decoration:none;font-size:13px;font-weight:530;border-radius:6px;box-shadow:0 1px 2px rgba(0,0,0,.4),0 0 0 .5px rgba(255,255,255,.18)}
 a.button:hover{background:rgba(255,255,255,.1)}
+figure{margin:0}
+figcaption{margin-top:8px;color:#a8a8a8}
 footer{margin-top:auto;padding-top:48px;display:flex;justify-content:center}
 .brand{display:inline-flex;align-items:center;gap:8px;color:#8f8f8f;font-size:12.5px;line-height:18px}
 .unavailable{flex:1;align-items:center;justify-content:center;text-align:center;gap:8px}
@@ -65,9 +68,12 @@ export function renderSharePage(i: SharePageInput): string {
   const title = escapeHtml(i.title)
   const video = isVideo(i.contentType)
   const poster = i.hasThumb ? ` poster="${escapeHtml(base)}/thumb"` : ''
+  const playbackHelp = i.allowDownload
+    ? 'If this preview can’t play, download the file to open it in a media player.'
+    : 'If this preview can’t play, try another browser or ask the sender for a compatible copy.'
   const player = video
-    ? `<video controls preload="metadata"${poster} src="${escapeHtml(base)}/media"></video>`
-    : `<img src="${escapeHtml(base)}/media" alt="${title}">`
+    ? `<figure><video controls${i.allowDownload ? '' : ' controlslist="nodownload"'} preload="metadata" aria-label="${title}"${poster} src="${escapeHtml(base)}/media"></video><figcaption>${playbackHelp}</figcaption></figure>`
+    : `<img src="${escapeHtml(base)}/media" alt="${title}"${i.width && i.height ? ` width="${i.width}" height="${i.height}"` : ''}>`
   const og = [
     `<meta property="og:title" content="${title}">`,
     `<meta property="og:type" content="${video ? 'video.other' : 'website'}">`,
@@ -104,4 +110,11 @@ export function renderNotFoundPage(): string {
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow"><title>This link isn't available</title><style>${STYLE}</style></head>
 <body><main class="unavailable"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18.84 12.25 1.72-1.71a5 5 0 0 0-7.07-7.07l-1.72 1.71M5.17 11.75l-1.71 1.71a5 5 0 0 0 7.07 7.07l1.71-1.71M8 2v3M2 8h3M16 19v3M19 16h3"/></svg><h1>This link isn't available</h1><p>It may have expired or been turned off. Ask the person who sent it for a new link.</p></main><footer>${BRAND}</footer></body></html>`
+}
+
+export function renderStorageErrorPage(): string {
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow"><title>Capture temporarily unavailable</title><style>${STYLE}</style></head>
+<body><main class="unavailable"><h1>Capture temporarily unavailable</h1><p>Reload this page in a moment to try again.</p></main><footer>${BRAND}</footer></body></html>`
 }

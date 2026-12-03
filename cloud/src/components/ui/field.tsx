@@ -1,6 +1,6 @@
 import { Field as Base } from '@base-ui/react/field'
 import { Input as BaseInput } from '@base-ui/react/input'
-import type { InputHTMLAttributes, ReactNode } from 'react'
+import type { ComponentPropsWithRef, ReactNode } from 'react'
 
 export function Field({ label, children }: { label: string; children: ReactNode }) {
   return (
@@ -11,11 +11,11 @@ export function Field({ label, children }: { label: string; children: ReactNode 
   )
 }
 
-export function Input({ className = '', ...props }: InputHTMLAttributes<HTMLInputElement>) {
+export function Input({ className = '', ...props }: ComponentPropsWithRef<'input'>) {
   return (
     <BaseInput
       {...props}
-      className={`h-7 w-full rounded-control bg-white/3 px-2.5 text-[13px] text-t1 ring-[0.5px] ring-ring placeholder:text-t3 focus:ring-2 focus:ring-accent focus:outline-none ${className}`}
+      className={`h-7 w-full rounded-control bg-white/3 px-2.5 text-[13px] text-t1 ring-1 ring-control-line placeholder:text-t3 focus:ring-2 focus:ring-accent focus:outline-none ${className}`}
     />
   )
 }

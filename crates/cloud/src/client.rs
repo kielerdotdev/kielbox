@@ -2,26 +2,28 @@
 
 use std::fmt::{self, Write as _};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use std::time::SystemTime;
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::{Bytes, BytesMut};
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderName, HeaderValue};
 use reqwest::{Method, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tokio::sync::{Mutex, watch};
 use tokio_util::sync::CancellationToken;
-use upload::body::{BodyPlan, Payload};
-use upload::{ProgressSink, ThrottledProgress, UploadContext, UploadError};
+use upload::{ProgressSink, ThrottledProgress};
 use url::Url;
 
 use crate::body::{PartSink, ranged_body};
 use crate::error::CloudError;
 use crate::model::{
-    CloudConfig, CompleteRequest, CompletedPart, CreateShareRequest, CreateShareResponse,
-    CreateUploadRequest, CreateUploadResponse, Item, ItemEnvelope, ListQuery, Me, NewUpload, Page,
-    PartsRequest, PartsResponse, Share, UploadTarget,
+    CloudConfig, CompleteRequest, CompletedPart, CreateShareResponse, CreateUploadRequest,
+    CreateUploadResponse, Item, ItemEnvelope, ListQuery, Me, NewUpload, Page, PartsRequest,
+    PartsResponse, Share, ShareRequest, UploadTarget,
 };
 
 /// Part URLs are requested this many at a time.
@@ -30,6 +32,8 @@ const PART_URL_BATCH: u32 = 8;
 const PART_RETRIES: u32 = 4;
 /// Upper bound for the best-effort abort call.
 const ABORT_TIMEOUT: Duration = Duration::from_secs(10);
+const API_TIMEOUT: Duration = Duration::from_secs(30);
+const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// Largest API response body we buffer.
 const MAX_API_BODY: usize = 8 * 1024 * 1024;
 /// Progress callbacks are spaced at least this far apart.
@@ -62,20 +66,37 @@ impl fmt::Debug for CloudClient {
 }
 
 fn build_clients(no_proxy: bool) -> Result<(reqwest::Client, reqwest::Client), CloudError> {
-    let build = || {
+    let build = |api| {
         let mut b = upload::http::client_builder()
             .map_err(|e| CloudError::config(e.to_string()))?
             .redirect(reqwest::redirect::Policy::none());
+        if api {
+            b = b.timeout(API_TIMEOUT);
+        }
         if no_proxy {
             b = b.no_proxy();
         }
         b.build()
             .map_err(|e| CloudError::config(format!("could not build HTTP client: {e}")))
     };
-    Ok((build()?, build()?))
+    Ok((build(true)?, build(false)?))
 }
 
-fn validate_base(url: &Url) -> Result<(), CloudError> {
+impl ShareRequest {
+    /// Create a new share intent with a cryptographically random bearer token.
+    pub fn new(expires_in: Option<Duration>) -> Result<Self, CloudError> {
+        let mut entropy = [0; 32];
+        getrandom::fill(&mut entropy)
+            .map_err(|_| CloudError::config("could not generate a secure share token"))?;
+        Ok(Self {
+            expires_in_seconds: expires_in.map(|duration| duration.as_secs()),
+            request_token: URL_SAFE_NO_PAD.encode(entropy),
+        })
+    }
+}
+
+/// Validate the scheme, host, and credentials of a deployment base URL.
+pub fn validate_base(url: &Url) -> Result<(), CloudError> {
     let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1"));
     match url.scheme() {
         "https" => {}
@@ -127,7 +148,7 @@ impl CloudClient {
 
     /// `GET /api/me`: who the credentials belong to and the server limits. This is the
     /// "test connection" call.
-    #[tracing::instrument(skip_all, name = "cloud.me") ]
+    #[tracing::instrument(skip_all, name = "cloud.me")]
     pub async fn me(&self) -> Result<Me, CloudError> {
         self.json(Method::GET, "api/me", None::<&()>, None).await
     }
@@ -138,27 +159,39 @@ impl CloudClient {
     /// parts, smaller ones as one `PUT`. `progress` receives monotonic `(sent, total)`
     /// counts over the whole file, also across retries. On failure or cancellation a
     /// best-effort `DELETE /api/uploads/:id` (at most 10 s) removes the half-finished item.
-    #[tracing::instrument(skip_all, name = "cloud.upload") ]
+    #[tracing::instrument(skip_all, name = "cloud.upload")]
     pub async fn upload(
         &self,
         new: NewUpload,
         progress: Arc<dyn ProgressSink>,
         cancel: CancellationToken,
     ) -> Result<Item, CloudError> {
-        let meta = tokio::fs::metadata(&new.path)
+        self.upload_with_receipt(new, progress, cancel, |_| async { Ok(()) })
             .await
-            .map_err(|e| CloudError::io(format!("reading {}", new.path.display()), e))?;
-        if !meta.is_file() || meta.len() == 0 {
-            return Err(CloudError::config(
-                "only non-empty regular files can be uploaded",
-            ));
-        }
-        let size = meta.len();
+    }
+
+    /// Record the upload ID before sending bytes so a restarted client can reconcile it.
+    pub async fn upload_with_receipt<F, Fut>(
+        &self,
+        new: NewUpload,
+        progress: Arc<dyn ProgressSink>,
+        cancel: CancellationToken,
+        record: F,
+    ) -> Result<Item, CloudError>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: std::future::Future<Output = Result<(), CloudError>>,
+    {
+        check_cancel(&cancel)?;
+        let content_type = content_type_for(&new.path).ok_or_else(|| {
+            CloudError::config("this file type cannot be uploaded to Kielbox Cloud")
+        })?;
+        let source = Source::open(&new.path).await?;
+        let size = source.size;
         let filename = new
             .path
             .file_name()
             .map_or_else(|| "file".to_owned(), |n| n.to_string_lossy().into_owned());
-        let content_type = content_type_for(&new.path);
         let req = CreateUploadRequest {
             filename: &filename,
             size,
@@ -175,10 +208,22 @@ impl CloudClient {
             .json(Method::POST, "api/uploads", Some(&req), Some(&cancel))
             .await?;
         let id = created.item_id.clone();
+        if let Err(error) = record(id.clone()).await {
+            self.abort(&id).await;
+            return Err(error);
+        }
         let progress: Arc<dyn ProgressSink> =
             Arc::new(ThrottledProgress::new(progress, PROGRESS_INTERVAL));
         match self
-            .run_upload(&id, &new, size, content_type, created, &progress, &cancel)
+            .run_upload(
+                &id,
+                &new,
+                &source,
+                content_type,
+                created,
+                &progress,
+                &cancel,
+            )
             .await
         {
             Ok(item) => {
@@ -186,6 +231,13 @@ impl CloudClient {
                 Ok(item)
             }
             Err(e) => {
+                // A completion can commit despite a dropped response or a local cancel.
+                if let Ok(Ok(item)) =
+                    tokio::time::timeout(Duration::from_secs(2), self.get_item(&id)).await
+                {
+                    progress.report(size, Some(size));
+                    return Ok(item);
+                }
                 self.abort(&id).await;
                 Err(e)
             }
@@ -193,7 +245,7 @@ impl CloudClient {
     }
 
     /// `GET /api/items`: one page of items, newest first.
-    #[tracing::instrument(skip_all, name = "cloud.list") ]
+    #[tracing::instrument(skip_all, name = "cloud.list")]
     pub async fn list(&self, query: &ListQuery) -> Result<Page, CloudError> {
         let mut pairs: Vec<(&str, String)> = Vec::new();
         if let Some(l) = query.limit {
@@ -220,26 +272,73 @@ impl CloudClient {
         parse_json(&bytes)
     }
 
+    /// Look up a published capture, including after an ambiguous completion.
+    pub async fn get_item(&self, item_id: &str) -> Result<Item, CloudError> {
+        let path = format!("api/items/{}", seg(item_id));
+        let result: ItemEnvelope = self.json(Method::GET, &path, None::<&()>, None).await?;
+        Ok(result.item)
+    }
+
+    /// List current share records without returning their bearer URLs.
+    pub async fn list_shares(&self, item_id: &str) -> Result<Vec<Share>, CloudError> {
+        #[derive(serde::Deserialize)]
+        struct Shares {
+            shares: Vec<Share>,
+        }
+        let path = format!("api/items/{}/shares", seg(item_id));
+        let result: Shares = self.json(Method::GET, &path, None::<&()>, None).await?;
+        Ok(result.shares)
+    }
+
+    /// Discard a previous upload that has yet to become a ready item.
+    pub async fn discard_pending(&self, item_id: &str) -> Result<(), CloudError> {
+        let url = self.endpoint(&format!("api/uploads/{}", seg(item_id)))?;
+        match self.send_api(Method::DELETE, url, None, None).await {
+            Ok(_) | Err(CloudError::Http { status: 404, .. }) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     /// `POST /api/items/:id/shares`: create a public link. `None` means it never expires.
     /// The returned [`Share::url`] is the only time the server reveals the link.
-    #[tracing::instrument(skip_all, name = "cloud.create_share") ]
+    #[tracing::instrument(skip_all, name = "cloud.create_share")]
     pub async fn create_share(
         &self,
         item_id: &str,
         expires_in: Option<Duration>,
     ) -> Result<Share, CloudError> {
-        let body = CreateShareRequest {
-            expires_in_seconds: expires_in.map(|d| d.as_secs()),
-        };
+        self.create_share_with_request(item_id, &ShareRequest::new(expires_in)?)
+            .await
+    }
+
+    /// Create or recover the share associated with a previously recorded request.
+    pub async fn create_share_with_request(
+        &self,
+        item_id: &str,
+        body: &ShareRequest,
+    ) -> Result<Share, CloudError> {
         let path = format!("api/items/{}/shares", seg(item_id));
-        let r: CreateShareResponse = self.json(Method::POST, &path, Some(&body), None).await?;
+        let r: CreateShareResponse = match self.json(Method::POST, &path, Some(body), None).await {
+            Err(
+                error @ (CloudError::Network { .. }
+                | CloudError::Http {
+                    status: 500..=599, ..
+                }),
+            ) => {
+                if !self.me().await.is_ok_and(|me| me.idempotent_share_create) {
+                    return Err(error);
+                }
+                self.json(Method::POST, &path, Some(body), None).await?
+            }
+            result => result?,
+        };
         let mut share = r.share;
         share.url = Some(r.url);
         Ok(share)
     }
 
     /// `DELETE /api/shares/:id`: the link stops working immediately.
-    #[tracing::instrument(skip_all, name = "cloud.revoke_share") ]
+    #[tracing::instrument(skip_all, name = "cloud.revoke_share")]
     pub async fn revoke_share(&self, share_id: &str) -> Result<(), CloudError> {
         let url = self.endpoint(&format!("api/shares/{}", seg(share_id)))?;
         self.send_api(Method::DELETE, url, None, None)
@@ -248,7 +347,7 @@ impl CloudClient {
     }
 
     /// `DELETE /api/items/:id`: removes the media, thumbnail and its shares.
-    #[tracing::instrument(skip_all, name = "cloud.delete_item") ]
+    #[tracing::instrument(skip_all, name = "cloud.delete_item")]
     pub async fn delete_item(&self, item_id: &str) -> Result<(), CloudError> {
         let url = self.endpoint(&format!("api/items/{}", seg(item_id)))?;
         self.send_api(Method::DELETE, url, None, None)
@@ -308,7 +407,7 @@ impl CloudClient {
         &self,
         id: &str,
         new: &NewUpload,
-        size: u64,
+        source: &Source,
         content_type: &str,
         created: CreateUploadResponse,
         progress: &Arc<dyn ProgressSink>,
@@ -316,27 +415,18 @@ impl CloudClient {
     ) -> Result<Item, CloudError> {
         let parts = match created.upload {
             UploadTarget::Single { url, headers } => {
-                self.put_single(
-                    &url,
-                    &headers,
-                    content_type,
-                    &new.path,
-                    size,
-                    progress,
-                    cancel,
-                )
-                .await?;
+                self.put_single(&url, &headers, content_type, source, progress, cancel)
+                    .await?;
                 None
             }
             UploadTarget::Multipart {
                 part_size,
                 part_count,
             } => Some(
-                self.put_parts(id, &new.path, size, part_size, part_count, progress, cancel)
+                self.put_parts(id, source, part_size, part_count, progress, cancel)
                     .await?,
             ),
         };
-        ensure_unchanged(&new.path, size).await?;
         if let (Some(jpeg), Some(UploadTarget::Single { url, headers })) =
             (&new.thumbnail_jpeg, &created.thumbnail_upload)
             && let Err(e) = self.put_thumbnail(url, headers, jpeg.clone(), cancel).await
@@ -347,6 +437,7 @@ impl CloudClient {
             tracing::warn!(error = %e, "thumbnail upload failed; continuing without it");
         }
         check_cancel(cancel)?;
+        source.check_unchanged().await?;
         let body = CompleteRequest { parts };
         let path = format!("api/uploads/{}/complete", seg(id));
         // `complete` is idempotent server-side, so a dropped response may be retried.
@@ -376,19 +467,21 @@ impl CloudClient {
         url: &str,
         headers: &std::collections::HashMap<String, String>,
         content_type: &str,
-        path: &Path,
-        size: u64,
+        source: &Source,
         progress: &Arc<dyn ProgressSink>,
         cancel: &CancellationToken,
     ) -> Result<(), CloudError> {
-        let ctx = UploadContext::new(self.storage.clone())
-            .with_progress(progress.clone())
-            .with_cancel(cancel.clone());
-        let plan = BodyPlan::raw(Payload::File {
-            path: path.to_owned(),
-            len: size,
-        });
-        let (body, fault) = plan.into_body(&ctx).await.map_err(map_upload_error)?;
+        let size = source.size;
+        let changed = Arc::new(AtomicBool::new(false));
+        let (activity, idle) = watch::channel(());
+        let sink = PartSink {
+            progress: progress.clone(),
+            cancel: cancel.clone(),
+            base: 0,
+            total: size,
+            changed: changed.clone(),
+        };
+        let body = ranged_body(source.file.clone(), 0, size, sink, activity).await?;
         let mut req = self
             .storage
             .put(parse_storage_url(url)?)
@@ -401,21 +494,15 @@ impl CloudClient {
         if !has_type {
             req = req.header(CONTENT_TYPE, content_type);
         }
-        let sent = tokio::select! {
-            () = cancel.cancelled() => return Err(CloudError::Cancelled),
-            r = req.body(body).send() => r,
-        };
-        let resp = match sent {
-            Ok(r) => r,
-            // Surface the real local cause (file grew/shrank, read error) if there was one.
-            Err(e) => {
-                return Err(match upload::http::map_send_error(&ctx, &e, Some(&fault)) {
-                    UploadError::Cancelled => CloudError::Cancelled,
-                    UploadError::Io { .. } => CloudError::SourceChanged,
-                    _ => net_error(e),
-                });
-            }
-        };
+        let resp = send_storage(req.body(body), cancel, idle)
+            .await
+            .map_err(|error| {
+                if changed.load(Ordering::SeqCst) {
+                    CloudError::SourceChanged
+                } else {
+                    error
+                }
+            })?;
         storage_status(&resp)
     }
 
@@ -433,10 +520,14 @@ impl CloudClient {
         for (k, v) in headers {
             req = req.header(header_name(k)?, header_value(v)?);
         }
-        if !headers.keys().any(|key| key.eq_ignore_ascii_case("content-type")) {
+        if !headers
+            .keys()
+            .any(|key| key.eq_ignore_ascii_case("content-type"))
+        {
             req = req.header(CONTENT_TYPE, "image/jpeg");
         }
-        let resp = race(Some(cancel), req.body(jpeg).send()).await?;
+        let (_activity, idle) = watch::channel(());
+        let resp = send_storage(req.body(jpeg), cancel, idle).await?;
         storage_status(&resp)
     }
 
@@ -444,13 +535,13 @@ impl CloudClient {
     async fn put_parts(
         &self,
         id: &str,
-        path: &Path,
-        size: u64,
+        source: &Source,
         part_size: u64,
         part_count: u32,
         progress: &Arc<dyn ProgressSink>,
         cancel: &CancellationToken,
     ) -> Result<Vec<CompletedPart>, CloudError> {
+        let size = source.size;
         if part_size == 0
             || part_count == 0
             || part_count > MAX_PARTS
@@ -488,7 +579,7 @@ impl CloudClient {
                     changed: changed.clone(),
                 };
                 let outcome = self
-                    .try_part(&url, path, offset, len, sink, cancel, &changed)
+                    .try_part(&url, source, offset, len, sink, cancel, &changed)
                     .await;
                 let err = match outcome {
                     Ok(etag) => break etag,
@@ -543,7 +634,7 @@ impl CloudClient {
     async fn try_part(
         &self,
         url: &str,
-        path: &Path,
+        source: &Source,
         offset: u64,
         len: u64,
         sink: PartSink,
@@ -551,16 +642,15 @@ impl CloudClient {
         changed: &AtomicBool,
     ) -> Result<String, PartFail> {
         let url = parse_storage_url(url).map_err(PartFail::Fatal)?;
-        let body = ranged_body(path, offset, len, sink)
+        source.check_unchanged().await.map_err(PartFail::Fatal)?;
+        let (activity, idle) = watch::channel(());
+        let body = ranged_body(source.file.clone(), offset, len, sink, activity)
             .await
             .map_err(PartFail::Fatal)?;
-        let sent = race(
-            Some(cancel),
-            self.storage
-                .put(url)
-                .header(CONTENT_LENGTH, len)
-                .body(body)
-                .send(),
+        let sent = send_storage(
+            self.storage.put(url).header(CONTENT_LENGTH, len).body(body),
+            cancel,
+            idle,
         )
         .await;
         let resp = match sent {
@@ -610,12 +700,8 @@ impl CloudClient {
 
     /// Best-effort `DELETE /api/uploads/:id`, bounded and deliberately not cancellable.
     async fn abort(&self, id: &str) {
-        let Ok(url) = self.endpoint(&format!("api/uploads/{}", seg(id))) else {
-            return;
-        };
-        let call = self.send_api(Method::DELETE, url, None, None);
-        match tokio::time::timeout(ABORT_TIMEOUT, call).await {
-            Ok(Ok(_)) => {}
+        match tokio::time::timeout(ABORT_TIMEOUT, self.discard_pending(id)).await {
+            Ok(Ok(())) => {}
             Ok(Err(e)) => tracing::warn!(error = %e, "could not abort the upload on the server"),
             Err(_) => tracing::warn!("aborting the upload on the server timed out"),
         }
@@ -681,7 +767,9 @@ impl CloudClient {
         let mut resp = race(cancel, req.send()).await?;
         let status = resp.status();
         tracing::Span::current().record("http.response.status_code", status.as_u16());
-        if !status.is_success() { tracing::Span::current().record("otel.status_code", "ERROR"); }
+        if !status.is_success() {
+            tracing::Span::current().record("otel.status_code", "ERROR");
+        }
         if status.is_redirection() {
             return Err(CloudError::Auth {
                 message: "Cloudflare Access redirected to its login page: the service token was \
@@ -805,22 +893,78 @@ fn storage_status(resp: &reqwest::Response) -> Result<(), CloudError> {
     }
 }
 
-async fn ensure_unchanged(path: &Path, size: u64) -> Result<(), CloudError> {
-    let now = tokio::fs::metadata(path)
+struct Source {
+    file: Arc<Mutex<tokio::fs::File>>,
+    size: u64,
+    modified: SystemTime,
+}
+
+impl Source {
+    async fn open(path: &Path) -> Result<Self, CloudError> {
+        let metadata = tokio::fs::metadata(path)
+            .await
+            .map_err(|e| CloudError::io(format!("reading {}", path.display()), e))?;
+        if !metadata.is_file() || metadata.len() == 0 {
+            return Err(CloudError::config(
+                "only non-empty regular files can be uploaded",
+            ));
+        }
+        let result = async {
+            let file = tokio::fs::File::open(path).await?;
+            let metadata = file.metadata().await?;
+            Ok::<_, std::io::Error>((file, metadata))
+        }
         .await
-        .map_err(|e| CloudError::io(format!("reading {}", path.display()), e))?;
-    if now.len() == size {
-        Ok(())
-    } else {
-        Err(CloudError::SourceChanged)
+        .map_err(|e| CloudError::io(format!("opening {}", path.display()), e))?;
+        let (file, metadata) = result;
+        if !metadata.is_file() || metadata.len() == 0 {
+            return Err(CloudError::config(
+                "only non-empty regular files can be uploaded",
+            ));
+        }
+        let modified = metadata
+            .modified()
+            .map_err(|e| CloudError::io("reading source modification time", e))?;
+        Ok(Self {
+            file: Arc::new(Mutex::new(file)),
+            size: metadata.len(),
+            modified,
+        })
+    }
+
+    async fn check_unchanged(&self) -> Result<(), CloudError> {
+        let metadata = self
+            .file
+            .lock()
+            .await
+            .metadata()
+            .await
+            .map_err(|e| CloudError::io("checking the upload source", e))?;
+        if metadata.len() == self.size && metadata.modified().ok() == Some(self.modified) {
+            Ok(())
+        } else {
+            Err(CloudError::SourceChanged)
+        }
     }
 }
 
-fn map_upload_error(e: UploadError) -> CloudError {
-    match e {
-        UploadError::Cancelled => CloudError::Cancelled,
-        UploadError::Io { context, source } => CloudError::Io { context, source },
-        other => CloudError::config(other.to_string()),
+async fn send_storage(
+    request: reqwest::RequestBuilder,
+    cancel: &CancellationToken,
+    mut activity: watch::Receiver<()>,
+) -> Result<reqwest::Response, CloudError> {
+    let send = request.send();
+    tokio::pin!(send);
+    let mut streaming = true;
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => return Err(CloudError::Cancelled),
+            result = &mut send => return result.map_err(net_error),
+            changed = activity.changed(), if streaming => streaming = changed.is_ok(),
+            () = tokio::time::sleep(TRANSFER_IDLE_TIMEOUT) => {
+                return Err(CloudError::Network { message: "storage stopped responding".into() });
+            }
+        }
     }
 }
 
@@ -859,22 +1003,18 @@ fn seg(s: &str) -> String {
     out
 }
 
-/// Content type from the file extension, restricted to what the server allows. Unknown
-/// extensions get `application/octet-stream`, which the server rejects as unsupported.
-fn content_type_for(path: &Path) -> &'static str {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    match ext.as_deref() {
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("webp") => "image/webp",
-        Some("gif") => "image/gif",
-        Some("mp4" | "m4v") => "video/mp4",
-        Some("webm") => "video/webm",
-        Some("mkv") => "video/x-matroska",
-        Some("mov") => "video/quicktime",
-        _ => "application/octet-stream",
-    }
+/// Cloud upload capability shared with the Worker, including accepted filename aliases.
+pub fn content_type_for(path: &Path) -> Option<&'static str> {
+    static FORMATS: OnceLock<std::collections::BTreeMap<&str, Vec<&str>>> = OnceLock::new();
+    let formats = FORMATS.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../cloud/src/server/content_types.json"))
+            .expect("valid checked-in Cloud upload formats")
+    });
+    let ext = path.extension()?.to_str()?;
+    formats.iter().find_map(|(&mime, extensions)| {
+        extensions
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(ext))
+            .then_some(mime)
+    })
 }

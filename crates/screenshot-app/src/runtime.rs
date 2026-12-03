@@ -30,10 +30,6 @@ use workflows::{
         StepKind, StepStatus, VideoSource,
     },
 };
-use platform::BackendKind;
-use toolkit_services::{
-    OverlaySelector, PickMode, ProductionOptions, ProductionServices, RegionSelector,
-};
 
 use crate::{
     daemon::{Job, JobRunner, JobSpec, RunOutput, plain_summary},
@@ -388,15 +384,22 @@ impl EngineRunner {
 impl JobRunner for EngineRunner {
     fn run(&self, job: &Job, ui: &dyn UiSink) -> RunOutput {
         let snap = self.rt.snapshot();
-        let svc = snap.services();
-        let sink = EngineSink { run_id: job.run_id, ui, notified: AtomicBool::new(false) };
+        let upload_service = snap
+            .production()
+            .uploads
+            .refreshed(&snap.settings, &self.rt.paths().config_dir);
+        let mut svc = snap.services();
+        svc.uploaders = &upload_service;
+        svc.shortener = &upload_service;
+        let sink = EngineSink {
+            run_id: job.run_id,
+            ui,
+            notified: AtomicBool::new(false),
+        };
         let report = match &job.spec {
             JobSpec::Workflow { workflow, delay_ms, mode } => {
                 if let Some(msg) = Self::workflow_input_error(workflow) {
                     return Self::failed(job.run_id, msg);
-                }
-                if let Some(sel) = self.rt.selector() {
-                    sel.set_mode(mode.map_or(PickMode::Rect, crate::requests::pick_mode));
                 }
                 let engine = match delay_ms {
                     Some(d) => {
@@ -405,7 +408,8 @@ impl JobRunner for EngineRunner {
                         snap.engine_with(s)
                     }
                     None => snap.engine().clone(),
-                };
+                }
+                .with_region_mode(*mode);
                 if workflow.input.is_recording() {
                     // Started as a plain workflow (`RunWorkflow` on a record workflow via an
                     // older path): still needs a stop token.
@@ -446,9 +450,6 @@ impl JobRunner for EngineRunner {
                 }
                 #[cfg(not(feature = "record"))]
                 let _ = plan;
-                if let Some(sel) = self.rt.selector() {
-                    sel.set_mode(PickMode::Rect);
-                }
                 snap.engine().post_video(
                     workflow,
                     VideoSource::Record { stop: job.stop.clone() },

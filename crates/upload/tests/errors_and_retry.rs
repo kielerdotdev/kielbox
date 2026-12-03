@@ -79,8 +79,11 @@ async fn connection_failure_is_a_retryable_network_error() {
         l.local_addr().expect("addr").port()
     };
     let u = text_uploader(&format!("http://127.0.0.1:{port}/x"), "");
-    let err = u.upload(&UploadRequest::text("x"), &ctx()).await.expect_err("refused");
-    assert!(matches!(err, UploadError::Network { .. }), "{err:?}");
+    let err = u
+        .upload(&UploadRequest::text("x"), &ctx())
+        .await
+        .expect_err("refused");
+    assert!(matches!(err, UploadError::Connect { .. }), "{err:?}");
     assert!(err.is_retryable());
     assert!(
         !err.to_string().contains(&port.to_string()) || !err.to_string().contains("127.0.0.1:"),
@@ -115,7 +118,7 @@ async fn retries_5xx_and_resends_the_file_from_disk() {
         server.uri()
     );
     let inner: Arc<dyn Uploader> = Arc::new(def(&json).expect("uploader"));
-    let up = RetryingUploader::new(inner, fast_policy());
+    let up = RetryingUploader::new(inner, fast_policy()).with_idempotent_requests();
     let dir = tempfile::tempdir().expect("tempdir");
     let file = dir.path().join("a.bin");
     let payload: Vec<u8> = (0..=255u8).cycle().take(300_000).collect();

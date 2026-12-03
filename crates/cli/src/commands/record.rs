@@ -55,8 +55,8 @@ pub fn render_status(s: &RecordingStatus) -> String {
     }
 }
 
-fn app_running() -> CliResult<Daemon> {
-    Daemon::connect_always().ok_or_else(|| {
+fn app_running(app: &App) -> CliResult<Daemon> {
+    Daemon::connect_always(&app.paths).ok_or_else(|| {
         CliError::new("the ssx background app is not running").hint(
             "start it with `ssx daemon start`; `ssx record` without a subcommand records here",
         )
@@ -75,8 +75,14 @@ fn status_of(daemon: &Daemon) -> CliResult<RecordingStatus> {
     expect_recording(daemon.call(Request::RecordingStatus).map_err(CliError::new)?)
 }
 
-fn via_app(cmd: &RecordCmd) -> CliResult<()> {
-    let daemon = app_running()?;
+fn via_app(app: &App, cmd: &RecordCmd) -> CliResult<()> {
+    if matches!(cmd, RecordCmd::Start(_) | RecordCmd::Toggle(_)) && app.backend()?.is_some() {
+        return Err(
+            CliError::usage("the daemon uses its startup capture backend")
+                .hint("Start the daemon with the desired --backend, or use standalone record"),
+        );
+    }
+    let daemon = app_running(app)?;
     match cmd {
         RecordCmd::Start(o) => {
             let s = expect_recording(
@@ -120,7 +126,7 @@ fn via_app(cmd: &RecordCmd) -> CliResult<()> {
 /// Dispatches `ssx record ...`.
 pub fn run(app: &App, args: RecordArgs) -> CliResult<()> {
     match &args.cmd {
-        Some(cmd) => via_app(cmd),
+        Some(cmd) => via_app(app, cmd),
         None => standalone::run(app, &args),
     }
 }
@@ -221,11 +227,18 @@ mod standalone {
             return Err(CliError::new(format!("{} already exists", dest.path.display()))
                 .hint("recordings never overwrite files; remove it or choose another name"));
         }
-        if let Some(s) = args.seconds
-            && (!s.is_finite() || s <= 0.0)
-        {
-            return Err(CliError::usage("--seconds must be a positive number"));
-        }
+        let limit = args
+            .seconds
+            .map(|seconds| {
+                let duration = Duration::try_from_secs_f64(seconds).map_err(|_| {
+                    CliError::usage("--seconds must be a positive duration within range")
+                })?;
+                if duration.is_zero() {
+                    return Err(CliError::usage("--seconds must be greater than zero"));
+                }
+                Ok(duration)
+            })
+            .transpose()?;
         std::fs::create_dir_all(&dest.dir)
             .map_err(|e| CliError::new(format!("cannot create {}: {e}", dest.dir.display())))?;
 
@@ -265,7 +278,6 @@ mod standalone {
                 None => "recording: press Ctrl-C to stop".to_owned(),
             });
         }
-        let limit = args.seconds.map(Duration::from_secs_f64);
         let started = Instant::now();
         loop {
             if app.cancel.is_cancelled() {

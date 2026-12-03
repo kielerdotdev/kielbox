@@ -1,8 +1,9 @@
 /** All SQL for items. Prepared statements with bound values only. */
 
 export type ItemStatus = 'pending' | 'ready'
-export const ITEM_KINDS = ['screenshot', 'recording', 'replay', 'clip', 'other'] as const
-export type ItemKind = (typeof ITEM_KINDS)[number]
+import type { Kind } from '../../lib/format'
+
+export type ItemKind = Kind
 
 export interface ItemRow {
   id: string
@@ -24,6 +25,7 @@ export interface ItemRow {
   upload_id: string | null
   part_size: number | null
   cleanup_requested: number
+  thumb_requested: number
 }
 
 export type NewItem = Omit<ItemRow, 'thumb_key' | 'favorite' | 'status' | 'cleanup_requested'>
@@ -32,8 +34,8 @@ export async function insertPending(db: D1Database, item: NewItem): Promise<void
   await db
     .prepare(
       `INSERT INTO items (id, status, kind, title, filename, content_type, size, object_key,
-         width, height, duration_ms, captured_at, created_at, created_by, upload_id, part_size)
-       VALUES (?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         width, height, duration_ms, captured_at, created_at, created_by, upload_id, part_size, thumb_requested)
+       VALUES (?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       item.id,
@@ -51,6 +53,7 @@ export async function insertPending(db: D1Database, item: NewItem): Promise<void
       item.created_by,
       item.upload_id,
       item.part_size,
+      item.thumb_requested,
     )
     .run()
 }
@@ -63,12 +66,21 @@ export async function getItem(db: D1Database, id: string): Promise<ItemRow | nul
   return await db.prepare(`SELECT * FROM items WHERE id = ?`).bind(id).first<ItemRow>()
 }
 
-export async function markReady(db: D1Database, id: string, thumbKey: string | null): Promise<ItemRow | null> {
-  return db
-    .prepare(`UPDATE items SET status = 'ready', upload_id = NULL, thumb_key = ?
-              WHERE id = ? AND status = 'pending' AND cleanup_requested = 0 RETURNING *`)
+export const thumbObjectKey = (id: string) => `u/${id}/thumb.jpg`
+
+export async function markReady(db: D1Database, id: string, thumbKey: string | null, recheckAt: number): Promise<ItemRow | null> {
+  const publish = db.prepare(`UPDATE items SET status = 'ready', upload_id = NULL, thumb_key = ?
+                             WHERE id = ? AND status = 'pending' AND cleanup_requested = 0 RETURNING *`)
     .bind(thumbKey, id)
-    .first<ItemRow>()
+  if (thumbKey) return publish.first<ItemRow>()
+
+  const [result] = await db.batch<ItemRow>([
+    publish,
+    db.prepare(`INSERT INTO storage_cleanup (object_key, due_at)
+                SELECT ?, ? FROM items WHERE id = ? AND status = 'ready' AND thumb_requested = 1 AND thumb_key IS NULL
+                ON CONFLICT(object_key) DO NOTHING`).bind(thumbObjectKey(id), recheckAt, id),
+  ])
+  return result?.results[0] ?? null
 }
 
 export async function claimUploadCleanup(
@@ -99,8 +111,8 @@ export async function listReady(db: D1Database, p: ListParams): Promise<ItemRow[
   const where: string[] = [`status = 'ready'`]
   const binds: (string | number)[] = []
   if (p.cursor) {
-    where.push(`(captured_at < ? OR (captured_at = ? AND id < ?))`)
-    binds.push(p.cursor.capturedAt, p.cursor.capturedAt, p.cursor.id)
+    where.push(`(captured_at, id) < (?, ?)`)
+    binds.push(p.cursor.capturedAt, p.cursor.id)
   }
   if (p.q) {
     where.push(`(title LIKE '%' || ? || '%' ESCAPE '\\' OR filename LIKE '%' || ? || '%' ESCAPE '\\')`)
@@ -145,11 +157,18 @@ export async function updateItem(
   return (r.meta.changes ?? 0) > 0
 }
 
-/** Delete shares and the item in one batch so behaviour never depends on FK enforcement. */
-export async function deleteItemAndShares(db: D1Database, id: string): Promise<void> {
+/** Hide the row and its shares and durably queue storage cleanup in one transaction. */
+export async function retireItem(db: D1Database, row: ItemRow, recheckAt: number): Promise<void> {
+  const keys = [row.object_key, row.thumb_key ?? thumbObjectKey(row.id)]
+  const predicate = `id = ? AND status = ?`
   await db.batch([
-    db.prepare(`DELETE FROM shares WHERE item_id = ?`).bind(id),
-    db.prepare(`DELETE FROM items WHERE id = ?`).bind(id),
+    ...keys.map((key) => db.prepare(
+      `INSERT INTO storage_cleanup (object_key, due_at)
+       SELECT ?, ? FROM items WHERE ${predicate}
+       ON CONFLICT(object_key) DO NOTHING`,
+    ).bind(key, recheckAt, row.id, row.status)),
+    db.prepare(`DELETE FROM shares WHERE item_id IN (SELECT id FROM items WHERE ${predicate})`).bind(row.id, row.status),
+    db.prepare(`DELETE FROM items WHERE ${predicate}`).bind(row.id, row.status),
   ])
 }
 

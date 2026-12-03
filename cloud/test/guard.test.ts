@@ -38,7 +38,7 @@ describe('server function guard', () => {
         count++
       }
     }
-    expect(count).toBe(8) // me, listItems, getItem, updateItem, deleteItem, listShares, createShare, revokeShare
+    expect(count).toBe(9) // Includes the browser's paged shareHistory.
   })
 
   it('mutating functions are POST, reads are GET', () => {
@@ -63,7 +63,7 @@ describe('client/server boundary', () => {
     for (const [path, code] of files.filter(([p]) => /^\/src\/(routes|components|lib)\//.test(p) || p === '/src/router.tsx')) {
       const imports = [...strip(code).matchAll(/^import\s+(type\s+)?[^;]*?from\s+['"]([^'"]+)['"]/gms)]
       for (const [, isType, from] of imports) {
-        if (from!.includes('/server/') || from!.endsWith('/server')) {
+        if (/^(?:\.|#\/|@\/)/.test(from!) && (from!.includes('/server/') || from!.endsWith('/server'))) {
           expect(isType, `${path} imports ${from}`).toBeTruthy()
         }
       }

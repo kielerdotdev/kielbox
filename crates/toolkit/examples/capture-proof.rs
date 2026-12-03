@@ -28,6 +28,7 @@ fn main() -> anyhow::Result<()> {
         let start = std::time::Instant::now();
         let result = services.capturer.capture(
             &CaptureRequest {
+                region_mode: None,
                 target: CaptureTarget::Fullscreen,
                 include_cursor: false,
                 hdr: settings.capture.hdr,

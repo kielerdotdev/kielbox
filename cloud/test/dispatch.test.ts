@@ -17,6 +17,7 @@ describe('app host gate', () => {
     const body = (await r.json()) as any
     expect(body.identity).toBe('tester@example.com')
     expect(body.kind).toBe('user')
+    expect(body.idempotent_share_create).toBe(true)
     expect(body.limits.max_upload_bytes).toBeGreaterThan(0)
   })
 
@@ -105,6 +106,7 @@ describe('app host gate', () => {
     expect(page.status).toBe(200)
     expect(await page.text()).toContain(START_MARKER)
     expect(page.headers.get('content-security-policy')).toContain("object-src 'none'")
+    expect(page.headers.get('content-security-policy')).toMatch(/script-src 'self' 'nonce-[a-f0-9]{32}'/)
     const asset = await call(app('/assets/app.js'))
     expect(await asset.text()).toContain('asset')
     // non-GET server function calls reach Start

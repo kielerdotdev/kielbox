@@ -54,8 +54,9 @@ export async function handlePublic(
     })
   }
 
-  // The page itself. Count the view out of band so a failed update never fails the view.
-  exec.waitUntil(recordView(svc.db, share.id, svc.now()).catch(() => {}))
+  if (!(await svc.bucket.head(item.object_key))) return notFoundPage()
+  // HEAD metadata probes do not count as page views.
+  if (request.method === 'GET') exec.waitUntil(recordView(svc.db, share.id, svc.now()).catch(() => {}))
   const html = renderSharePage({
     token,
     origin: svc.shareOrigin,

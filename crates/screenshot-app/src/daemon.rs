@@ -601,21 +601,21 @@ impl Supervisor {
     fn finish(self: &Arc<Self>, run_id: u64, name: &str, output: RunOutput) {
         self.recording.run_ended(run_id);
         tracing::info!(run_id, workflow = name, outcome = ?output.summary.outcome, "run finished");
+        self.ui.emit(UiEvent::RunFinished {
+            run_id,
+            name: name.to_owned(),
+            summary: output.summary.clone(),
+            notified: output.notified,
+        });
         {
             let mut inner = self.lock();
             inner.active.remove(&run_id);
-            inner.finished.push_back((run_id, output.summary.clone()));
+            inner.finished.push_back((run_id, output.summary));
             while inner.finished.len() > self.limits.remember_finished {
                 inner.finished.pop_front();
             }
         }
         self.changed.notify_all();
-        self.ui.emit(UiEvent::RunFinished {
-            run_id,
-            name: name.to_owned(),
-            summary: output.summary,
-            notified: output.notified,
-        });
         self.pump();
     }
 

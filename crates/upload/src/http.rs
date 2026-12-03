@@ -125,7 +125,13 @@ pub async fn fetch(
 ) -> Result<HttpResponse, UploadError> {
     ctx.check_cancelled()?;
     let work = async {
-        let resp = rb.send().await.map_err(|e| map_send_error(ctx, &e, fault))?;
+        let (client, request) = rb.build_split();
+        let request = request.map_err(|error| map_send_error(ctx, &error, fault, false))?;
+        let initial_url = request.url().clone();
+        let resp = client.execute(request).await.map_err(|error| {
+            let before_send = error.is_connect() && error.url() == Some(&initial_url);
+            map_send_error(ctx, &error, fault, before_send)
+        })?;
         read_response(ctx, resp).await
     };
     tokio::select! {
@@ -156,7 +162,7 @@ async fn read_response(
                 buf.extend_from_slice(&chunk);
             }
             Ok(None) => break,
-            Err(e) => return Err(map_send_error(ctx, &e, None)),
+            Err(e) => return Err(map_send_error(ctx, &e, None, false)),
         }
     }
     Ok(HttpResponse {
@@ -174,6 +180,7 @@ pub fn map_send_error(
     ctx: &UploadContext,
     e: &reqwest::Error,
     fault: Option<&BodyFault>,
+    before_send: bool,
 ) -> UploadError {
     if ctx.cancel.is_cancelled() {
         return UploadError::Cancelled;
@@ -198,7 +205,14 @@ pub fn map_send_error(
     if message.is_empty() {
         "request failed".clone_into(&mut message);
     }
-    UploadError::Network { message, timed_out: e.is_timeout() }
+    if before_send {
+        UploadError::Connect { message }
+    } else {
+        UploadError::Network {
+            message,
+            timed_out: e.is_timeout(),
+        }
+    }
 }
 
 fn strip_url(s: &str) -> String {

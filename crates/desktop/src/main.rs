@@ -105,16 +105,37 @@ fn main() {
     let mut startup_notice = None;
     #[cfg(windows)]
     if !headless {
+        let mut workspace_selection = false;
         let startup = (|| -> Result<(), String> {
             let version = updates::installed_version()?;
             if let Some(notice) = update_handoff::check_startup(version.as_deref())? {
                 startup_notice = Some(notice);
             }
+            workspace_selection = true;
             installation::initialize(version.is_some(), &args)?;
             Ok(())
         })();
         if let Err(error) = startup {
             telemetry::startup_error(&error.to_string());
+            if !args.iter().any(|arg| arg == "--diagnose") {
+                let retry = startup_recovery(error, workspace_selection);
+                drop(_instance);
+                if let Some(selected) = retry {
+                    let launch = std::env::current_exe().and_then(|exe| {
+                        let mut command = std::process::Command::new(exe);
+                        if let Some(path) = selected {
+                            command.arg("--working-directory").arg(path);
+                        } else {
+                            command.args(args.iter().skip(1));
+                        }
+                        command.spawn()
+                    });
+                    if let Err(error) = launch {
+                        show_windows_error("Kielbox could not reopen", &error.to_string());
+                    }
+                }
+                return;
+            }
             std::process::exit(1);
         }
     }
@@ -131,7 +152,9 @@ fn main() {
         tracing::warn!("Tracing unavailable; check the OTEL collector URL in Settings");
     }
     #[cfg(windows)]
-    if let Some(notice) = startup_notice { tracing::info!("{notice}"); }
+    if let Some(notice) = &startup_notice {
+        tracing::info!("{notice}");
+    }
     if args.iter().any(|a| a == "--diagnose") {
         #[cfg(windows)]
         {
@@ -214,12 +237,17 @@ fn main() {
         #[cfg(windows)]
         {
             s.shot = shot;
+            if let Some(notice) = startup_notice {
+                s.notify(rune_ui::NoticeKind::Error, notice);
+            }
         }
         s
     })
     .run();
     if let Err(error) = preferences::finish_pending() {
         tracing::error!("Settings shutdown: {error}");
+        #[cfg(windows)]
+        show_windows_error("Kielbox could not finish saving settings", &error);
         return;
     }
     #[cfg(windows)]
@@ -230,11 +258,112 @@ fn main() {
     {
         if let Err(error) = update.apply_after_shutdown(true, &root) {
             tracing::error!("Could not apply update: {error}");
+            show_windows_error(
+                "Kielbox update could not start",
+                &format!("{error}\n\nReopen Kielbox to retry the update."),
+            );
         }
     }
     drop(entered);
     drop(session);
     drop(telemetry_guard);
+}
+
+#[cfg(windows)]
+fn show_windows_error(title: &str, message: &str) {
+    use windows::{
+        Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW},
+        core::PCWSTR,
+    };
+    let title: Vec<_> = title.encode_utf16().chain([0]).collect();
+    let message: Vec<_> = message.encode_utf16().chain([0]).collect();
+    // Both strings are owned and terminated for the duration of the synchronous call.
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(message.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(windows)]
+fn startup_recovery(error: String, allow_workspace: bool) -> Option<Option<std::path::PathBuf>> {
+    use std::sync::{Arc, Mutex};
+    struct Recovery {
+        error: String,
+        allow_workspace: bool,
+        result: Arc<Mutex<Option<Option<std::path::PathBuf>>>>,
+    }
+    let result = Arc::new(Mutex::new(None));
+    let receipt = result.clone();
+    let spec = rune::AppSpec::new(
+        "Kielbox startup recovery",
+        (600.0, 330.0),
+        || unreachable!("The recovery session supplies its initial state"),
+        |s: &Recovery, _| {
+            let mut actions = rune::row().gap(12.0).flex_wrap().child(
+                rune::text("Retry")
+                    .key("retry")
+                    .role("button")
+                    .focusable(true)
+                    .padding(10.0)
+                    .on_press_tx(|s: &mut Recovery, tx| {
+                        *s.result.lock().unwrap() = Some(None);
+                        tx.quit();
+                    }),
+            );
+            if s.allow_workspace {
+                actions = actions.child(
+                    rune::text("Choose existing workspace…")
+                        .key("workspace")
+                        .role("button")
+                        .focusable(true)
+                        .padding(10.0)
+                        .on_press_tx(|_, tx| {
+                            tx.open_folder(
+                                rune::FileDialogOptions::default(),
+                                |s: &mut Recovery, outcome, tx| match outcome {
+                                    Ok(Some(path)) => {
+                                        *s.result.lock().unwrap() = Some(Some(path));
+                                        tx.quit();
+                                    }
+                                    Err(error) => {
+                                        s.error = format!("Could not choose a workspace: {error}")
+                                    }
+                                    _ => {}
+                                },
+                            );
+                        }),
+                );
+            }
+            rune::col()
+                .w_full()
+                .h_full()
+                .padding(24.0)
+                .gap(16.0)
+                .child(
+                    rune::text("Kielbox could not start")
+                        .role("heading")
+                        .level(1),
+                )
+                .child(
+                    rune::text(s.error.clone())
+                        .wrap()
+                        .wrap_anywhere()
+                        .role("alert"),
+                )
+                .child(actions)
+        },
+    );
+    rune::App::new(spec).args([]).init(move || Recovery {
+        error,
+        allow_workspace,
+        result: receipt,
+    }).run();
+    let response = result.lock().unwrap().take();
+    response
 }
 
 #[cfg(windows)]

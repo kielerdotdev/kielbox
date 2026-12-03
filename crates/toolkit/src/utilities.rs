@@ -686,19 +686,28 @@ fn escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 pub fn save_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    save_new_cancellable(path, bytes, &CancelToken::new())
+}
+pub fn save_new_cancellable(path: &Path, bytes: &[u8], cancel: &CancelToken) -> Result<()> {
+    cancel.check()?;
     let parent = path.parent().context("Output has no directory")?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
+    cancel.check()?;
     temp.persist_noclobber(path)
         .map_err(|e| e.error)
         .with_context(|| format!("Cannot save {}; choose a new filename", path.display()))?;
     Ok(())
 }
 pub fn save_image(path: &Path, f: &Frame) -> Result<()> {
+    save_image_cancellable(path, f, &CancelToken::new())
+}
+pub fn save_image_cancellable(path: &Path, f: &Frame, cancel: &CancelToken) -> Result<()> {
+    cancel.check()?;
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
     let format = ImageFormat::from_extension(ext).context("Use .png, .jpg, .webp or .bmp")?;
-    save_new(path, &f.encode(EncodeOptions::new(format))?)
+    save_new_cancellable(path, &f.encode(EncodeOptions::new(format))?, cancel)
 }
 fn video(r: &Request, cancel: &CancelToken) -> Result<Output> {
     let input = r.files.first().context("Choose a video")?.canonicalize()?;

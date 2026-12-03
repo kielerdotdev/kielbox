@@ -313,7 +313,12 @@ fn poll(st: &mut State, cx: &mut Cx<'_>, ctx: &egui::Context) {
                     }
                     st.presence.insert(name, Ok(true));
                     st.secret_inputs.remove(&field);
-                    cx.toasts.success(t, "Secret stored. The settings only refer to it by name.");
+                    if cx.host.vault.location().is_persistent() {
+                        cx.toasts
+                            .success(t, "Secret stored in the credential store.");
+                    } else {
+                        cx.toasts.info(t, "This secret is available only in this window. Use the OS credential store or an environment variable for future uploads.");
+                    }
                 }
                 Err(e) => cx.toasts.error(t, format!("The secret was not stored: {e}")),
             },
@@ -328,6 +333,20 @@ fn poll(st: &mut State, cx: &mut Cx<'_>, ctx: &egui::Context) {
                 Err(e) => cx.toasts.error(t, format!("The secret was not removed: {e}")),
             },
         }
+    }
+    if let Some(error) = st.test.slot.take_failure() {
+        st.test.cancel = None;
+        st.test.result = Some(Err(error.to_string()));
+    }
+    for error in [
+        st.secret_slot.take_failure(),
+        st.file_dialog.take_failure(),
+        st.folder_dialog.take_failure(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        cx.toasts.error(t, error.to_string());
     }
 }
 

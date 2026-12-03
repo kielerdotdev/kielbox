@@ -197,6 +197,13 @@ var
   ResultCode, Tail: Integer;
 begin
   if (CurStep = ssDone) and HasSwitch('RESTARTAPP') and not HasSwitch('NOAUTORUN') then begin
+    if HasSwitch('USECONFIGUREDWORKSPACE') then begin
+      if not Exec(ExpandConstant('{app}\Kielbox.exe'), '', ExpandConstant('{app}'), SW_SHOWNORMAL, ewNoWait, ResultCode) then begin
+        Log('Installation succeeded, but Kielbox could not restart: ' + IntToStr(ResultCode));
+        MsgBox('Kielbox was updated. Open it again from the Start menu.', mbInformation, MB_OK);
+      end;
+      Exit;
+    end;
     WorkingDirectory := ExpandConstant('{param:WORKINGDIRECTORY|}');
     if (WorkingDirectory = '') or not DirExists(WorkingDirectory) or
       not (((Length(WorkingDirectory) >= 3) and (WorkingDirectory[2] = ':') and (WorkingDirectory[3] = '\')) or (Copy(WorkingDirectory, 1, 2) = '\\')) or

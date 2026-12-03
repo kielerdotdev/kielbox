@@ -21,10 +21,14 @@ use std::{
 
 type Events = Option<mpsc::SyncSender<PipelineEvent>>;
 pub struct ReplaySave {
+    path: PathBuf,
     worker: Option<thread::JoinHandle<Result<PathBuf>>>,
     cancel: Arc<AtomicBool>,
 }
 impl ReplaySave {
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
     pub fn is_finished(&self) -> bool {
         self.worker
             .as_ref()
@@ -133,6 +137,7 @@ fn replay_notify(events: &Events, event: PipelineEvent) {
     match undelivered {
         Some(PipelineEvent::Notice(message)) => tracing::info!("{message}"),
         Some(PipelineEvent::ReplaySaved(path)) => tracing::info!("Replay saved: {}", path.display()),
+        Some(PipelineEvent::ReplayFailed(_, message)) => tracing::warn!("{message}"),
         _ => {}
     }
 }
@@ -143,7 +148,7 @@ fn service_replay_commands(
     commands: Option<&mpsc::Receiver<RecorderCommand>>,
     rejection: Option<&str>,
     mut execute: impl FnMut(RecorderCommand) -> Result<()>,
-) -> Vec<String> {
+) -> Vec<(PathBuf, String)> {
     let mut failures = Vec::new();
     if let Some(commands) = commands {
         for command in commands.try_iter().take(8) {
@@ -154,7 +159,8 @@ fn service_replay_commands(
                 None => execute(command),
             };
             if let Err(error) = result {
-                failures.push(format!("Replay not saved ({}): {error:#}", path.display()));
+                let message = format!("Replay not saved ({}): {error:#}", path.display());
+                failures.push((path, message));
             }
         }
     }
@@ -234,8 +240,8 @@ fn finish_empty_capture(
         Some("capture stopped before the first encoded frame"),
         |_| unreachable!("empty capture cannot launch a replay save"),
     );
-    for failure in failures {
-        replay_notify(events, PipelineEvent::Notice(failure));
+    for (path, failure) in failures {
+        replay_notify(events, PipelineEvent::ReplayFailed(path, failure));
     }
     if let Some(events) = events {
         let _ = events.send(PipelineEvent::Finished(stats.clone()));
@@ -389,6 +395,7 @@ fn start_save(
     // Only one compressed snapshot can be pinned. The worker also owns the
     // expanded PCM while muxing; the capture/UI threads never expand history.
     *job = Some(ReplaySave {
+        path: path.clone(),
         cancel,
         worker: Some(
             thread::Builder::new()
@@ -433,14 +440,16 @@ fn finish_save(job: &mut SaveJob, stats: &mut PipelineStats, events: &Events, wa
         }
     }
     if job.as_ref().is_some_and(ReplaySave::is_finished) {
-        match job.take().unwrap().complete() {
+        let job = job.take().unwrap();
+        let requested = job.path.clone();
+        match job.complete() {
             Ok(path) => {
                 stats.replay_saves += 1;
                 replay_notify(events, PipelineEvent::ReplaySaved(path));
             }
             Err(error) => replay_notify(
                 events,
-                PipelineEvent::Notice(format!("Replay save failed: {error:#}")),
+                PipelineEvent::ReplayFailed(requested, format!("Replay save failed: {error:#}")),
             ),
         }
     }
@@ -662,8 +671,8 @@ pub fn run(
                     suppress_microphone,
                 )
             });
-            for failure in failures {
-                replay_notify(&events, PipelineEvent::Notice(failure));
+            for (path, failure) in failures {
+                replay_notify(&events, PipelineEvent::ReplayFailed(path, failure));
             }
             stats.elapsed_seconds = start.elapsed().as_secs_f64();
             if last_report.elapsed() >= Duration::from_millis(500) {
@@ -757,8 +766,9 @@ pub fn run(
             .unwrap_or_else(|_| Err(anyhow::anyhow!("recording writer panicked")))
     });
     stats.writer_finalization_seconds = writer_started.elapsed().as_secs_f64();
-    if writer_result.as_ref().is_some_and(Result::is_ok) {
+    if let Some(Ok(path)) = &writer_result {
         observe(&options, CapturePhase::RecordingPublished);
+        replay_notify(&events, PipelineEvent::RecordingSaved(path.clone()));
     }
     // A SaveReplay accepted immediately before Stop is still owned by this
     // session. Drain it before destroying the ring, including replay→record.
@@ -792,8 +802,8 @@ pub fn run(
             suppress_microphone,
         )
     });
-    for failure in failures {
-        replay_notify(&events, PipelineEvent::Notice(failure));
+    for (path, failure) in failures {
+        replay_notify(&events, PipelineEvent::ReplayFailed(path, failure));
     }
     // Desktop owns unfinished offline work across capture sessions. Handoff
     // occurs only after GPU retirement and disk publication, so starting the
@@ -870,6 +880,7 @@ mod tests {
         });
         (
             ReplaySave {
+                path: PathBuf::from("accepted-replay.mkv"),
                 worker: Some(worker),
                 cancel,
             },
@@ -916,6 +927,7 @@ mod tests {
     #[test]
     fn late_replay_failure_survives_capture_receiver_retirement() {
         let replay = ReplaySave {
+            path: PathBuf::from("failed-replay.mkv"),
             worker: Some(thread::spawn(|| anyhow::bail!("fixture disk full"))),
             cancel: Arc::new(AtomicBool::new(false)),
         };
@@ -1175,7 +1187,7 @@ mod tests {
         assert_eq!(job, Some(PathBuf::from("replay-0.mkv")));
         assert_eq!(calls, 8);
         assert_eq!(failures.len(), 7);
-        for (index, failure) in failures.iter().enumerate() {
+        for (index, (_, failure)) in failures.iter().enumerate() {
             assert!(failure.contains(&format!("replay-{}.mkv", index + 1)));
             assert!(failure.contains("already in progress"));
         }
@@ -1190,7 +1202,7 @@ mod tests {
             |_| panic!("quit must not launch queued save jobs"),
         );
         assert_eq!(failures.len(), 8);
-        for (index, failure) in failures.iter().enumerate() {
+        for (index, (_, failure)) in failures.iter().enumerate() {
             assert!(failure.contains(&format!("replay-{index}.mkv")));
             assert!(failure.contains("cancelled because the application is closing"));
         }
@@ -1207,8 +1219,8 @@ mod tests {
         });
         assert_eq!(attempts, 2);
         assert_eq!(failures.len(), 1);
-        assert!(failures[0].contains("replay-0.mkv"));
-        assert!(failures[0].contains("permission failure"));
+        assert!(failures[0].1.contains("replay-0.mkv"));
+        assert!(failures[0].1.contains("permission failure"));
     }
     #[test]
     fn disconnected_ui_cancels_suppression_without_publishing_a_clip() {

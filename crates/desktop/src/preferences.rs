@@ -201,7 +201,7 @@ impl Preferences {
 
     pub fn load() -> Self {
         let mut p = preference_load().preferences.clone();
-        if ![1080, 1440, 2160].contains(&p.height) {
+        if !CAPTURE_HEIGHTS.contains(&p.height) {
             p.height = 1440;
         }
         if ![30, 60, 120].contains(&p.fps) {
@@ -288,6 +288,7 @@ pub fn finish_pending() -> Result<(), String> {
 
 pub const MAX_DISPLAY_NAME_CHARS: usize = 128;
 pub const MAX_IMPORTED_FILES: usize = 512;
+pub const CAPTURE_HEIGHTS: [u32; 4] = [720, 1080, 1440, 2160];
 
 fn deserialize_imported_files<'de, D>(deserializer: D) -> Result<BTreeSet<PathBuf>, D::Error>
 where

@@ -175,7 +175,10 @@ fn main() -> anyhow::Result<()> {
                 PipelineEvent::Started(_) | PipelineEvent::Stats(_) => {}
                 PipelineEvent::Finished(stats) => terminal_stats = Some(stats),
                 PipelineEvent::Error(error) => errors.push(error),
-                PipelineEvent::Notice(notice) => notices.push(notice),
+                PipelineEvent::Notice(notice) | PipelineEvent::ReplayFailed(_, notice) => {
+                    notices.push(notice)
+                }
+                PipelineEvent::RecordingSaved(_) => {}
                 PipelineEvent::ReplaySaved(path) => {
                     saved.insert(path, epoch.elapsed().as_secs_f64() * 1000.);
                 }
@@ -249,7 +252,9 @@ fn main() -> anyhow::Result<()> {
             PipelineEvent::ReplaySaved(path) => {
                 saved.insert(path, epoch.elapsed().as_secs_f64() * 1000.);
             }
-            PipelineEvent::Notice(message) => notices.push(message),
+            PipelineEvent::Notice(message) | PipelineEvent::ReplayFailed(_, message) => {
+                notices.push(message)
+            }
             PipelineEvent::Error(error) => errors.push(error),
             PipelineEvent::ReplayPending(job) => {
                 let path = job.complete()?;

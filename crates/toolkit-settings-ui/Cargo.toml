@@ -52,6 +52,7 @@ eframe = { version = "0.35", default-features = false, features = ["accesskit", 
 egui = "0.35"
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal", "wayland"] }
 clap = { version = "4", features = ["derive"] }
+tempfile = "3"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
 
 [target.'cfg(windows)'.dependencies]
@@ -61,7 +62,6 @@ windows-registry = "0.6"
 [dev-dependencies]
 egui_kittest = { version = "0.35", features = ["wgpu", "snapshot"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
-tempfile = "3"
 
 [lints]
 workspace = true

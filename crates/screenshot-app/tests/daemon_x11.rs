@@ -85,7 +85,17 @@ fn ping_status_quit_and_a_second_launch_forwards() {
     assert_eq!(f.env.request(&Request::Quit), Response::Ok);
     let status = d.wait_exit(Duration::from_secs(20)).expect("the daemon exits after Quit");
     assert!(status.success(), "{status}");
-    assert!(!f.env.run.join("ssx/ssx.sock").exists(), "the socket is removed");
+    assert!(
+        !f.env
+            .run
+            .join("ssx")
+            .join(format!(
+                "{}.sock",
+                workflows::settings::Paths::rooted_at(&f.env.cfg).instance_id()
+            ))
+            .exists(),
+        "the socket is removed"
+    );
     // And the lock is free again: a new daemon can start.
     let mut again = Daemon::start(&f.env, &["--no-tray", "--no-hotkeys"]);
     assert_eq!(f.env.request(&Request::Quit), Response::Ok);

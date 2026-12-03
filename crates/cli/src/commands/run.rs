@@ -68,7 +68,8 @@ pub fn run(app: &App, args: RunArgs) -> CliResult<()> {
         return Err(blocker);
     }
     if args.delay.is_none()
-        && let Some(daemon) = Daemon::connect()
+        && app.backend()?.is_none()
+        && let Some(daemon) = Daemon::connect(&app.paths)
     {
         tracing::info!("handing the workflow to the running ssx app");
         return run_via_app(app, &daemon, &wf, args.json);

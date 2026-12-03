@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use cloud::{CloudClient, CloudConfig, CloudError, IdentityKind, ItemKind, ListQuery};
 use common::{ID, SECRET, client, item_json, json_body, requests};
-use serde_json::json;
+use serde_json::{Value, json};
 use url::Url;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -187,10 +187,55 @@ async fn share_create_revoke_and_item_delete() {
     );
     assert_eq!(share.expires_at, Some(604_801_000));
     let sent = json_body(&requests(&api, "POST", "/api/items/ITEM/shares").await[0]);
-    assert_eq!(sent, json!({"expires_in_seconds": 604_800}));
+    assert_eq!(sent["expires_in_seconds"], 604_800);
+    let first_token = sent["request_token"].as_str().unwrap();
+    assert_eq!(first_token.len(), 43);
     c.create_share("ITEM", None).await.unwrap();
     let sent = json_body(&requests(&api, "POST", "/api/items/ITEM/shares").await[1]);
-    assert_eq!(sent, json!({"expires_in_seconds": null}));
+    assert_eq!(sent["expires_in_seconds"], Value::Null);
+    assert_ne!(sent["request_token"], first_token);
     c.revoke_share("S1").await.unwrap();
     c.delete_item("ITEM").await.unwrap();
+}
+
+#[tokio::test]
+async fn share_retries_reuse_the_token_only_when_the_worker_supports_it() {
+    for supports_retry in [false, true] {
+        let api = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "identity": "fixture",
+                "kind": "service",
+                "limits": {"max_upload_bytes": 100, "multipart_threshold": 64, "part_size": 32},
+                "idempotent_share_create": supports_retry
+            })))
+            .mount(&api)
+            .await;
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        Mock::given(method("POST"))
+            .and(path("/api/items/ITEM/shares"))
+            .respond_with(move |_: &wiremock::Request| {
+                if count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                    return ResponseTemplate::new(500);
+                }
+                ResponseTemplate::new(201).set_body_json(json!({
+                    "share":{"id":"S1","item_id":"ITEM","created_at":1,"expires_at":null,
+                             "revoked_at":null,"allow_download":true,"view_count":0},
+                    "url":"https://share.example.com/s/fixture"
+                }))
+            })
+            .mount(&api)
+            .await;
+
+        assert_eq!(
+            client(&api).create_share("ITEM", None).await.is_ok(),
+            supports_retry
+        );
+        let requests = requests(&api, "POST", "/api/items/ITEM/shares").await;
+        assert_eq!(requests.len(), if supports_retry { 2 } else { 1 });
+        if supports_retry {
+            assert_eq!(json_body(&requests[0]), json_body(&requests[1]));
+        }
+    }
 }

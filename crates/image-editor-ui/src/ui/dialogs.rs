@@ -172,7 +172,12 @@ fn save_as(ctx: &Context, state: &mut AppState, f: &mut SaveForm) -> bool {
     if confirmed && let Ok(path) = f.target() {
         state.prefs.jpeg_quality = f.jpeg_quality;
         state.prefs.png_fast = f.png_fast;
-        state.push(Action::SaveTo { path, settings: f.settings() });
+        state.push(Action::SaveTo {
+            path,
+            settings: f.settings(),
+        });
+    } else if closed {
+        state.after_save = None;
     }
     closed
 }

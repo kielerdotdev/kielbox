@@ -624,7 +624,7 @@ async fn failed_create_does_not_try_to_abort() {
         .mount(&api)
         .await;
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("a.xyz");
+    let file = dir.path().join("a.mp4");
     std::fs::write(&file, b"x").unwrap();
     let err = client(&api)
         .upload(
@@ -644,5 +644,55 @@ async fn failed_create_does_not_try_to_abort() {
         api.received_requests().await.unwrap().len(),
         1,
         "only the create call"
+    );
+}
+
+#[tokio::test]
+async fn unsupported_extensions_fail_before_contacting_the_cloud() {
+    let api = MockServer::start().await;
+    let result = client(&api)
+        .upload(
+            new_upload("capture.bmp".into()),
+            Arc::new(NullProgress),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(matches!(result, Err(CloudError::Config { .. })));
+    assert!(api.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn upload_waits_for_a_durable_receipt_before_sending_bytes() {
+    let api = MockServer::start().await;
+    let storage = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("capture.png");
+    std::fs::write(&file, b"fixture").unwrap();
+    mock_create(
+        &api,
+        "RECEIPT",
+        json!({"mode":"single","url":format!("{}/put", storage.uri()),"headers":{}}),
+        None,
+    )
+    .await;
+    mock_abort(&api, "RECEIPT").await;
+    let result = client(&api)
+        .upload_with_receipt(
+            new_upload(file),
+            Arc::new(NullProgress),
+            CancellationToken::new(),
+            |id| async move {
+                assert_eq!(id, "RECEIPT");
+                Err(CloudError::Config {
+                    message: "fixture receipt write failed".into(),
+                })
+            },
+        )
+        .await;
+    assert!(matches!(result, Err(CloudError::Config { .. })));
+    assert!(storage.received_requests().await.unwrap().is_empty());
+    assert_eq!(
+        requests(&api, "DELETE", "/api/uploads/RECEIPT").await.len(),
+        1
     );
 }

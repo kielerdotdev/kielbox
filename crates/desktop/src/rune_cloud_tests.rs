@@ -1,7 +1,7 @@
 use super::*;
 use crate::rune_ui;
 use rune::{Env, Key, KeyEvent, Runtime};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 fn prefs(url: &str, auto: bool) -> Preferences {
     Preferences {
@@ -117,12 +117,16 @@ fn worker_events_drive_the_card_and_the_notices() {
         &mut state,
         Event::Shared {
             path: clip.clone(),
+            origin: "https://c.example.com".into(),
             url: "https://share.example.com/s/T".into(),
         },
     );
     assert_eq!(
         out,
-        vec![Outcome::Copy("https://share.example.com/s/T".into())]
+        vec![Outcome::Copy {
+            origin: "https://c.example.com".into(),
+            url: "https://share.example.com/s/T".into(),
+        }]
     );
     assert_eq!(state.card(&clip, Some(at(7))), Card::Uploaded);
 
@@ -170,6 +174,7 @@ fn a_successful_test_clears_the_typed_secret_and_remembers_where_it_went() {
     apply(
         &mut state,
         Event::Tested(Ok(cloud::Tested {
+            url: "https://c.example.com".into(),
             identity: "kielbox-desktop".into(),
             saved_in: Some("Windows Credential Manager".into()),
         })),
@@ -197,61 +202,21 @@ fn a_successful_test_clears_the_typed_secret_and_remembers_where_it_went() {
 }
 
 #[test]
-fn only_captures_that_appear_after_the_first_scan_are_uploaded_automatically() {
-    let now = at(1_000_000);
-    let old = PathBuf::from("old.mp4");
-    let fresh = PathBuf::from("new.png");
-    let stale = PathBuf::from("restored.mp4");
-    let imported = PathBuf::from("imported.mp4");
-    let mut times = BTreeMap::new();
-    times.insert(old.clone(), at(1_000_000 - 86_400));
-    times.insert(fresh.clone(), at(1_000_000 - 20));
-    times.insert(stale.clone(), at(1_000_000 - 3_600));
-    times.insert(imported.clone(), at(1_000_000 - 5));
-
-    let mut p = prefs("https://c.example.com", false);
-    let mut state = State::new(&p, false);
-    // Startup scan: records what is there and uploads nothing, even with the switch on.
-    p.cloud_auto_upload = true;
-    assert!(
-        state
-            .new_captures(&p, std::slice::from_ref(&old), &times, now)
-            .is_empty()
-    );
-
-    // Later scan with the switch on.
-    p.imported_files.insert(imported.clone());
-    let files = [old.clone(), fresh.clone(), stale.clone(), imported.clone()];
-    assert_eq!(
-        state.new_captures(&p, &files, &times, now),
-        vec![fresh.clone()]
-    );
-    // The same files on the next scan are no longer new.
-    assert!(state.new_captures(&p, &files, &times, now).is_empty());
-
-    // With the switch off a new capture is only recorded, so turning it on later does not
-    // upload the library.
-    p.cloud_auto_upload = false;
-    let newer = PathBuf::from("newer.mp4");
-    times.insert(newer.clone(), at(1_000_000 - 1));
-    let files = [old, fresh, stale, imported, newer.clone()];
-    assert!(state.new_captures(&p, &files, &times, now).is_empty());
-    p.cloud_auto_upload = true;
-    assert!(state.new_captures(&p, &files, &times, now).is_empty());
-
-    // Not configured, or already uploaded or busy: skipped.
-    let mut state = State::new(&p, false);
-    state.new_captures(&p, &[], &times, now);
-    state.known.insert(newer.clone(), known(999_999));
-    assert!(
-        state
-            .new_captures(&p, std::slice::from_ref(&newer), &times, now)
-            .is_empty()
-    );
-    let mut off = State::new(&p, false);
-    off.new_captures(&p, &[], &times, now);
-    p.cloud_url.clear();
-    assert!(off.new_captures(&p, &[newer], &times, now).is_empty());
+fn capture_consent_is_bound_to_the_verified_origin_and_current_opt_in() {
+    let mut rt = runtime(|_| {});
+    rt.state.preferences = prefs("https://c.example.com", true);
+    assert!(capture_consent(&rt.state).is_none());
+    rt.state.cloud.saved_in = Some("fixture keyring".into());
+    let original = capture_consent(&rt.state).unwrap();
+    assert_eq!(original.origin, "https://c.example.com");
+    rt.state.preferences.cloud_auto_upload = false;
+    assert!(capture_consent(&rt.state).is_none());
+    rt.state.preferences.cloud_auto_upload = true;
+    rt.state.preferences.cloud_url = "https://other.example.com".into();
+    let current = capture_consent(&rt.state).unwrap();
+    assert_ne!(original.origin, current.origin);
+    finalized(&mut rt.state, PathBuf::from("capture.png"), original);
+    assert!(rt.state.cloud.activity.is_empty());
 }
 
 #[test]
@@ -384,6 +349,8 @@ fn the_secret_field_is_masked_and_a_saved_token_hides_the_inputs() {
     assert!(rt.state.cloud.client_secret.is_secure());
     assert!(!format!("{:?}", rt.state.cloud.client_secret).contains("s3cret-value"));
 
+    rt.state.preferences.cloud_url = "https://c.example.com".into();
+    rt.state.cloud.url = TextEdit::new("https://c.example.com");
     let mut out = Vec::new();
     rt.state.cloud.apply(
         Event::Credentials {

@@ -15,7 +15,13 @@ fn with_app(env: &mut TestEnv) {
 }
 
 fn socket_gone(env: &TestEnv) -> bool {
-    !env.run.join("ssx/ssx.sock").exists()
+    !env.run
+        .join("ssx")
+        .join(format!(
+            "{}.sock",
+            workflows::settings::Paths::rooted_at(&env.cfg).instance_id()
+        ))
+        .exists()
 }
 
 fn find_video(dir: &Path) -> Option<std::path::PathBuf> {

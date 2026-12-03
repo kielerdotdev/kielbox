@@ -552,6 +552,19 @@ impl History {
         Ok(self.lock().execute("DELETE FROM entries WHERE id = ?1", [id])? > 0)
     }
 
+    /// Deletes a row only if it still refers to the verified local content.
+    pub fn delete_if_local_matches(
+        &self,
+        id: i64,
+        path: &Path,
+        sha256: &str,
+    ) -> Result<bool, HistoryError> {
+        Ok(self.lock().execute(
+            "DELETE FROM entries WHERE id = ?1 AND local_path = ?2 AND sha256 = ?3",
+            params![id, path.to_string_lossy(), sha256],
+        )? > 0)
+    }
+
     /// Deletes many entries in one transaction; returns how many existed.
     pub fn delete_many(&self, ids: &[i64]) -> Result<usize, HistoryError> {
         let mut conn = self.lock();

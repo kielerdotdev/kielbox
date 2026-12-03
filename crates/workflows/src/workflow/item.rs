@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use image_types::Frame;
 
 use super::{
-    Outcome, RecordedVideo, SkipReason, StepReport, UploadOutcome,
+    Delivery, FileStamp, Outcome, RecordedVideo, SkipReason, StepReport, TemporaryArchive,
+    UploadOutcome,
     report::{Importance, ItemReport, StepStatus},
 };
 use crate::{history::EntryKind, settings::DestinationType};
@@ -21,6 +22,11 @@ pub(super) fn extension_of(path: &Path) -> Option<String> {
 
 pub(super) fn is_image_ext(ext: Option<&str>) -> bool {
     ext.is_some_and(|e| IMAGE_EXTS.contains(&e))
+}
+
+/// Whether the file extension is recognized as video for destination routing.
+pub fn is_video_path(path: &Path) -> bool {
+    is_video_ext(extension_of(path).as_deref())
 }
 
 pub(super) fn is_video_ext(ext: Option<&str>) -> bool {
@@ -80,7 +86,7 @@ pub(super) struct Item {
     /// `local_path` was created by this workflow (so it may be deleted after upload).
     pub created: bool,
     /// A temporary archive to remove when processing ends.
-    pub ephemeral: Option<PathBuf>,
+    pub ephemeral: Option<TemporaryArchive>,
     pub frame: Option<Frame>,
     pub text: Option<String>,
     pub encoded: Option<Encoded>,
@@ -93,6 +99,7 @@ pub(super) struct Item {
     pub upload: Option<UploadOutcome>,
     pub uploader: Option<String>,
     pub confirmed: bool,
+    pub delivery: Option<(Delivery, FileStamp)>,
     /// The URL later steps operate on (the short URL after `shorten_url`).
     pub url: Option<String>,
     pub short_url: Option<String>,
@@ -126,6 +133,7 @@ impl Item {
             upload: None,
             uploader: None,
             confirmed: false,
+            delivery: None,
             url: None,
             short_url: None,
             steps: Vec::new(),

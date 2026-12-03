@@ -183,6 +183,9 @@ pub fn ui(ui: &mut Ui, st: &mut State, cx: &mut Cx<'_>) {
     if let Some(Some(dir)) = st.folder_dialog.poll() {
         cx.settings.general.save_dir = Some(dir);
     }
+    if let Some(error) = st.folder_dialog.take_failure() {
+        cx.toasts.error(cx.time(ui.ctx()), error.to_string());
+    }
     ui_kit::page_scroll(ui, "general", |ui| {
         save_location(ui, st, cx);
         file_names(ui, st, cx);

@@ -195,11 +195,25 @@ impl UploadRequest {
     }
 }
 
+/// What was persisted independently of the upload source.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Delivery {
+    /// A URL or an ambiguous result, with no verified independent copy.
+    #[default]
+    Unverified,
+    /// The provider confirmed the uploaded object.
+    Remote,
+    /// A separate copy was written at this path.
+    LocalCopy(PathBuf),
+}
+
 /// Successful upload outcome.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UploadResult {
     /// Public URL of the uploaded item (or the shortened URL).
     pub url: String,
+    /// The independent copy, when the destination can confirm one.
+    pub delivery: Delivery,
     /// Thumbnail URL, when the service provides one.
     pub thumbnail_url: Option<String>,
     /// URL (or endpoint) that deletes the item, when the service provides one.

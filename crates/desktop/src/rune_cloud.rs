@@ -9,16 +9,26 @@ use crate::{
 };
 use rune::{El, TextEdit, Tx, col};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::HashMap,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
 
-/// A file must be this recent to count as a newly created capture for auto-upload.
-const NEW_CAPTURE_WINDOW: Duration = Duration::from_mins(10);
 /// Settings choices for new share links, in days (0 = never).
 pub const SHARE_DAYS: [u32; 4] = [1, 7, 30, 0];
-const SHARE_LABELS: [&str; 4] = ["1 day", "7 days", "30 days", "Never"];
+fn expiry_label(days: u32) -> String {
+    match days {
+        0 => "Never".into(),
+        1 => "1 day".into(),
+        _ => format!("{days} days"),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CaptureConsent {
+    origin: String,
+    generation: u64,
+}
 
 /// What a card's cloud button shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,7 +64,11 @@ pub enum Test {
 pub enum Outcome {
     Notice(NoticeKind, String),
     /// Put this share link on the clipboard.
-    Copy(String),
+    Copy {
+        origin: String,
+        url: String,
+    },
+    VerifiedOrigin(String),
 }
 
 pub struct State {
@@ -70,8 +84,7 @@ pub struct State {
     pub url: TextEdit,
     pub client_id: TextEdit,
     pub client_secret: TextEdit,
-    /// Files present at the last scan; `None` until the first scan completes.
-    baseline: Option<BTreeSet<PathBuf>>,
+    consent_generation: u64,
 }
 
 impl State {
@@ -89,12 +102,12 @@ impl State {
             url: TextEdit::new(&preferences.cloud_url),
             client_id: TextEdit::new(""),
             client_secret: TextEdit::new("").secure(),
-            baseline: None,
+            consent_generation: 0,
         }
     }
 
     pub fn configured(preferences: &Preferences) -> bool {
-        !preferences.cloud_url.trim().is_empty()
+        cloud::normalize_url(&preferences.cloud_url).is_ok()
     }
 
     /// Called from `setup`: remember the waker and start the worker if the cloud is set up.
@@ -143,7 +156,13 @@ impl State {
     }
 
     pub fn upload(&mut self, preferences: &Preferences, path: PathBuf) {
-        if !Self::configured(preferences) {
+        if !Self::configured(preferences)
+            || ::cloud::content_type_for(&path).is_none()
+            || matches!(
+                self.activity.get(&path),
+                Some(Activity::Queued | Activity::Uploading { .. } | Activity::Sharing)
+            )
+        {
             return;
         }
         let previous = self.activity.insert(path.clone(), Activity::Queued);
@@ -160,7 +179,9 @@ impl State {
     }
 
     pub fn share(&mut self, preferences: &Preferences, path: PathBuf) {
-        if self.send(preferences, Command::Share(path.clone())) {
+        if !self.activity.contains_key(&path)
+            && self.send(preferences, Command::Share(path.clone()))
+        {
             self.activity.insert(path, Activity::Sharing);
         }
     }
@@ -169,7 +190,11 @@ impl State {
     pub fn test(&mut self, preferences: &Preferences, url: &str) {
         let id = self.client_id.text.trim().to_owned();
         let secret = self.client_secret.text.clone();
-        let credentials = (!id.is_empty() && !secret.is_empty()).then_some(Credentials {
+        if id.is_empty() != secret.is_empty() {
+            self.test = Test::Failed("Enter both the client ID and the client secret.".into());
+            return;
+        }
+        let credentials = (!id.is_empty()).then_some(Credentials {
             client_id: id,
             client_secret: secret,
         });
@@ -225,10 +250,19 @@ impl State {
             .as_ref()
             .map(cloud::Handle::poll)
             .unwrap_or_default();
-        let changed = !events.is_empty();
+        let stopped = self.handle.as_ref().is_some_and(cloud::Handle::stopped);
+        let changed = !events.is_empty() || stopped;
         let mut out = Vec::new();
         for event in events {
             self.apply(event, &mut out);
+        }
+        if stopped {
+            self.handle.take();
+            self.activity.clear();
+            if self.test == Test::Running {
+                self.test =
+                    Test::Failed("The Cloud worker stopped. Try the connection again.".into());
+            }
         }
         (changed, out)
     }
@@ -252,6 +286,7 @@ impl State {
                             self.client_id.clear();
                             self.client_secret.clear();
                         }
+                        out.push(Outcome::VerifiedOrigin(tested.url));
                         Test::Connected(tested.identity)
                     }
                     Err(message) => Test::Failed(message),
@@ -292,9 +327,9 @@ impl State {
                     "Uploaded to the cloud.".into(),
                 ));
             }
-            Event::Shared { path, url } => {
+            Event::Shared { path, origin, url } => {
                 self.activity.remove(&path);
-                out.push(Outcome::Copy(url));
+                out.push(Outcome::Copy { origin, url });
             }
             Event::Revoked { path } => {
                 self.activity.remove(&path);
@@ -314,6 +349,14 @@ impl State {
                     "The file changed since it was uploaded. Upload it again to share it.".into(),
                 ));
             }
+            Event::MissingItem { path } => {
+                self.activity.remove(&path);
+                self.known.remove(&path);
+                out.push(Outcome::Notice(
+                    NoticeKind::Error,
+                    "This capture was removed from Cloud. You can upload it again.".into(),
+                ));
+            }
             Event::Failed { path, message } => {
                 let message = format!("Cloud: {message}");
                 if matches!(self.activity.get(&path), Some(Activity::Sharing)) {
@@ -328,38 +371,21 @@ impl State {
             Event::Warning(message) => out.push(Outcome::Notice(NoticeKind::Error, message)),
         }
     }
+}
 
-    /// Call after every library scan. Returns the captures that appeared since the previous
-    /// scan and should be uploaded: new, recent, not imported by hand, not already uploaded.
-    /// The first scan only records what is there, so enabling auto-upload (or starting the app)
-    /// never uploads the existing library.
-    pub fn new_captures(
-        &mut self,
-        preferences: &Preferences,
-        files: &[PathBuf],
-        modified: &BTreeMap<PathBuf, SystemTime>,
-        now: SystemTime,
-    ) -> Vec<PathBuf> {
-        let current: BTreeSet<PathBuf> = files.iter().cloned().collect();
-        let Some(before) = self.baseline.replace(current.clone()) else {
-            return Vec::new();
-        };
-        if !preferences.cloud_auto_upload || !Self::configured(preferences) {
-            return Vec::new();
-        }
-        files
-            .iter()
-            .filter(|path| !before.contains(*path))
-            .filter(|path| !preferences.imported_files.contains(*path))
-            .filter(|path| !self.known.contains_key(*path) && !self.activity.contains_key(*path))
-            .filter(|path| {
-                modified
-                    .get(*path)
-                    .and_then(|time| now.duration_since(*time).ok())
-                    .is_some_and(|age| age <= NEW_CAPTURE_WINDOW)
-            })
-            .cloned()
-            .collect()
+pub(crate) fn capture_consent(s: &App) -> Option<CaptureConsent> {
+    (s.preferences.cloud_auto_upload && s.cloud.saved_in.is_some()).then_some(())?;
+    Some(CaptureConsent {
+        origin: cloud::normalize_url(&s.preferences.cloud_url).ok()?,
+        generation: s.cloud.consent_generation,
+    })
+}
+
+pub(crate) fn finalized(s: &mut App, path: PathBuf, consent: CaptureConsent) {
+    if capture_consent(s).is_some_and(|active| {
+        active.origin == consent.origin && active.generation == consent.generation
+    }) {
+        s.cloud.upload(&s.preferences, path);
     }
 }
 
@@ -376,23 +402,38 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
     for outcome in outcomes {
         match outcome {
             Outcome::Notice(kind, message) => s.notify(kind, message),
-            Outcome::Copy(url) => {
-                tx.copy(url.clone());
-                s.notify(NoticeKind::Success, format!("Share link copied: {url}"));
+            Outcome::Copy { origin, url } => {
+                if cloud::normalize_url(&s.preferences.cloud_url)
+                    .ok()
+                    .as_deref()
+                    == Some(origin.as_str())
+                {
+                    tx.copy(url);
+                    s.notify(NoticeKind::Success, "Share link copied.");
+                }
+            }
+            Outcome::VerifiedOrigin(url) => {
+                if cloud::normalize_url(&s.preferences.cloud_url)
+                    .ok()
+                    .as_deref()
+                    != Some(url.as_str())
+                {
+                    let previous = std::mem::replace(&mut s.preferences.cloud_url, url);
+                    if s.save_preferences() {
+                        s.cloud.consent_generation = s.cloud.consent_generation.wrapping_add(1);
+                        s.cloud.known.clear();
+                        s.cloud.saved_in = None;
+                        s.cloud.configure(&s.preferences);
+                    } else {
+                        s.preferences.cloud_url = previous;
+                        s.cloud.test =
+                            Test::Failed("Could not save the verified Cloud address.".into());
+                    }
+                }
             }
         }
     }
     changed
-}
-
-/// After a library scan was applied: queue newly created captures when auto-upload is on.
-pub fn scanned(s: &mut App) {
-    let fresh = s
-        .cloud
-        .new_captures(&s.preferences, &s.files, &s.file_times, SystemTime::now());
-    for path in fresh {
-        s.cloud.upload(&s.preferences, path);
-    }
 }
 
 // ---- card control -----------------------------------------------------------------------
@@ -403,6 +444,18 @@ pub fn card_button(s: &App, i: usize, path: &Path) -> Option<El> {
         return None;
     }
     let key = format!("cloud-{i}");
+    if ::cloud::content_type_for(path).is_none() {
+        return Some(
+            Btn::icon_only(
+                key,
+                "This file format cannot be uploaded to Cloud",
+                &icons::CLOUD_UP,
+            )
+            .h(24.0)
+            .disabled(true)
+            .build(),
+        );
+    }
     let target = path.to_path_buf();
     let button = match s.cloud.card(path, s.file_times.get(path).copied()) {
         Card::NotUploaded => Btn::icon_only(key, "Upload to cloud", &icons::CLOUD_UP)
@@ -447,7 +500,9 @@ pub fn settings(s: &App) -> El {
             .w(280.0),
             false,
         ));
-    if let (Some(store), false) = (&c.saved_in, c.replacing) {
+    let edited_origin =
+        cloud::normalize_url(&c.url.text).ok() != cloud::normalize_url(&p.cloud_url).ok();
+    if let (Some(store), false, false) = (&c.saved_in, c.replacing, edited_origin) {
         section = section.child(theme::setting(
             "Service token",
             Some(&format!("Saved in {store}")),
@@ -488,9 +543,7 @@ pub fn settings(s: &App) -> El {
             ));
     }
     let status = match &c.test {
-        Test::Idle => {
-            "Checks the address and the token. The address is saved when you test.".to_owned()
-        }
+        Test::Idle => "Checks the address and token before applying the connection.".to_owned(),
         Test::Running => "Testing...".to_owned(),
         Test::Connected(identity) => format!("Connected as {identity}"),
         Test::Failed(message) => message.clone(),
@@ -499,10 +552,13 @@ pub fn settings(s: &App) -> El {
         .child(theme::setting(
             "Test connection",
             Some(&status),
-            Btn::new("cloud-test", "Test connection")
-                .disabled(c.test == Test::Running)
-                .on(|s, _| test_connection(s))
-                .build(),
+            if c.test == Test::Running {
+                Btn::new("cloud-cancel-test", "Cancel test")
+                    .on(|s, _| { s.cloud.send(&s.preferences, Command::CancelTest); })
+                    .build()
+            } else {
+                Btn::new("cloud-test", "Test connection").on(|s, _| test_connection(s)).build()
+            },
             false,
         ))
         .child(theme::setting(
@@ -514,7 +570,11 @@ pub fn settings(s: &App) -> El {
                 p.cloud_auto_upload,
                 |s, _| {
                     s.preferences.cloud_auto_upload = !s.preferences.cloud_auto_upload;
-                    s.save_preferences();
+                    if s.save_preferences() {
+                        s.cloud.consent_generation = s.cloud.consent_generation.wrapping_add(1);
+                    } else {
+                        s.preferences.cloud_auto_upload = !s.preferences.cloud_auto_upload;
+                    }
                 },
             ),
             false,
@@ -525,15 +585,16 @@ pub fn settings(s: &App) -> El {
             theme::segmented(
                 "cloud-share-days",
                 "Share links expire after",
-                SHARE_LABELS
-                    .iter()
-                    .zip(SHARE_DAYS)
-                    .map(|(label, days)| ((*label).to_owned(), p.cloud_share_days == days))
+                SHARE_DAYS
+                    .into_iter()
+                    .map(|days| (expiry_label(days), p.cloud_share_days == days))
                     .collect(),
                 |s, i| {
-                    s.preferences.cloud_share_days = SHARE_DAYS[i];
+                    let previous = std::mem::replace(&mut s.preferences.cloud_share_days, SHARE_DAYS[i]);
                     if s.save_preferences() {
                         s.cloud.configure(&s.preferences);
+                    } else {
+                        s.preferences.cloud_share_days = previous;
                     }
                 },
             ),
@@ -551,27 +612,49 @@ pub fn settings(s: &App) -> El {
                     }
                 })
                 .build(),
+            false,
+        ))
+        .child(theme::setting(
+            "Disconnect",
+            Some("Cancels Cloud work and removes the saved token for this address."),
+            Btn::new("cloud-disconnect", "Disconnect")
+                .disabled(!State::configured(p) || c.test == Test::Running)
+                .on(|s, _| disconnect(s))
+                .build(),
             true,
         ))
 }
 
 fn test_connection(s: &mut App) {
-    let url = s.cloud.url.text.trim().to_owned();
-    match url::Url::parse(&url) {
-        Ok(parsed) if matches!(parsed.scheme(), "https" | "http") => {}
-        _ => {
-            s.cloud.test = Test::Failed("Enter the address as https://cloud.example.com".into());
+    let url = match cloud::normalize_url(&s.cloud.url.text) {
+        Ok(url) => url,
+        Err(message) => {
+            s.cloud.test = Test::Failed(message);
             return;
         }
-    }
-    if s.preferences.cloud_url != url {
-        s.preferences.cloud_url.clone_from(&url);
-        if !s.save_preferences() {
-            return;
-        }
-    }
-    s.cloud.configure(&s.preferences);
+    };
     s.cloud.test(&s.preferences, &url);
+}
+
+fn disconnect(s: &mut App) {
+    let previous = std::mem::take(&mut s.preferences.cloud_url);
+    let auto_upload = std::mem::replace(&mut s.preferences.cloud_auto_upload, false);
+    if !s.save_preferences() {
+        s.preferences.cloud_url = previous;
+        s.preferences.cloud_auto_upload = auto_upload;
+        return;
+    }
+    s.cloud.consent_generation = s.cloud.consent_generation.wrapping_add(1);
+    s.cloud.configure(&s.preferences);
+    s.cloud.send(&s.preferences, Command::Forget(previous));
+    s.cloud.url.clear();
+    s.cloud.client_id.clear();
+    s.cloud.client_secret.clear();
+    s.cloud.known.clear();
+    s.cloud.activity.clear();
+    s.cloud.saved_in = None;
+    s.cloud.test = Test::Idle;
+    s.notify(NoticeKind::Success, "Cloud disconnected.");
 }
 
 #[cfg(test)]
