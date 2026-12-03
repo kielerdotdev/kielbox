@@ -3,10 +3,10 @@
 use std::path::{Path, PathBuf};
 
 use super::{
-    CommandSpec, EditResult, FailureKind, Notification, NotificationLevel, SkipReason, StepKind,
+    CommandSpec, Delivery, EditResult, FailureKind, Notification, NotificationLevel, SkipReason, StepKind,
     StepReport, StepStatus, UploadProgress, UploadRequest, UploadSource,
     engine::{COMMAND_TIMEOUT, Run, StepEnd},
-    item::{Encoded, Item, Origin, extension_of, is_image_ext, mime_for},
+    item::{DeletionReceipt, Encoded, Item, Origin, extension_of, is_image_ext, mime_for},
     report::Importance,
     template::{TemplateVars, expand_all},
 };
@@ -491,7 +491,19 @@ impl Run<'_> {
                 ));
             }
             let detail = format!("uploaded via {uploader}: {}", out.url);
-            item.delivery = out.delivery.clone().zip(stamp);
+            item.delivery = match (&out.delivery, stamp) {
+                (Some(Delivery::Remote), Some(source)) => Some(DeletionReceipt {
+                    source,
+                    local_copy: None,
+                }),
+                (Some(Delivery::LocalCopy(copy)), Some(source)) => {
+                    self.svc.fs.file_stamp(copy).ok().map(|copy_stamp| DeletionReceipt {
+                        source,
+                        local_copy: Some((copy.clone(), copy_stamp)),
+                    })
+                }
+                _ => None,
+            };
             item.url = Some(out.url.clone());
             item.upload = Some(out);
             item.uploader = Some(uploader);
@@ -509,18 +521,18 @@ impl Run<'_> {
         if !item.created || self.protected.contains(&path) {
             return self.skipped(idx, kind, SkipReason::NotCreatedByWorkflow);
         }
-        let Some((delivery, stamp)) = item.delivery.as_ref() else {
+        let Some(delivery) = item.delivery.as_ref() else {
             return self.skipped(idx, kind, SkipReason::UploadNotConfirmed);
         };
-        if let Delivery::LocalCopy(copy) = delivery
+        if let Some((copy, copy_stamp)) = &delivery.local_copy
             && (copy == &path
                 || std::fs::canonicalize(&path).is_ok_and(|p| &p == copy)
-                || self.svc.fs.file_stamp(copy).is_err())
+                || !self.svc.fs.file_stamp(copy).is_ok_and(|current| &current == copy_stamp))
         {
             return self.skipped(idx, kind, SkipReason::UploadNotConfirmed);
         }
-        self.step(idx, kind, || {
-            match self.svc.fs.remove_file_if_unchanged(&path, stamp) {
+        let report = self.step(idx, kind, || {
+            match self.svc.fs.remove_file_if_unchanged(&path, &delivery.source) {
                 Ok(()) => {}
                 // Already gone: the goal state is reached (idempotent).
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -531,11 +543,14 @@ impl Run<'_> {
                     ));
                 }
             }
+            Ok(Some(format!("deleted {}", path_str(&path))))
+        });
+        if report.status.is_success() {
             item.local_path = None;
             item.created = false;
             item.delivery = None;
-            Ok(Some(format!("deleted {}", path_str(&path))))
-        })
+        }
+        report
     }
 
     // ---- after upload --------------------------------------------------------------

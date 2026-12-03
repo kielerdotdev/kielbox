@@ -44,41 +44,19 @@ impl FileStamp {
         }
         #[cfg(windows)]
         {
-            use std::os::windows::{fs::MetadataExt as _, io::AsRawHandle as _};
-            use windows::Win32::{
-                Foundation::HANDLE,
-                Storage::FileSystem::{
-                    BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo,
-                    GetFileInformationByHandle, GetFileInformationByHandleEx,
-                },
-            };
+            use std::os::windows::fs::MetadataExt as _;
+            // FILE_ATTRIBUTE_REPARSE_POINT, including junctions and links.
             if metadata.file_attributes() & 0x400 != 0 {
                 return Err(io::Error::other("the capture is a reparse point"));
             }
             let file = fs::File::open(path)?;
-            let handle = HANDLE(file.as_raw_handle());
-            let mut identity = BY_HANDLE_FILE_INFORMATION::default();
-            let mut basic = FILE_BASIC_INFO::default();
-            // The open file keeps the handle valid and both output buffers have the OS layout.
-            unsafe {
-                GetFileInformationByHandle(handle, &mut identity).map_err(io::Error::other)?;
-                GetFileInformationByHandleEx(
-                    handle,
-                    FileBasicInfo,
-                    (&raw mut basic).cast(),
-                    size_of::<FILE_BASIC_INFO>() as u32,
-                )
-                .map_err(io::Error::other)?;
-            }
+            let identity = winapi_util::file::information(&file)?;
             let metadata = file.metadata()?;
             Ok(Self(Stamp::Metadata {
-                identity: (
-                    u64::from(identity.dwVolumeSerialNumber),
-                    (u64::from(identity.nFileIndexHigh) << 32) | u64::from(identity.nFileIndexLow),
-                ),
-                changed: (basic.ChangeTime, 0),
+                identity: (identity.volume_serial_number(), identity.file_index()),
+                changed: (identity.creation_time().unwrap_or_default() as i64, 0),
                 modified: metadata.modified()?,
-                length: metadata.len(),
+                length: identity.file_size(),
             }))
         }
         #[cfg(not(any(unix, windows)))]

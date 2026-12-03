@@ -18,7 +18,7 @@
 //! restart. Unknown keys are rejected with the list of valid ones, because a typo such as
 //! `bukcet` would otherwise silently upload to the wrong place.
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, io::Read as _, path::PathBuf, sync::Arc};
 
 use serde::Deserialize;
 use upload::{
@@ -452,8 +452,21 @@ pub const MAX_SXCU_BYTES: u64 = 1024 * 1024;
 
 /// Reads, parses and checks a `.sxcu` file, returning the definition and any warnings.
 pub fn read_sxcu(path: &std::path::Path) -> Result<(CustomUploader, Vec<String>), String> {
+    let def = parse_sxcu(path)?;
+    let report = def.check();
+    if !report.errors.is_empty() {
+        return Err(format!("{}: {}", path.display(), report.errors.join("; ")));
+    }
+    Ok((def, report.warnings))
+}
+
+pub(super) fn parse_sxcu(path: &std::path::Path) -> Result<CustomUploader, String> {
+    let read = |error| format!("cannot read {}: {error}", path.display());
     let meta =
-        std::fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        std::fs::metadata(path).map_err(read)?;
+    if !meta.is_file() {
+        return Err(format!("{} is not an ordinary file", path.display()));
+    }
     if meta.len() > MAX_SXCU_BYTES {
         return Err(format!(
             "{} is {} bytes; a .sxcu file larger than {MAX_SXCU_BYTES} bytes is not accepted",
@@ -461,15 +474,14 @@ pub fn read_sxcu(path: &std::path::Path) -> Result<(CustomUploader, Vec<String>)
             meta.len()
         ));
     }
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let def =
-        CustomUploader::from_json_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-    let report = def.check();
-    if !report.errors.is_empty() {
-        return Err(format!("{}: {}", path.display(), report.errors.join("; ")));
+    let mut text = String::new();
+    std::fs::File::open(path).map_err(read)?
+        .take(MAX_SXCU_BYTES + 1)
+        .read_to_string(&mut text).map_err(read)?;
+    if text.len() as u64 > MAX_SXCU_BYTES {
+        return Err(format!("{} grew beyond {MAX_SXCU_BYTES} bytes while being read", path.display()));
     }
-    Ok((def, report.warnings))
+    CustomUploader::from_json_str(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn build_shortener(name: &str, t: ShortenerToml) -> Result<Built, String> {

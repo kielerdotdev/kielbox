@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::destinations::DestinationOverride;
+use crate::workflow::CaptureTarget;
 
 /// What starts a workflow and how it can be addressed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,14 +47,19 @@ pub enum InputKind {
 impl InputKind {
     /// `true` for inputs that produce a still image.
     pub const fn is_still_capture(self) -> bool {
-        matches!(
-            self,
-            Self::CaptureRegion
-                | Self::CaptureFullscreen
-                | Self::CaptureMonitor
-                | Self::CaptureWindow
-                | Self::CaptureLastRegion
-        )
+        self.capture_target().is_some()
+    }
+
+    /// The screenshot target, if this workflow takes a still capture.
+    pub const fn capture_target(self) -> Option<CaptureTarget> {
+        match self {
+            Self::CaptureRegion => Some(CaptureTarget::Region),
+            Self::CaptureFullscreen => Some(CaptureTarget::Fullscreen),
+            Self::CaptureMonitor => Some(CaptureTarget::Monitor),
+            Self::CaptureWindow => Some(CaptureTarget::Window),
+            Self::CaptureLastRegion => Some(CaptureTarget::LastRegion),
+            Self::RecordScreen | Self::RecordGif | Self::Files | Self::Clipboard => None,
+        }
     }
 
     /// `true` for inputs that produce a video file.
@@ -291,8 +297,26 @@ mod tests {
 
     #[test]
     fn input_classification() {
-        assert!(InputKind::CaptureRegion.is_still_capture());
-        assert!(!InputKind::Files.is_still_capture());
+        for (target, wire_name) in [
+            (CaptureTarget::Region, "region"),
+            (CaptureTarget::Fullscreen, "fullscreen"),
+            (CaptureTarget::Monitor, "monitor"),
+            (CaptureTarget::Window, "window"),
+            (CaptureTarget::LastRegion, "last_region"),
+        ] {
+            let input = InputKind::from(target);
+            assert!(input.is_still_capture());
+            assert_eq!(input.capture_target(), Some(target));
+            assert_eq!(serde_json::to_value(target).unwrap(), wire_name);
+        }
+        for input in [
+            InputKind::Files,
+            InputKind::Clipboard,
+            InputKind::RecordScreen,
+            InputKind::RecordGif,
+        ] {
+            assert!(!input.is_still_capture());
+        }
         assert!(InputKind::RecordGif.is_recording());
         assert!(!InputKind::Clipboard.is_recording());
     }

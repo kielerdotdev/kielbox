@@ -270,6 +270,10 @@ impl SettingsApp {
     }
 
     fn request_close(&mut self, ctx: &Context) {
+        if self.uploaders.importing() {
+            self.toasts.info(ctx.input(|i| i.time), "Wait for the uploader import to finish.");
+            return;
+        }
         self.closing = true;
         self.force_close = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -285,7 +289,10 @@ impl SettingsApp {
     /// Per-frame work that is not drawing: close requests, external-change polling.
     pub fn logic(&mut self, ctx: &Context) {
         if ctx.input(|i| i.viewport().close_requested()) && !self.force_close {
-            if self.model.is_dirty() {
+            if self.uploaders.importing() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.toasts.info(ctx.input(|i| i.time), "Wait for the uploader import to finish.");
+            } else if self.model.is_dirty() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.dialog = Some(Dialog::Unsaved);
             } else {
@@ -309,7 +316,7 @@ impl SettingsApp {
     }
 
     fn shortcuts(&mut self, ctx: &Context) {
-        if self.dialog.is_some() {
+        if self.dialog.is_some() || self.uploaders.import.is_some() {
             return;
         }
         let (apply, next, prev, jump) = ctx.input_mut(|i| {
@@ -583,7 +590,7 @@ impl SettingsApp {
         let (text, tone) = footer_status(dirty, errors, warnings, conflict);
         let is_dirty = self.model.is_dirty();
         let blocked = errors > 0 || conflict;
-        ui.horizontal(|ui| {
+        let draw = |ui: &mut Ui| {
             let color = match tone {
                 Tone::Ok => ui_kit::OK_TEXT,
                 Tone::Pending => theme::ACCENT,
@@ -628,7 +635,12 @@ impl SettingsApp {
                     self.revert(&ctx);
                 }
             });
-        });
+        };
+        if ui.available_width() < 600.0 {
+            ui.vertical(draw);
+        } else {
+            ui.horizontal(draw);
+        }
     }
 
     // ---- dialogs -----------------------------------------------------------------------
@@ -642,7 +654,7 @@ impl SettingsApp {
                     egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(18));
                 let m = egui::Modal::new(egui::Id::new("ssx-unsaved")).frame(frame).show(ctx, |ui| {
                     image_editor_ui::ui::widgets::input_style(ui);
-                    ui.set_width(440.0);
+                    ui.set_width((ui.ctx().content_rect().width() - 48.0).clamp(240.0, 440.0));
                     ui.label(RichText::new("Save your changes?").heading().strong());
                     ui.add_space(6.0);
                     let pages: Vec<&str> = self.model.dirty_pages().iter().map(|p| p.label()).collect();

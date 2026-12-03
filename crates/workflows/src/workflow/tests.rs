@@ -773,6 +773,55 @@ fn replacing_a_delivered_capture_path_preserves_the_replacement() {
 }
 
 #[test]
+fn replacing_the_delivered_local_copy_preserves_the_source() {
+    struct LocalCopy<'a>(&'a MemFs);
+    impl Uploaders for LocalCopy<'_> {
+        fn upload(
+            &self,
+            request: &UploadRequest<'_>,
+            _: &dyn Fn(UploadProgress),
+            _: &CancelToken,
+        ) -> Result<UploadOutcome, ServiceError> {
+            let UploadSource::LocalFile(path) = request.source else { unreachable!() };
+            let target = PathBuf::from("/independent-copy.png");
+            self.0.write_file(&target, &self.0.contents(path).unwrap())?;
+            Ok(UploadOutcome {
+                delivery: Some(Delivery::LocalCopy(target)),
+                ..UploadOutcome::url("local://independent-copy.png")
+            })
+        }
+    }
+
+    struct ReplaceCopy<'a>(&'a MemFs);
+    impl EventSink for ReplaceCopy<'_> {
+        fn event(&self, event: Event) {
+            if matches!(event, Event::StepFinished { step: StepKind::Upload, .. }) {
+                self.0.write_file(Path::new("/independent-copy.png"), b"replacement").unwrap();
+            }
+        }
+    }
+
+    let world = TestWorld::new();
+    let services = Services { uploaders: &LocalCopy(&world.fs), ..world.services() };
+    let workflow = wf(
+        InputKind::CaptureRegion,
+        vec![C::SaveToFile, C::Upload, C::DeleteLocalFile],
+        vec![],
+    );
+    let report = world.engine(world.settings()).post_screenshot(
+        &workflow,
+        &services,
+        &ReplaceCopy(&world.fs),
+        &CancelToken::new(),
+    );
+    assert_eq!(
+        skip_reason(step_of(&report, 0, StepKind::DeleteLocalFile)),
+        &SkipReason::UploadNotConfirmed,
+    );
+    assert!(world.fs.contents(shot_path()).is_some());
+}
+
+#[test]
 fn editing_and_saving_again_requires_a_new_delivery_receipt() {
     let world = TestWorld::new();
     let workflow = wf(

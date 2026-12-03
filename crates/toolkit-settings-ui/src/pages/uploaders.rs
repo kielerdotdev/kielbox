@@ -13,6 +13,7 @@ use std::{
 };
 
 use egui::{Color32, RichText, Ui};
+use toolkit_services::upload::sxcu_files::{ImportError, Imported};
 use workflows::{
     settings::{DestinationType, FolderPolicy, Severity},
     workflow::{CancelToken, UploadOutcome},
@@ -157,7 +158,8 @@ pub struct State {
     pub new_extension: String,
     /// The last test upload.
     pub test: TestState,
-    file_dialog: Slot<Option<PathBuf>>,
+    import_task: Slot<Result<Imported, ImportError>>,
+    file_dialog: Slot<Option<ImportPreview>>,
     folder_dialog: Slot<Option<PathBuf>>,
     folder_target: Option<(String, &'static str)>,
     secret_slot: Slot<SecretMsg>,
@@ -168,9 +170,14 @@ impl State {
     /// Whether any background work is running (tests wait for this to become `false`).
     pub fn busy(&self) -> bool {
         self.test.running()
+            || self.import_task.running()
             || self.file_dialog.running()
             || self.folder_dialog.running()
             || self.secret_slot.running()
+    }
+
+    pub(crate) fn importing(&self) -> bool {
+        self.import_task.running()
     }
 
     /// Selects a destination and forgets what was typed for the previous one.
@@ -184,9 +191,7 @@ impl State {
         }
     }
 
-    /// Starts an import from `path`: checks it and opens the dialog.
-    pub fn begin_import(&mut self, path: &std::path::Path) {
-        let preview = preview_import(path);
+    fn show_import(&mut self, preview: ImportPreview) {
         let name = preview.suggested_name.clone();
         self.import = Some(ImportDialog { preview, name, overwrite: false, error: None });
     }
@@ -286,8 +291,8 @@ pub fn ui(ui: &mut Ui, st: &mut State, cx: &mut Cx<'_>) {
 
 fn poll(st: &mut State, cx: &mut Cx<'_>, ctx: &egui::Context) {
     let t = ctx.input(|i| i.time);
-    if let Some(Some(path)) = st.file_dialog.poll() {
-        st.begin_import(&path);
+    if let Some(Some(preview)) = st.file_dialog.poll() {
+        st.show_import(preview);
     }
     if let Some(Some(dir)) = st.folder_dialog.poll()
         && let Some((uploader, key)) = st.folder_target.take()
@@ -351,13 +356,17 @@ fn poll(st: &mut State, cx: &mut Cx<'_>, ctx: &egui::Context) {
 }
 
 fn handle_drops(st: &mut State, cx: &mut Cx<'_>, ctx: &egui::Context) {
+    if st.import.is_some() || st.import_task.running() || st.file_dialog.running() {
+        return;
+    }
     let dropped = ctx.input(|i| i.raw.dropped_files.clone());
     for f in dropped {
         let Some(path) = f.path else { continue };
         let is_sxcu = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("sxcu"));
         if is_sxcu {
             st.tab = Tab::Destinations;
-            st.begin_import(&path);
+            st.file_dialog.start(cx.wake, move || Some(preview_import(&path)));
+            break;
         } else {
             let t = ctx.input(|i| i.time);
             cx.toasts.error(
@@ -392,6 +401,12 @@ fn drop_overlay(ctx: &egui::Context) {
 
 fn destinations(ui: &mut Ui, st: &mut State, cx: &mut Cx<'_>) {
     let total = ui.available_width();
+    if total < 624.0 {
+        list_panel(ui, st, cx);
+        ui.add_space(12.0);
+        detail_panel(ui, st, cx);
+        return;
+    }
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 14.0;
         ui.vertical(|ui| {
@@ -417,7 +432,11 @@ fn list_panel(ui: &mut Ui, st: &mut State, cx: &mut Cx<'_>) {
             let dialogs = cx.host.dialogs.clone();
             st.file_dialog.start(cx.wake, move || {
                 dialogs.pick_file("Import a ShareX custom uploader", &["sxcu"])
+                    .map(|path| preview_import(&path))
             });
+        }
+        if busy {
+            ui.spinner();
         }
         let menu = ui.menu_button("New destination", |ui| {
             ui.set_min_width(260.0);
@@ -850,7 +869,7 @@ fn test_card(ui: &mut Ui, st: &mut State, cx: &mut Cx<'_>, name: &str, usable: b
                     progress_text(sent, total)
                 }),
             };
-            ui.add(bar.desired_width(360.0));
+            ui.add(bar.desired_width(ui.available_width().min(360.0)));
         }
         if !running && st.test.name == name {
             match &st.test.result {
@@ -1096,7 +1115,7 @@ fn new_dialog(ctx: &egui::Context, st: &mut State, cx: &mut Cx<'_>) {
     let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(18));
     let m = egui::Modal::new(egui::Id::new("up-new")).frame(frame).show(ctx, |ui| {
         input_style(ui);
-        ui.set_width(440.0);
+        ui.set_width((ui.ctx().content_rect().width() - 48.0).clamp(240.0, 440.0));
         ui.label(RichText::new("New destination").heading().strong());
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
@@ -1144,6 +1163,21 @@ fn new_dialog(ctx: &egui::Context, st: &mut State, cx: &mut Cx<'_>) {
 
 fn import_dialog(ctx: &egui::Context, st: &mut State, cx: &mut Cx<'_>) {
     let Some(mut d) = st.import.take() else { return };
+    match st.import_task.poll() {
+        Some(Ok(done)) => {
+            let t = ctx.input(|i| i.time);
+            cx.toasts.success(t, format!("Imported {:?} as {}.", done.display_name, done.name));
+            st.select(Some(done.name));
+            st.tab = Tab::Destinations;
+            return;
+        }
+        Some(Err(error)) => d.error = Some(error.to_string()),
+        None => {}
+    }
+    if let Some(error) = st.import_task.take_failure() {
+        d.error = Some(error.to_string());
+    }
+    let running = st.import_task.running();
     let cfg = cx.host.paths.config_dir.clone();
     let collision = import_collision(&cx.registry, &cfg, &d.name);
     let name_err =
@@ -1156,7 +1190,7 @@ fn import_dialog(ctx: &egui::Context, st: &mut State, cx: &mut Cx<'_>) {
     let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(18));
     let m = egui::Modal::new(egui::Id::new("up-import")).frame(frame).show(ctx, |ui| {
         input_style(ui);
-        ui.set_width(500.0);
+        ui.set_width((ui.ctx().content_rect().width() - 48.0).clamp(240.0, 500.0));
         ui.label(RichText::new("Import a ShareX custom uploader").heading().strong());
         ui.add_space(4.0);
         let file = d.preview.source.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
@@ -1179,7 +1213,7 @@ fn import_dialog(ctx: &egui::Context, st: &mut State, cx: &mut Cx<'_>) {
                 });
             }
             ui.add_space(8.0);
-            Field::new("Import as").show(ui, |ui| {
+            ui.add_enabled_ui(!running, |ui| Field::new("Import as").show(ui, |ui| {
                 ui_kit::text_input(ui, "Destination name", &mut d.name, "", 240.0);
                 if let Some(p) = &name_err {
                     ui.label(RichText::new(p).size(12.0).color(ui_kit::ERROR_TEXT));
@@ -1196,13 +1230,14 @@ fn import_dialog(ctx: &egui::Context, st: &mut State, cx: &mut Cx<'_>) {
                     }
                     Collision::None => {}
                 }
-            });
+            }));
         }
         if let Some(e) = &d.error {
             ui.label(RichText::new(e).color(ui_kit::ERROR_TEXT));
         }
         ui.add_space(10.0);
         let can = d.preview.importable()
+            && !running
             && name_err.is_none()
             && !matches!(collision, Collision::Shadowed(_))
             && (collision != Collision::ReplacesFile || d.overwrite);
@@ -1210,33 +1245,26 @@ fn import_dialog(ctx: &egui::Context, st: &mut State, cx: &mut Cx<'_>) {
             if ui_kit::primary(ui, "Import", can).clicked() && can {
                 answer = Some(Answer::Confirm);
             }
-            if ui_kit::button(ui, if d.preview.importable() { "Cancel" } else { "Close" }).clicked() {
+            if running {
+                ui.spinner();
+                ui.label("Importing…");
+            } else if ui_kit::button(ui, if d.preview.importable() { "Cancel" } else { "Close" }).clicked() {
                 answer = Some(Answer::Cancel);
             }
         });
     });
-    if answer.is_none() && m.should_close() {
+    if !running && answer.is_none() && m.should_close() {
         answer = Some(Answer::Cancel);
     }
     match answer {
-        Some(Answer::Confirm) => match import(&cfg, &d.preview.source, &d.name, d.overwrite) {
-            Ok(done) => {
-                let t = ctx.input(|i| i.time);
-                cx.toasts.success(
-                    t,
-                    format!(
-                        "Imported {:?} as {}. It is used like any other destination.",
-                        done.display_name, done.name
-                    ),
-                );
-                st.select(Some(done.name));
-                st.tab = Tab::Destinations;
-            }
-            Err(e) => {
-                d.error = Some(e.to_string());
-                st.import = Some(d);
-            }
-        },
+        Some(Answer::Confirm) => {
+            let source = d.preview.source.clone();
+            let name = d.name.clone();
+            let overwrite = d.overwrite;
+            d.error = None;
+            st.import_task.start(cx.wake, move || import(&cfg, &source, &name, overwrite));
+            st.import = Some(d);
+        }
         Some(Answer::Cancel) => {}
         None => st.import = Some(d),
     }
@@ -1347,12 +1375,12 @@ mod tests {
     }
 
     #[test]
-    fn begin_import_checks_the_file_and_suggests_a_name() {
+    fn import_dialog_uses_the_name_from_the_checked_file() {
         let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("x.sxcu");
         std::fs::write(&f, r#"{"Version":"13.7.0","Name":"My Host","DestinationType":"ImageUploader","RequestMethod":"POST","RequestURL":"https://e.example.com/up","Body":"MultipartFormData","FileFormName":"f","URL":"{json:u}"}"#).unwrap();
         let mut st = State::default();
-        st.begin_import(&f);
+        st.show_import(preview_import(&f));
         let d = st.import.unwrap();
         assert!(d.preview.importable());
         assert_eq!(d.name, "My-Host");

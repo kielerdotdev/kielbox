@@ -20,6 +20,8 @@ use std::{
     },
 };
 
+use platform::BackendKind;
+use toolkit_services::{OverlaySelector, ProductionOptions, ProductionServices, RegionSelector};
 use workflows::{
     history::History,
     ipc::{ItemSummary, RunSummary},
@@ -384,13 +386,14 @@ impl EngineRunner {
 impl JobRunner for EngineRunner {
     fn run(&self, job: &Job, ui: &dyn UiSink) -> RunOutput {
         let snap = self.rt.snapshot();
-        let upload_service = snap
-            .production()
-            .uploads
-            .refreshed(&snap.settings, &self.rt.paths().config_dir);
+        let upload_service = job.spec.workflow().uploads().then(|| {
+            snap.production().uploads.refreshed(&snap.settings, &self.rt.paths().config_dir)
+        });
         let mut svc = snap.services();
-        svc.uploaders = &upload_service;
-        svc.shortener = &upload_service;
+        if let Some(uploads) = &upload_service {
+            svc.uploaders = uploads;
+            svc.shortener = uploads;
+        }
         let sink = EngineSink {
             run_id: job.run_id,
             ui,

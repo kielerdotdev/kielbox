@@ -7,8 +7,8 @@
 //! * `Xvfb`, `sway`, `dbus-daemon`, `xdotool`, `xclip`, `ffprobe` are used where the test
 //!   needs them; when one is missing the test prints a SKIP line and returns, and CI installs
 //!   them.
-//! * Every spawned process is killed on drop, so a failing test leaves nothing behind.
-//! * The other binaries (`ssx`, `screenshot-overlay`) belong to other packages, so cargo does not
+//! * Spawned daemons are stopped on drop, including those started by the CLI.
+//! * The other binaries (`cli`, `screenshot-overlay`) belong to other packages, so cargo does not
 //!   hand out `CARGO_BIN_EXE_*` for them: they are found next to `screenshot-app` in the target
 //!   directory and built on demand (once per test binary).
 
@@ -21,7 +21,7 @@ pub mod x11;
 use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    sync::{Mutex, Once},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -78,7 +78,6 @@ pub fn app_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_screenshot-app"))
 }
 
-static BUILD: Once = Once::new();
 static BUILD_LOCK: Mutex<()> = Mutex::new(());
 
 /// Path of a binary of another package, built on demand.
@@ -90,9 +89,8 @@ pub fn sibling_bin(package: &str, name: &str) -> PathBuf {
     }
     let _guard = BUILD_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if !path.is_file() {
-        BUILD.call_once(|| {});
         let status = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
-            .args(["build", "-p", package, "--bin", name])
+            .args(["build", "--locked", "-p", package, "--bin", name])
             .status()
             .expect("run cargo build");
         assert!(status.success(), "cargo build -p {package} failed");
@@ -103,7 +101,7 @@ pub fn sibling_bin(package: &str, name: &str) -> PathBuf {
 
 /// The `ssx` CLI.
 pub fn ssx_bin() -> PathBuf {
-    sibling_bin("cli", "ssx")
+    sibling_bin("cli", "cli")
 }
 
 /// The overlay helper.
@@ -332,6 +330,28 @@ impl TestEnv {
     }
 }
 
+impl Drop for TestEnv {
+    fn drop(&mut self) {
+        // The CLI's daemon start command detaches its child. A failed assertion must still stop it.
+        let id = workflows::settings::Paths::rooted_at(&self.cfg).instance_id();
+        let location = self.ipc_location();
+        let socket = location.dir().join(format!("{id}.sock"));
+        if !socket.exists() {
+            return;
+        }
+        let Ok(client) = Client::at(&location, &id) else { return };
+        let client = client.with_config(ClientConfig {
+            connect_timeout: Duration::ZERO,
+            request_timeout: Duration::from_secs(2),
+            ..ClientConfig::default()
+        });
+        if let Ok(quit) = encode_line(&RequestEnvelope::new(1, Request::Quit)) {
+            let _ = client.request(quit.trim_end());
+            let _ = wait_until(Duration::from_secs(2), || (!socket.exists()).then_some(()));
+        }
+    }
+}
+
 /// A `.sxcu` that POSTs multipart to `url`/upload and reads `{"link": ...}`.
 fn x11_sxcu(url: &str) -> String {
     format!(
@@ -357,19 +377,21 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    /// Starts `screenshot-app` with `args` and waits until it answers a ping. `None` (with a printed
-    /// reason) if it did not come up.
+    /// Starts `screenshot-app` with `args` and waits until it answers a ping.
     #[track_caller]
     pub fn start(env: &TestEnv, args: &[&str]) -> Daemon {
         let mut c = env.command(&app_bin());
         c.args(args).stdout(Stdio::null()).stderr(Stdio::piped());
-        let mut child = c.spawn().expect("spawn screenshot-app");
+        let mut daemon = Daemon {
+            child: c.spawn().expect("spawn screenshot-app"),
+            env_dir: env.dir.path().to_path_buf(),
+        };
         let client = env.client();
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            if let Ok(Some(status)) = child.try_wait() {
+            if let Ok(Some(status)) = daemon.child.try_wait() {
                 let mut err = String::new();
-                if let Some(mut s) = child.stderr.take() {
+                if let Some(mut s) = daemon.child.stderr.take() {
                     use std::io::Read;
                     let _ = s.read_to_string(&mut err);
                 }
@@ -383,7 +405,7 @@ impl Daemon {
             ) && let Ok(ResponseEnvelope { response: Response::Pong { .. }, .. }) =
                 decode_line::<ResponseEnvelope>(&reply)
             {
-                return Daemon { child, env_dir: env.dir.path().to_path_buf() };
+                return daemon;
             }
             assert!(Instant::now() < deadline, "screenshot-app never answered\n{}", env.daemon_log());
             std::thread::sleep(Duration::from_millis(25));

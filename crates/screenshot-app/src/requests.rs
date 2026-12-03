@@ -28,18 +28,14 @@ pub fn pick_mode(m: RegionMode) -> PickMode {
     PickMode::from(m)
 }
 
-/// The default workflow ids per capture kind and their input kinds.
-fn capture_default(kind: CaptureKind) -> (&'static str, InputKind, &'static str) {
+/// Default workflow ids and labels for each capture target.
+fn capture_default(kind: CaptureKind) -> (&'static str, &'static str) {
     match kind {
-        CaptureKind::Region => ("capture-region", InputKind::CaptureRegion, "Capture region"),
-        CaptureKind::Fullscreen => {
-            ("capture-fullscreen", InputKind::CaptureFullscreen, "Capture screen")
-        }
-        CaptureKind::Monitor => ("capture-monitor", InputKind::CaptureMonitor, "Capture monitor"),
-        CaptureKind::Window => ("capture-window", InputKind::CaptureWindow, "Capture window"),
-        CaptureKind::LastRegion => {
-            ("capture-last-region", InputKind::CaptureLastRegion, "Repeat last region")
-        }
+        CaptureKind::Region => ("capture-region", "Capture region"),
+        CaptureKind::Fullscreen => ("capture-fullscreen", "Capture screen"),
+        CaptureKind::Monitor => ("capture-monitor", "Capture monitor"),
+        CaptureKind::Window => ("capture-window", "Capture window"),
+        CaptureKind::LastRegion => ("capture-last-region", "Repeat last region"),
     }
 }
 
@@ -91,7 +87,8 @@ pub fn workflow_for_capture(
             )))
         };
     }
-    let (id, input, label) = capture_default(kind);
+    let (id, label) = capture_default(kind);
+    let input = InputKind::from(kind);
     Ok(settings
         .workflow_by_id(id)
         .or_else(|| settings.workflows.iter().find(|w| w.input == input))

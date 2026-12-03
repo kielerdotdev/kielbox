@@ -30,14 +30,19 @@ use std::{
 };
 
 use image_types::Frame;
+use serde::{Deserialize, Serialize};
 
 use super::{CancelToken, FileStamp, ServiceError};
-use crate::{history::History, settings::DestinationType, settings::HdrConfig};
+use crate::{
+    history::History,
+    settings::{DestinationType, HdrConfig, InputKind},
+};
 
 // ---- capture -------------------------------------------------------------------------
 
 /// What to capture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CaptureTarget {
     /// Interactive region selection.
     Region,
@@ -49,6 +54,18 @@ pub enum CaptureTarget {
     Window,
     /// The previously selected region, without an overlay.
     LastRegion,
+}
+
+impl From<CaptureTarget> for InputKind {
+    fn from(target: CaptureTarget) -> Self {
+        match target {
+            CaptureTarget::Region => Self::CaptureRegion,
+            CaptureTarget::Fullscreen => Self::CaptureFullscreen,
+            CaptureTarget::Monitor => Self::CaptureMonitor,
+            CaptureTarget::Window => Self::CaptureWindow,
+            CaptureTarget::LastRegion => Self::CaptureLastRegion,
+        }
+    }
 }
 
 /// A capture request. The configured capture delay has **already elapsed** when this is

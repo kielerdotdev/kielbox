@@ -413,7 +413,7 @@ fn dialogs(ctx: &egui::Context, st: &mut State, cx: &mut Cx<'_>) {
                 egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(18));
             let m = egui::Modal::new(egui::Id::new("hk-apply")).frame(frame).show(ctx, |ui| {
                 input_style(ui);
-                ui.set_width(480.0);
+                ui.set_width((ui.ctx().content_rect().width() - 48.0).clamp(240.0, 480.0));
                 ui.label(
                     RichText::new(format!("Apply the bindings for {target}?")).heading().strong(),
                 );

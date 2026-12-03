@@ -133,7 +133,11 @@ impl SxcuUploader {
         env: &Env<'_>,
         ctx: &UploadContext,
     ) -> Result<String, UploadError> {
-        if let Some(secret) = value.strip_prefix("keyring:") {
+        if let Some(secret) = value.strip_prefix(super::KEYRING_TEMPLATE_PREFIX) {
+            let template = ctx.require_secret(secret)?;
+            render_with_names(&template, names, env)
+                .map_err(|_| UploadError::config(format!("{field}: stored request template is invalid")))
+        } else if let Some(secret) = value.strip_prefix("keyring:") {
             ctx.require_secret(secret)
         } else {
             render_with_names(value, names, env).map_err(|error| config_err(field, &error))
@@ -438,6 +442,28 @@ impl UrlShortener for SxcuUploader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_request_templates_expand_without_exposing_parse_details() {
+        let ctx = UploadContext::new(crate::build_http_client().unwrap());
+        ctx.secrets.set("token", "fixture-{input}").unwrap();
+        let names = NameParser::text();
+        let env = Env {
+            file_name: "file.png",
+            input: "input",
+            response: None,
+            url_encode: false,
+            interaction: &NonInteractive,
+        };
+        let value = |value| SxcuUploader::request_value("Headers.Authorization", value, &names, &env, &ctx);
+        assert_eq!(value("keyring:token").unwrap(), "fixture-{input}");
+        assert_eq!(value("keyring-template:token").unwrap(), "fixture-input");
+
+        ctx.secrets.set("token", "{unknown-fixture}").unwrap();
+        let error = value("keyring-template:token").unwrap_err().to_string();
+        assert!(error.contains("Headers.Authorization"));
+        assert!(!error.contains("unknown-fixture"));
+    }
 
     #[test]
     fn escaping_helpers() {

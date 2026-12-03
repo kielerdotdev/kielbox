@@ -34,28 +34,14 @@ use std::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::workflow::Outcome;
+/// What to capture for [`Request::Capture`]. Uses the workflow engine's capture target.
+pub use crate::workflow::CaptureTarget as CaptureKind;
 
 /// Version of this protocol.
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Longest accepted line, in bytes (1 MiB: room for thousands of paths).
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
-
-/// What to capture for [`Request::Capture`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CaptureKind {
-    /// Interactive region.
-    Region,
-    /// Whole desktop.
-    Fullscreen,
-    /// Monitor under the cursor.
-    Monitor,
-    /// Active window.
-    Window,
-    /// Previous region.
-    LastRegion,
-}
 
 /// How the region overlay selects (for [`Request::Capture`] with [`CaptureKind::Region`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

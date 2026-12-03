@@ -11,7 +11,7 @@ use image_types::Frame;
 
 use crate::{
     app::{App, Session},
-    cli::{EditArgs, KindArg, PostFileArgs, PostVideoArgs, UploadArgs},
+    cli::{EditArgs, PostFileArgs, PostVideoArgs, UploadArgs},
     commands::capture::{FinishOpts, finish_image},
     error::{CliError, CliResult},
     flows::{Wanted, adhoc_workflow, apply_destination_flags},
@@ -103,17 +103,13 @@ pub fn post_video(app: &App, args: PostVideoArgs) -> CliResult<()> {
     // Uses `post_file` rather than the engine's recording input: that input treats the file
     // as one ssx just recorded, and such files are eligible for `delete_local_file`. A video
     // the user picked must never be deleted.
-    if let Some(path) = args
-        .paths
-        .iter()
-        .find(|p| !workflows::workflow::is_video_path(p))
-    {
-        return Err(
-            CliError::usage(format!("{} is not a supported video file", path.display()))
-                .hint("Use post-file for other media and folders"),
-        );
+    if let Some(path) = args.paths.iter().find(|p| p.is_dir() || !workflows::workflow::is_video_path(p)) {
+        return Err(CliError::usage(format!("{} is not a supported video file", path.display()))
+            .hint("Use post-file for other media and folders"));
     }
-    apply_destination_flags(&mut wf, &settings, args.to.as_deref(), Some(KindArg::Video))?;
+    // With no explicit destination, the engine applies configured video extension overrides
+    // and falls back to the default video or file destination.
+    apply_destination_flags(&mut wf, &settings, args.to.as_deref(), None)?;
     let session = Session::new(app, settings)?;
     run_files(app, &session, &wf, args.paths, &[], args.json)
 }

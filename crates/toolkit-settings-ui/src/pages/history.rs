@@ -14,6 +14,10 @@ use std::{
 };
 
 use egui::{Color32, ColorImage, RichText, TextureHandle, TextureOptions, Ui, vec2};
+use image_editor_ui::{
+    icons::{self, Icon, IconColors},
+    ui::{theme, widgets::input_style},
+};
 use workflows::{
     history::{Entry, EntryKind, History, UploadInfo, now_ms},
     settings::DestinationType,
@@ -1025,7 +1029,7 @@ fn confirm_dialog(ctx: &egui::Context, st: &mut State, cx: &mut Cx<'_>) {
     let entry = if let Confirm::Delete(id) = &c { st.entry(*id).cloned() } else { None };
     let m = egui::Modal::new(egui::Id::new("history-confirm")).frame(frame).show(ctx, |ui| {
         input_style(ui);
-        ui.set_width(440.0);
+        ui.set_width((ui.ctx().content_rect().width() - 48.0).clamp(240.0, 440.0));
         match &c {
             Confirm::Delete(_) => {
                 ui.label(RichText::new("Delete this history entry?").heading().strong());
@@ -1244,7 +1248,7 @@ fn reupload_dialog(ctx: &egui::Context, st: &mut State, cx: &mut Cx<'_>) {
     let registry = cx.registry.clone();
     let m = egui::Modal::new(egui::Id::new("history-reupload")).frame(frame).show(ctx, |ui| {
         input_style(ui);
-        ui.set_width(460.0);
+        ui.set_width((ui.ctx().content_rect().width() - 48.0).clamp(240.0, 460.0));
         ui.label(RichText::new("Upload again").heading().strong());
         ui.add_space(6.0);
         ui.label(entry_title(&e));
@@ -1274,7 +1278,7 @@ fn reupload_dialog(ctx: &egui::Context, st: &mut State, cx: &mut Cx<'_>) {
                 }
                 None => egui::ProgressBar::new(0.0).animate(true).text("uploading..."),
             };
-            ui.add(bar.desired_width(400.0));
+            ui.add(bar.desired_width(ui.available_width().min(400.0)));
         }
         if let Some(err) = &r.error {
             ui.add_space(6.0);

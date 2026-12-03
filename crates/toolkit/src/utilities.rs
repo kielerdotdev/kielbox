@@ -939,6 +939,16 @@ mod tests {
         seen.sort();
         assert_eq!(seen, (0..35).collect::<Vec<_>>());
     }
+
+    #[test]
+    fn cancelled_utility_save_does_not_publish() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("output.txt");
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        assert!(save_new_cancellable(&path, b"generated output", &cancel).is_err());
+        assert!(!path.exists());
+    }
     #[test]
     fn index_escapes_names_and_obeys_depth_and_cancel() {
         let d = tempfile::tempdir().unwrap();

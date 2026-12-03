@@ -5,8 +5,7 @@ use std::path::{Path, PathBuf};
 use image_types::Frame;
 
 use super::{
-    Delivery, FileStamp, Outcome, RecordedVideo, SkipReason, StepReport, TemporaryArchive,
-    UploadOutcome,
+    FileStamp, Outcome, RecordedVideo, SkipReason, StepReport, TemporaryArchive, UploadOutcome,
     report::{Importance, ItemReport, StepStatus},
 };
 use crate::{history::EntryKind, settings::DestinationType};
@@ -14,7 +13,8 @@ use crate::{history::EntryKind, settings::DestinationType};
 /// Extensions treated as images.
 pub(super) const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif"];
 /// Extensions treated as video (routed to the video destination).
-pub(super) const VIDEO_EXTS: &[&str] = &["mp4", "mkv", "webm", "mov", "avi", "m4v"];
+pub(super) const VIDEO_EXTS: &[&str] =
+    &["mp4", "mkv", "webm", "mov", "avi", "wmv", "flv", "m4v", "ogv", "mpg", "mpeg"];
 
 pub(super) fn extension_of(path: &Path) -> Option<String> {
     path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -46,6 +46,10 @@ pub(super) fn mime_for(ext: Option<&str>) -> &'static str {
         "mkv" => "video/x-matroska",
         "mov" => "video/quicktime",
         "avi" => "video/x-msvideo",
+        "wmv" => "video/x-ms-wmv",
+        "flv" => "video/x-flv",
+        "ogv" => "video/ogg",
+        "mpg" | "mpeg" => "video/mpeg",
         "txt" => "text/plain",
         "zip" => "application/zip",
         "pdf" => "application/pdf",
@@ -76,6 +80,12 @@ pub(super) struct Encoded {
 }
 
 #[derive(Debug)]
+pub(super) struct DeletionReceipt {
+    pub source: FileStamp,
+    pub local_copy: Option<(PathBuf, FileStamp)>,
+}
+
+#[derive(Debug)]
 pub(super) struct Item {
     pub index: usize,
     pub origin: Origin,
@@ -99,7 +109,7 @@ pub(super) struct Item {
     pub upload: Option<UploadOutcome>,
     pub uploader: Option<String>,
     pub confirmed: bool,
-    pub delivery: Option<(Delivery, FileStamp)>,
+    pub delivery: Option<DeletionReceipt>,
     /// The URL later steps operate on (the short URL after `shorten_url`).
     pub url: Option<String>,
     pub short_url: Option<String>,

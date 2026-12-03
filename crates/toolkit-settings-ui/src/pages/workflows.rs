@@ -94,6 +94,21 @@ pub fn ui(ui: &mut Ui, st: &mut State, cx: &mut Cx<'_>) {
     let ctx = ui.ctx().clone();
     ui_kit::page_scroll(ui, "workflows", |ui| {
         let total = ui.available_width();
+        let draw_detail = |ui: &mut Ui, st: &mut State, cx: &mut Cx<'_>| {
+            if cx.settings.workflows.is_empty() {
+                ui_kit::card(ui, None, |ui| {
+                    ui.label("There are no workflows. Create one with New workflow, or reset to the defaults.");
+                });
+            } else {
+                detail_panel(ui, st, cx);
+            }
+        };
+        if total < 614.0 {
+            list_panel(ui, st, cx);
+            ui.add_space(12.0);
+            draw_detail(ui, st, cx);
+            return;
+        }
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 14.0;
             ui.vertical(|ui| {
@@ -101,14 +116,8 @@ pub fn ui(ui: &mut Ui, st: &mut State, cx: &mut Cx<'_>) {
                 list_panel(ui, st, cx);
             });
             ui.vertical(|ui| {
-                ui.set_width((total - 314.0).max(300.0));
-                if cx.settings.workflows.is_empty() {
-                    ui_kit::card(ui, None, |ui| {
-                        ui.label("There are no workflows. Create one with New workflow, or reset to the defaults.");
-                    });
-                } else {
-                    detail_panel(ui, st, cx);
-                }
+                ui.set_width(total - 314.0);
+                draw_detail(ui, st, cx);
             });
         });
     });

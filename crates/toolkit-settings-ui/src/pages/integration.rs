@@ -154,7 +154,8 @@ pub fn ui(ui: &mut Ui, st: &mut State, cx: &mut Cx<'_>) {
         st.doctor = Some(Err(error.to_string()));
     }
     if let Some(error) = st.shell_slot.take_failure() {
-        cx.toasts.error(cx.time(ui.ctx()), error.to_string());
+        let now = cx.time(ui.ctx());
+        cx.toasts.error(now, error.to_string());
     }
     if !st.states_loaded && !st.shell_slot.running() {
         let shell = cx.host.shell.clone();

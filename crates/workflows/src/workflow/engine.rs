@@ -388,34 +388,33 @@ impl Engine {
                 vec![item]
             }
             Input::Record { stop } => self.record(run, &stop, run_steps).into_iter().collect(),
-            Input::Auto => match run.wf.input {
-                InputKind::CaptureRegion
-                | InputKind::CaptureFullscreen
-                | InputKind::CaptureMonitor
-                | InputKind::CaptureWindow
-                | InputKind::CaptureLastRegion => {
-                    self.capture(run, run_steps).into_iter().collect()
+            Input::Auto => {
+                if let Some(target) = run.wf.input.capture_target() {
+                    return self.capture(run, target, run_steps).into_iter().collect();
                 }
-                InputKind::Clipboard => Self::read_clipboard_input(run, run_steps),
-                InputKind::RecordScreen | InputKind::RecordGif => {
-                    Self::invalid_input(
-                        run,
-                        run_steps,
-                        StepKind::Record,
-                        "this is a recording workflow; start it with post_video (Input::Record) so it can be stopped",
-                    );
-                    Vec::new()
+                match run.wf.input {
+                    InputKind::Clipboard => Self::read_clipboard_input(run, run_steps),
+                    InputKind::RecordScreen | InputKind::RecordGif => {
+                        Self::invalid_input(
+                            run,
+                            run_steps,
+                            StepKind::Record,
+                            "this is a recording workflow; start it with post_video (Input::Record) so it can be stopped",
+                        );
+                        Vec::new()
+                    }
+                    InputKind::Files => {
+                        Self::invalid_input(
+                            run,
+                            run_steps,
+                            StepKind::LoadFile,
+                            "this workflow takes files; start it with post_file and a list of paths",
+                        );
+                        Vec::new()
+                    }
+                    _ => unreachable!("still capture inputs are handled above"),
                 }
-                InputKind::Files => {
-                    Self::invalid_input(
-                        run,
-                        run_steps,
-                        StepKind::LoadFile,
-                        "this workflow takes files; start it with post_file and a list of paths",
-                    );
-                    Vec::new()
-                }
-            },
+            }
         }
     }
 
@@ -431,14 +430,12 @@ impl Engine {
         item
     }
 
-    fn capture(&self, run: &Run<'_>, run_steps: &mut Vec<StepReport>) -> Option<Item> {
-        let target = match run.wf.input {
-            InputKind::CaptureFullscreen => CaptureTarget::Fullscreen,
-            InputKind::CaptureMonitor => CaptureTarget::Monitor,
-            InputKind::CaptureWindow => CaptureTarget::Window,
-            InputKind::CaptureLastRegion => CaptureTarget::LastRegion,
-            _ => CaptureTarget::Region,
-        };
+    fn capture(
+        &self,
+        run: &Run<'_>,
+        target: CaptureTarget,
+        run_steps: &mut Vec<StepReport>,
+    ) -> Option<Item> {
         let cap = &self.settings.capture;
         let delay = Duration::from_millis(u64::from(cap.delay_ms));
         let req = CaptureRequest {

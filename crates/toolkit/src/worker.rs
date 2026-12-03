@@ -587,13 +587,7 @@ impl State {
                 upload,
                 ..
             } => {
-                let input = match target {
-                    CaptureTarget::Region => InputKind::CaptureRegion,
-                    CaptureTarget::Fullscreen => InputKind::CaptureFullscreen,
-                    CaptureTarget::Monitor => InputKind::CaptureMonitor,
-                    CaptureTarget::Window => InputKind::CaptureWindow,
-                    CaptureTarget::LastRegion => InputKind::CaptureLastRegion,
-                };
+                let input = InputKind::from(target);
                 let mut after_capture = vec![];
                 if edit {
                     after_capture.push(AfterCapture::OpenEditor);
@@ -664,25 +658,25 @@ impl State {
             }
             _ => unreachable!("configuration and image actions return before workflow dispatch"),
         };
-        if workflow.input.is_still_capture() {
-            return self.capture_workflow(workflow, screenshot_options, cancel);
+        if let Some(target) = workflow.input.capture_target() {
+            return self.capture_workflow(workflow, target, screenshot_options, cancel);
         }
         Ok(Some(self.execute(&workflow, input, cancel)))
     }
     fn capture_workflow(
         &self,
         workflow: Workflow,
+        target: CaptureTarget,
         mut options: Option<ScreenshotOptions>,
         cancel: &CancelToken,
     ) -> Result<Option<RunReport>> {
         use core::workflow::{CaptureRequest, Captured, Capturer};
-        let region = workflow.input == InputKind::CaptureRegion
+        let region = target == CaptureTarget::Region
             && options.as_ref().is_none_or(|o| o.explicit.is_none() && o.captured.is_none());
-        let target = match workflow.input {
-            InputKind::CaptureRegion | InputKind::CaptureFullscreen => CaptureTarget::Fullscreen,
-            InputKind::CaptureMonitor => CaptureTarget::Monitor,
-            InputKind::CaptureWindow => CaptureTarget::Window,
-            _ => CaptureTarget::LastRegion,
+        // The helper crops a frozen full-screen frame in its own region overlay.
+        let capture_target = match target {
+            CaptureTarget::Region => CaptureTarget::Fullscreen,
+            _ => target,
         };
         // The compact picker has just minimized. Let the compositor remove it
         // even when the user's configured workflow delay is zero.
@@ -709,7 +703,7 @@ impl State {
             self.production().capturer.capture(
                 &CaptureRequest {
                     region_mode: None,
-                    target,
+                    target: capture_target,
                     include_cursor: cursor,
                     hdr: self.settings.capture.hdr,
                 },

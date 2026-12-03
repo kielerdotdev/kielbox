@@ -18,3 +18,6 @@ pub use model::{
     ValidationReport,
 };
 pub use template::{Interaction, NonInteractive, Template, TemplateError, TemplateResponse};
+
+/// A request value whose original ShareX template is stored in the credential store.
+pub const KEYRING_TEMPLATE_PREFIX: &str = "keyring-template:";
