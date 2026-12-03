@@ -1597,6 +1597,17 @@ pub fn disk_view(s: &AppState) -> El {
                     .w(80.0)
                     .align(rune::Align::End),
             );
+        let line = if directory {
+            line.hover(theme::white(0.05)).on_press(move |s: &mut AppState| {
+                s.disk.root = id;
+                s.disk.page = 0;
+            })
+        } else {
+            line
+        };
+        largest = largest.child(line).children(
+            d.drives.is_none().then(|| path_actions(format!("disk-entry-{id}"), tree.path(id))),
+        );
     }
     let mut details = col().w_full().gap(6.0)
         .child(theme::small(format!("{} · {:.1}s · {} files · {} folders · {} skipped · {} errors", tree.method.label(), tree.elapsed.as_secs_f64(), node.files, node.directories, node.skipped, node.errors)))
@@ -1730,8 +1741,15 @@ pub(crate) fn screenshot_with_window(
                     } else {
                         source.capture_desktop(&Default::default())
                     }
-                } else {
-                    source.capture_desktop(&Default::default())
+                })
+                .map_err(|error| error.to_string())?;
+            if matches!(target, CaptureTarget::Region | CaptureTarget::LastRegion) {
+                let monitors = capturer.monitors().unwrap_or_default();
+                if let Some(overlay) = overlay
+                    && crate::rune_shot::supports_inline_capture(&frame, &monitors)
+                {
+                    crate::rune_shot::begin(&overlay, frame, folder, monitors, consent);
+                    return Ok(ScreenshotResult::OverlayOpened);
                 }
                 return match select_frozen_region(frame, monitors)? {
                     Some(frame) => Ok(ScreenshotResult::Region(frame, folder, consent)),

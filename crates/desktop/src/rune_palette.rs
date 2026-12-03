@@ -1,4 +1,6 @@
 //! Ctrl K: one search across pages, capture actions, tools and clips.
+#[cfg(windows)]
+use crate::rune_capture::NativeMode;
 use crate::{
     recordings,
     rune_theme::{self as theme, c, icons},
@@ -64,18 +66,14 @@ fn items(s: &State) -> Vec<Item> {
         Item {
             group: "Actions",
             icon: &icons::POWER,
-            title: if capture_active(s) {
-                "Stop capture".into()
-            } else {
-                "Turn on instant replay".into()
-            },
+            title: replay_command_title(s).into(),
             hint: crate::rune_ui::keys(&keys[0]),
             target: Target::ToggleReplay,
         },
         Item {
             group: "Actions",
             icon: &icons::CAPTURE,
-            title: "Start or stop recording".into(),
+            title: recording_command_title(s).into(),
             hint: crate::rune_ui::keys(&keys[2]),
             target: Target::ToggleRecord,
         },
@@ -108,6 +106,13 @@ fn items(s: &State) -> Vec<Item> {
             target: Target::OpenFile,
         },
     ];
+    #[cfg(windows)]
+    all.retain(|item| match &item.target {
+        Target::SaveReplay => s.capture.can_save_replay(),
+        Target::ToggleReplay => s.capture.can_toggle_mode(NativeMode::Replay),
+        Target::ToggleRecord => s.capture.can_toggle_mode(NativeMode::Recording),
+        _ => true,
+    });
     for (page, i, title) in [
         (Page::Library, &icons::LIBRARY, "Library"),
         (Page::Capture, &icons::CAPTURE, "Capture"),
@@ -170,13 +175,19 @@ fn items(s: &State) -> Vec<Item> {
         .collect()
 }
 
-#[cfg(windows)]
-fn capture_active(s: &State) -> bool {
-    s.capture.active
+fn replay_command_title(_s: &State) -> &'static str {
+    #[cfg(windows)]
+    if _s.capture.is_active_mode(NativeMode::Replay) {
+        return "Turn off instant replay";
+    }
+    "Turn on instant replay"
 }
-#[cfg(not(windows))]
-fn capture_active(_: &State) -> bool {
-    false
+fn recording_command_title(_s: &State) -> &'static str {
+    #[cfg(windows)]
+    if _s.capture.is_active_mode(NativeMode::Recording) {
+        return "Stop recording";
+    }
+    "Start recording"
 }
 
 fn run(s: &mut State, tx: &mut Tx, target: Target) {
@@ -216,7 +227,7 @@ fn run(s: &mut State, tx: &mut Tx, target: Target) {
 
 fn activate(s: &mut State, tx: &mut Tx) {
     let list = items(s);
-    let selected = s.palette.as_ref().map_or(0, |p| p.selected);
+    let selected = s.palette.as_ref().map_or(0, |p| p.selected.min(list.len().saturating_sub(1)));
     if let Some(item) = list.into_iter().nth(selected) {
         run(s, tx, item.target);
     }
@@ -246,6 +257,7 @@ pub fn key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 pub fn view(s: &State) -> Option<El> {
     let p = s.palette.as_ref()?;
     let list = items(s);
+    let empty = list.is_empty();
     let selected = p.selected.min(list.len().saturating_sub(1));
     let query = theme::input(
         "palette-query",
@@ -328,7 +340,7 @@ pub fn view(s: &State) -> Option<El> {
         }
         results = results.child(line);
     }
-    if selected == 0 && results_empty(s) {
+    if empty {
         results = results.child(theme::small("Nothing matches.").px(10.0).py(8.0));
     }
     let panel = theme::floating(
@@ -363,8 +375,4 @@ pub fn view(s: &State) -> Option<El> {
                     .child(panel.on_press(|_: &mut State| {})),
             ),
     )
-}
-
-fn results_empty(s: &State) -> bool {
-    items(s).is_empty()
 }

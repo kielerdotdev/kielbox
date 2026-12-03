@@ -374,6 +374,28 @@ mod tests {
         assert!(thumbs.map.is_empty());
         assert!(queue.0.lock().unwrap().paths.is_empty());
     }
+
+    #[test]
+    fn invalidation_rejects_an_older_decode_for_the_same_path() {
+        let queue = Arc::new((
+            Mutex::new(Queue { paths: VecDeque::new(), stop: false }),
+            Condvar::new(),
+        ));
+        let (sender, results) = mpsc::channel();
+        let mut thumbs = Thumbs::default();
+        thumbs.queue = Some(queue);
+        thumbs.results = Some(results);
+        let wake: rune::Waker = Arc::new(|| {});
+        let path = PathBuf::from("capture.mp4");
+        thumbs.sync(std::slice::from_ref(&path), &wake);
+        let generation = thumbs.map[&path].generation;
+        thumbs.invalidate(|_| true);
+        thumbs.sync(std::slice::from_ref(&path), &wake);
+
+        sender.send(Done { path: path.clone(), generation, duration: Some(12.0), ok: true }).unwrap();
+        assert!(!thumbs.poll());
+        assert!(thumbs.get(&path).is_none());
+    }
 }
 
 use telemetry::ThreadBuilderExt as _;

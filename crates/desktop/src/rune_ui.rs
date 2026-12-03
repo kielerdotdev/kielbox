@@ -1,4 +1,6 @@
 //! Application state and Rune views. Media and filesystem jobs run on workers.
+#[cfg(windows)]
+use crate::rune_capture::NativeMode;
 use crate::rune_theme::{self as theme, Btn, icons};
 use crate::{
     library_scan::{LibraryScanner, ScanRequest},
@@ -7,6 +9,7 @@ use crate::{
     setup_diagnostics as diagnostics,
 };
 use rune::{AppHandle, Color, Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
+use toolkit::core::workflow::CancelToken;
 use std::{
     cell::{Ref, RefCell},
     collections::BTreeMap,
@@ -161,8 +164,7 @@ pub struct State {
     pub page: Page,
     /// The rail section the first title-bar tab returns to.
     pub section: Page,
-    /// Library filter: All, Replays, Recordings, Screenshots, Favorites.
-    pub filter: usize,
+    filter: LibraryFilter,
     pub library_page: usize,
     library_results: RefCell<Option<LibraryResults>>,
     pub trash_open: bool,
@@ -260,7 +262,7 @@ impl State {
         Self {
             page: Page::Library,
             section: Page::Library,
-            filter: 0,
+            filter: LibraryFilter::All,
             library_page: 0,
             library_results: RefCell::new(None),
             trash_open: false,
@@ -355,6 +357,7 @@ impl State {
             }
         }
         if let Some(scanner) = &mut self.scanner {
+            self.library_scan_error = None;
             scanner.request(ScanRequest {
                 root: self.preferences.folder.clone(),
                 toolkit_files: vec![],
@@ -701,13 +704,9 @@ impl State {
         true
     }
     pub fn browse(&mut self, tx: &mut Tx) {
+        let extensions = [recordings::IMAGE_EXTENSIONS, recordings::VIDEO_EXTENSIONS].concat();
         tx.open_file(
-            rune::FileDialogOptions::default().filter(
-                "Media",
-                &[
-                    "mkv", "mp4", "webm", "mov", "ivf", "png", "jpg", "webp", "bmp",
-                ],
-            ),
+            rune::FileDialogOptions::default().filter("Media and image projects", &extensions),
             |s: &mut State, result, _| match result {
                 Ok(Some(path)) => {
                     if s.preferences.imported_files.len() < crate::preferences::MAX_IMPORTED_FILES
@@ -1098,12 +1097,13 @@ fn window_picker(s: &State) -> El {
             .gap(8.0)
             .child(
                 Btn::new("refresh-screenshot-windows", "Refresh windows")
+                    .disabled(s.window_picker.is_none())
                     .on(|s, _| crate::rune_tools::choose_screenshot_window(s))
                     .build(),
             )
             .child(
                 Btn::new("close-screenshot-windows", "Cancel")
-                    .on(|s, _| close(s))
+                    .on(move |s, _| close(s))
                     .build(),
             ),
     );
@@ -1197,7 +1197,7 @@ fn region_delivery(s: &State) -> El {
                 Btn::new("region-delivery-cancel", "Cancel")
                     .ghost()
                     .disabled(busy)
-                    .on(|s, _| close(s))
+                    .on(move |s, _| close(s))
                     .build(),
             ),
     );
@@ -1658,27 +1658,33 @@ pub fn scroll(e: El) -> El {
     .min_h(0.0)
 }
 
-const FILTERS: [&str; 5] = ["All", "Replays", "Recordings", "Screenshots", "Favorites"];
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LibraryFilter {
+    All,
+    Kind(recordings::CaptureKind),
+    Favorites,
+}
+
+const FILTERS: [(LibraryFilter, &str); 5] = [
+    (LibraryFilter::All, "All"),
+    (LibraryFilter::Kind(recordings::CaptureKind::Replay), "Replays"),
+    (LibraryFilter::Kind(recordings::CaptureKind::Recording), "Recordings"),
+    (LibraryFilter::Kind(recordings::CaptureKind::Screenshot), "Screenshots"),
+    (LibraryFilter::Favorites, "Favorites"),
+];
+
 fn shown(s: &State, path: &std::path::Path) -> bool {
-    let name = path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_lowercase();
-    let image = recordings::is_image(path);
     match s.filter {
-        1 => !image && name.starts_with("replay"),
-        2 => !image && !name.starts_with("replay"),
-        3 => image,
-        4 => s.preferences.favorites.contains(path),
-        _ => true,
+        LibraryFilter::Kind(kind) => recordings::capture_kind(path) == Some(kind),
+        LibraryFilter::Favorites => s.preferences.favorites.contains(path),
+        LibraryFilter::All => true,
     }
 }
 
 const LIBRARY_PAGE_SIZE: usize = 100;
 struct LibraryResults {
     query: String,
-    filter: usize,
+    filter: LibraryFilter,
     indices: Vec<usize>,
 }
 
@@ -1733,11 +1739,13 @@ fn library(s: &State) -> El {
         .child(theme::h1("Library"))
         .child(theme::chips(
             "library-filter",
-            &FILTERS,
-            s.filter,
+            &FILTERS.map(|(_, label)| label),
+            FILTERS.iter().position(|(filter, _)| *filter == s.filter).unwrap_or_default(),
             |s, i| {
-                s.filter = i;
-                s.library_page = 0;
+                if let Some((filter, _)) = FILTERS.get(i) {
+                    s.filter = *filter;
+                    s.library_page = 0;
+                }
             },
         ))
         .child(theme::spacer())
@@ -1746,12 +1754,10 @@ fn library(s: &State) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(
-                    theme::field_lead(
+                    theme::field_shell(
                         Some(theme::glyph(&icons::SEARCH, 14.0, theme::c(theme::T3))),
-                        "library-search",
-                        "Search clips",
-                        &s.search,
-                        |s| &mut s.search,
+                        theme::input("library-search", "Search clips", &s.search, |s| &mut s.search)
+                            .on_input_change(|s: &mut State, _| s.library_page = 0),
                     )
                     .w(220.0),
                 )
@@ -1839,24 +1845,17 @@ fn library(s: &State) -> El {
         }
         body = body.child(grid);
     }
-    if pending {
-        body = body.child(
-            theme::small(if s.files.is_empty() {
-                "Scanning your capture folder…"
-            } else {
-                "Refreshing Library… Showing the previous results."
-            })
-            .role("status"),
-        );
-    }
-    if let Some(error) = &s.library_scan_error {
-        body = body.child(theme::small(error.clone()).wrap().role("alert"));
-    }
     if count == 0 && !pending && s.library_scan_error.is_none() {
         body = body.child(empty_library(s));
     }
     page()
         .child(header)
+        .children(pending.then(|| theme::small(if s.files.is_empty() {
+            "Scanning your capture folder…"
+        } else {
+            "Refreshing Library… Showing the previous results."
+        }).wrap().role("status")))
+        .children(s.library_scan_error.as_ref().map(|error| theme::small(error.clone()).wrap().role("alert")))
         .child(
             row()
                 .gap(12.0)

@@ -75,17 +75,7 @@ struct Locations {
 pub fn initialize(managed: bool, args: &[String]) -> Result<State, String> {
     let launch_directory = std::env::current_dir()
         .map_err(|error| format!("Could not resolve the launch folder: {error}"))?;
-    let state_directory = if managed {
-        let local = std::env::var_os("LOCALAPPDATA")
-            .ok_or_else(|| "Windows did not provide LOCALAPPDATA; Kielbox cannot resolve its installed data folder.".to_owned())?;
-        let local = PathBuf::from(local);
-        if !local.is_absolute() {
-            return Err("LOCALAPPDATA must name an absolute folder.".into());
-        }
-        Some(local.join("KielboxData"))
-    } else {
-        None
-    };
+    let state_directory = managed.then(installed_state_directory).transpose()?;
     let installation_directory = if managed {
         let executable = std::env::current_exe()
             .map_err(|error| format!("Could not resolve the installed executable: {error}"))?;
@@ -116,6 +106,21 @@ pub fn initialize(managed: bool, args: &[String]) -> Result<State, String> {
     })?;
     let _ = CURRENT.set(state.clone());
     Ok(state)
+}
+
+fn installed_state_directory() -> Result<PathBuf, String> {
+    let local = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .ok_or_else(|| "Windows did not provide LOCALAPPDATA; Kielbox cannot resolve its installed data folder.".to_owned())?;
+    if !local.is_absolute() {
+        return Err("LOCALAPPDATA must name an absolute folder.".into());
+    }
+    Ok(local.join("KielboxData"))
+}
+
+pub(crate) fn can_choose_workspace(managed: bool) -> bool {
+    !managed || installed_state_directory()
+        .is_ok_and(|directory| read_bootstrap(&directory.join(BOOTSTRAP_FILE)).is_ok())
 }
 
 fn requested_directory(args: &[String]) -> Result<Option<PathBuf>, String> {

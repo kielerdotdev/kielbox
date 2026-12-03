@@ -40,37 +40,45 @@ fn open_folder_with(
         .map_err(|error| format!("Could not locate capture folder: {error}"))?;
     launch(&path).map_err(|error| format!("Could not open capture folder: {error}"))
 }
-pub fn is_image(path: &Path) -> bool {
-    path.extension().is_some_and(|e| {
-        matches!(
-            e.to_string_lossy().to_ascii_lowercase().as_str(),
-            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "ssxe"
-        )
+pub(crate) const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif", "ssxe"];
+pub(crate) const VIDEO_EXTENSIONS: &[&str] = &[
+    "mp4", "mkv", "webm", "ivf", "mov", "m4v", "avi", "wmv", "mpeg", "mpg", "m2ts", "mts", "ts",
+    "ogv", "flv",
+];
+
+fn extension_matches(path: &Path, choices: &[&str]) -> bool {
+    path.extension().is_some_and(|extension| {
+        choices.iter().any(|choice| extension.eq_ignore_ascii_case(choice))
     })
 }
-pub fn is_supported(path: &Path) -> bool {
-    is_image(path)
-        || path.extension().is_some_and(|extension| {
-            matches!(
-                extension.to_string_lossy().to_ascii_lowercase().as_str(),
-                "mp4"
-                    | "mkv"
-                    | "webm"
-                    | "ivf"
-                    | "mov"
-                    | "m4v"
-                    | "avi"
-                    | "wmv"
-                    | "mpeg"
-                    | "mpg"
-                    | "m2ts"
-                    | "mts"
-                    | "ts"
-                    | "ogv"
-                    | "flv"
-            )
-        })
+
+pub fn is_image(path: &Path) -> bool {
+    extension_matches(path, IMAGE_EXTENSIONS)
 }
+pub fn is_supported(path: &Path) -> bool {
+    is_image(path) || extension_matches(path, VIDEO_EXTENSIONS)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaptureKind {
+    Replay,
+    Recording,
+    Screenshot,
+}
+
+pub(crate) fn capture_kind(path: &Path) -> Option<CaptureKind> {
+    if is_image(path) {
+        return Some(CaptureKind::Screenshot);
+    }
+    if !extension_matches(path, VIDEO_EXTENSIONS) {
+        return None;
+    }
+    let replay = path.file_name().is_some_and(|name| {
+        name.to_string_lossy().to_ascii_lowercase().starts_with("replay")
+    });
+    Some(if replay { CaptureKind::Replay } else { CaptureKind::Recording })
+}
+
 // Synchronous compatibility API; UI uses LibraryScanner instead.
 #[allow(dead_code)]
 pub fn list() -> Vec<PathBuf> {
@@ -156,9 +164,12 @@ pub(crate) fn scan_in(
             if entry.file_name().to_string_lossy().starts_with('.') || is_image_recovery(&path) {
                 continue;
             }
-            let Ok(metadata) = std::fs::metadata(&path) else {
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
+            if metadata.file_type().is_symlink() || (metadata.is_dir() && is_redirect(&metadata)) {
+                continue;
+            }
             if cancelled() {
                 return None;
             }
@@ -450,20 +461,62 @@ fn backup_sidecar(sidecar: &Path) -> anyhow::Result<Option<PathBuf>> {
     Ok(Some(destination))
 }
 
+fn is_redirect(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    metadata.file_type().is_symlink()
+}
+
+fn ensure_trash_directory(path: &Path) -> std::io::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.is_dir() && !is_redirect(&metadata) {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "Expected a regular Trash directory at {}",
+            path.display(),
+        )))
+    }
+}
+
+fn is_trash_name(name: &std::ffi::OsStr) -> bool {
+    #[cfg(windows)]
+    return name.as_encoded_bytes().eq_ignore_ascii_case(b".trash");
+    #[cfg(not(windows))]
+    return name == ".trash";
+}
+
+fn is_inside_trash(path: &Path, root: &Path) -> bool {
+    path.strip_prefix(root).ok().and_then(|path| path.components().next())
+        .is_some_and(|component| is_trash_name(component.as_os_str()))
+}
+
 /// Reversible removal. Originals remain in this library's .trash directory.
 pub fn trash(paths: &[PathBuf], root: &Path) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
     use anyhow::ensure;
     let root = root.canonicalize()?;
     let mut sources = paths
         .iter()
-        .map(|p| p.canonicalize())
-        .collect::<std::io::Result<Vec<_>>>()?;
+        .map(|path| {
+            let metadata = std::fs::symlink_metadata(path)?;
+            ensure!(
+                metadata.is_file() && !is_redirect(&metadata),
+                "Expected a regular source file",
+            );
+            Ok(path.canonicalize()?)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
     for source in sources.clone() {
         let recovery = image_recovery_path(&source);
         match std::fs::symlink_metadata(&recovery) {
             Ok(metadata) => {
                 ensure!(
-                    metadata.is_file() && !metadata.file_type().is_symlink(),
+                    metadata.is_file() && !is_redirect(&metadata),
                     "Invalid image recovery sidecar"
                 );
                 sources.push(recovery.canonicalize()?);
@@ -478,12 +531,18 @@ pub fn trash(paths: &[PathBuf], root: &Path) -> anyhow::Result<Vec<(PathBuf, Pat
         ensure!(
             source.starts_with(&root)
                 && source.is_file()
-                && !source.starts_with(root.join(".trash")),
+                && !is_inside_trash(source, &root),
             "File is outside this Library"
         );
     }
     let trash_root = root.join(".trash");
-    std::fs::create_dir_all(&trash_root)?;
+    match std::fs::create_dir(&trash_root) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    ensure_trash_directory(&trash_root)?;
+    let trash_root = trash_root.canonicalize()?;
     let folder = tempfile::Builder::new()
         .prefix("batch-")
         .tempdir_in(&trash_root)?
@@ -580,7 +639,7 @@ impl TrashRecovery {
 }
 fn safe_restore_parent(source: &Path, root: &Path) -> bool {
     if !source.starts_with(root)
-        || source.starts_with(root.join(".trash"))
+        || is_inside_trash(source, root)
         || source
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -591,7 +650,7 @@ fn safe_restore_parent(source: &Path, root: &Path) -> bool {
         .parent()
         .and_then(|p| p.ancestors().find(|a| a.exists()))
         .and_then(|p| p.canonicalize().ok())
-        .is_some_and(|p| p.starts_with(root) && !p.starts_with(root.join(".trash")))
+        .is_some_and(|p| p.starts_with(root) && !is_inside_trash(&p, root))
 }
 /// A bad or obsolete batch never prevents recovery of unrelated captures.
 pub fn trash_recovery(root: &Path) -> anyhow::Result<TrashRecovery> {
@@ -608,6 +667,12 @@ pub(crate) fn trash_recovery_with_cancel(
         Err(e) => return Err(e.into()),
     };
     let trash = root.join(".trash");
+    match ensure_trash_directory(&trash) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(result),
+        Err(error) => return Err(error.into()),
+    }
+    let trash = trash.canonicalize()?;
     let entries = match std::fs::read_dir(&trash) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(result),
@@ -620,13 +685,15 @@ pub(crate) fn trash_recovery_with_cancel(
             if !entry.file_type()?.is_dir() {
                 return Ok(());
             }
-            let batch = entry.path().canonicalize()?;
+            let entry_path = entry.path();
+            ensure_trash_directory(&entry_path)?;
+            let batch = entry_path.canonicalize()?;
             anyhow::ensure!(batch.starts_with(&trash), "Trash batch escaped Library");
             let journal = batch.join("recovery.json");
             let metadata = std::fs::symlink_metadata(&journal)?;
             anyhow::ensure!(
                 metadata.is_file()
-                    && !metadata.file_type().is_symlink()
+                    && !is_redirect(&metadata)
                     && metadata.len() <= 4 * 1024 * 1024,
                 "Invalid journal {}",
                 journal.display()
@@ -659,7 +726,7 @@ pub(crate) fn trash_recovery_with_cancel(
                     };
                     anyhow::ensure!(
                         metadata.is_file()
-                            && !metadata.file_type().is_symlink()
+                            && !is_redirect(&metadata)
                             && safe_restore_parent(&source, &root),
                         "Unsafe recovery path in {}",
                         journal.display()
@@ -689,11 +756,18 @@ fn validate_restore(source: &Path, destination: &Path) -> anyhow::Result<PathBuf
         !source.try_exists()?,
         "A file already exists at the original location"
     );
-    let root = destination
+    let batch = destination
         .parent()
-        .and_then(Path::parent)
-        .and_then(Path::parent)
-        .ok_or_else(|| anyhow::anyhow!("Invalid trash location"))?
+        .ok_or_else(|| anyhow::anyhow!("Invalid Trash batch"))?;
+    let trash = batch
+        .parent()
+        .filter(|path| path.file_name().is_some_and(is_trash_name))
+        .ok_or_else(|| anyhow::anyhow!("Invalid Trash location"))?;
+    ensure_trash_directory(trash)?;
+    ensure_trash_directory(batch)?;
+    let root = trash
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Invalid Library location"))?
         .canonicalize()?;
     anyhow::ensure!(
         safe_restore_parent(source, &root),
@@ -701,7 +775,7 @@ fn validate_restore(source: &Path, destination: &Path) -> anyhow::Result<PathBuf
     );
     let metadata = std::fs::symlink_metadata(destination)?;
     anyhow::ensure!(
-        metadata.is_file() && !metadata.file_type().is_symlink(),
+        metadata.is_file() && !is_redirect(&metadata),
         "The trashed file is unavailable"
     );
     Ok(root)
@@ -1145,6 +1219,30 @@ mod tests {
         assert!(move_file_noclobber(&source, &destination).is_err());
         assert_eq!(std::fs::read(&source).unwrap(), b"recoverable original");
         assert_eq!(std::fs::read(&destination).unwrap(), b"new recording");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn library_and_trash_skip_redirected_paths() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let capture = directory.path().join("capture.png");
+        let linked_file = directory.path().join("alias.png");
+        let outside_capture = elsewhere.path().join("other.png");
+        std::fs::write(&capture, b"original").unwrap();
+        std::fs::write(&outside_capture, b"other").unwrap();
+        symlink(&capture, &linked_file).unwrap();
+        symlink(elsewhere.path(), directory.path().join("linked")).unwrap();
+        assert_eq!(list_in(directory.path().to_owned()), vec![capture.clone()]);
+        assert!(trash(&[linked_file], directory.path()).is_err());
+
+        symlink(elsewhere.path(), directory.path().join(".trash")).unwrap();
+        assert!(trash(std::slice::from_ref(&capture), directory.path()).is_err());
+        assert!(trash_recovery(directory.path()).is_err());
+        assert_eq!(std::fs::read(capture).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 1);
     }
     #[test]
     fn image_trash_includes_recovery_and_stale_batches_do_not_block_others() {

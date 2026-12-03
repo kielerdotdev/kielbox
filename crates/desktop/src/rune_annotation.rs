@@ -570,6 +570,11 @@ pub fn view(s: &AppState) -> El {
                                     a.save_editable(path);
                                 }
                             }
+                            Err(error) => s.notify(
+                                NoticeKind::Error,
+                                format!("Could not choose an editable project destination: {error}"),
+                            ),
+                            Ok(None) => {}
                         },
                     )
                 })

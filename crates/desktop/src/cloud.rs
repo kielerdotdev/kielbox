@@ -1331,21 +1331,12 @@ fn receipt_unavailable() -> CloudError {
 /// Library category: screenshots are images, `replay*` videos are replays, other videos
 /// are recordings (the filters in the Library), anything else is `other`.
 pub fn kind_for(path: &Path) -> ItemKind {
-    if crate::recordings::is_image(path) {
-        return ItemKind::Screenshot;
-    }
-    if !crate::recordings::is_supported(path) {
-        return ItemKind::Other;
-    }
-    let name = path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_lowercase();
-    if name.starts_with("replay") {
-        ItemKind::Replay
-    } else {
-        ItemKind::Recording
+    use crate::recordings::{CaptureKind, capture_kind};
+    match capture_kind(path) {
+        Some(CaptureKind::Screenshot) => ItemKind::Screenshot,
+        Some(CaptureKind::Replay) => ItemKind::Replay,
+        Some(CaptureKind::Recording) => ItemKind::Recording,
+        None => ItemKind::Other,
     }
 }
 

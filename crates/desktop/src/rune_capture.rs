@@ -1,10 +1,11 @@
 //! Native capture/replay ownership, independent of the view tree.
-use crate::tray::QuickState;
 use crate::{
     preferences::Preferences,
     quick_recording,
+    rune_cloud::CaptureConsent,
     rune_theme::{self as theme, Btn, icons},
     rune_ui::{self as ui, State as AppState, color},
+    tray::QuickState,
 };
 use rune::row;
 use std::{
@@ -202,6 +203,16 @@ impl State {
     }
     pub fn can_save_replay(&self) -> bool {
         self.active && !self.stopping && self.stats.encoded > 0
+    }
+    pub(crate) fn is_active_mode(&self, mode: NativeMode) -> bool {
+        self.active && self.mode == mode
+    }
+    pub(crate) fn can_toggle_mode(&self, mode: NativeMode) -> bool {
+        if self.active {
+            !self.stopping && self.mode == mode
+        } else {
+            self.worker.is_none()
+        }
     }
     #[tracing::instrument(skip_all, name = "desktop.save_replay")]
     pub fn save_replay(
@@ -575,7 +586,7 @@ pub fn view(s: &AppState) -> rune::El {
     let p = &s.preferences;
     let keys = &p.hotkeys;
     let (status, _) = c.status();
-    let recording = c.active && c.mode == NativeMode::Recording;
+    let recording = c.is_active_mode(NativeMode::Recording);
     let starting = c.active && c.stats.encoded == 0;
     let display = p
         .display
@@ -801,7 +812,7 @@ pub fn view(s: &AppState) -> rune::El {
         )));
     }
     // Right: replay, recording and screenshots, one section each.
-    let replay_on = c.active && c.mode == NativeMode::Replay;
+    let replay_on = c.is_active_mode(NativeMode::Replay);
     let mut replay = rune::col().w_full().gap(14.0).child(
         row()
             .w_full()
@@ -812,7 +823,7 @@ pub fn view(s: &AppState) -> rune::El {
                 theme::switch("toggle-replay", "Instant replay", replay_on, |s, _| {
                     s.toggle_capture(NativeMode::Replay)
                 })
-                .disabled(recording || c.stopping),
+                .disabled(!c.can_toggle_mode(NativeMode::Replay)),
             ),
     );
     if recording {
@@ -844,7 +855,9 @@ pub fn view(s: &AppState) -> rune::El {
                             .color(theme::c(if replay_on { theme::T1 } else { theme::T3 })),
                         )
                         .child(
-                            theme::t1(if c.can_save_replay() {
+                            theme::t1(if c.stopping {
+                                "finishing capture…"
+                            } else if c.can_save_replay() {
                                 "ready to save"
                             } else if replay_on {
                                 "waiting for first frame"
@@ -870,7 +883,9 @@ pub fn view(s: &AppState) -> rune::El {
     if recording {
         record = record
             .child(
-                theme::h2(if starting {
+                theme::h2(if c.stopping {
+                    "Finishing recording…"
+                } else if starting {
                     "Starting recording…"
                 } else {
                     "Recording"
@@ -891,7 +906,9 @@ pub fn view(s: &AppState) -> rune::El {
             .child(
                 Btn::new(
                     "start-recording",
-                    if starting {
+                    if c.stopping {
+                        "Finishing recording…"
+                    } else if starting {
                         "Cancel starting recording"
                     } else {
                         "Stop recording"
@@ -907,7 +924,7 @@ pub fn view(s: &AppState) -> rune::El {
                         .fill(theme::c(theme::REC_T)),
                 )
                 .hint(ui::keys(&keys[2]))
-                .disabled(c.stopping)
+                .disabled(!c.can_toggle_mode(NativeMode::Recording))
                 .on(|s, _| s.toggle_capture(NativeMode::Recording))
                 .build(),
             )
@@ -925,7 +942,7 @@ pub fn view(s: &AppState) -> rune::El {
                     .wide()
                     .lead(theme::dot(9.0, theme::c(theme::REC)))
                     .hint(ui::keys(&keys[2]))
-                    .disabled(c.active)
+                    .disabled(!c.can_toggle_mode(NativeMode::Recording))
                     .on(|s, _| s.toggle_capture(NativeMode::Recording))
                     .build(),
             )
@@ -1052,11 +1069,9 @@ mod tests {
 
     #[test]
     fn replay_hotkey_does_not_stop_a_recording_or_offer_unready_saves() {
-        let mut state = State {
-            active: true,
-            mode: NativeMode::Recording,
-            ..Default::default()
-        };
+        let mut state = State::default();
+        state.active = true;
+        state.mode = NativeMode::Recording;
         let mut notice = String::new();
         assert!(!state.can_save_replay());
         state.toggle(

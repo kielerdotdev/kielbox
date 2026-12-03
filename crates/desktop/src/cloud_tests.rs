@@ -205,9 +205,10 @@ fn queue_cancel_removes_waiting_work_and_flags_the_running_upload() {
 #[test]
 fn kinds_follow_the_library_filters() {
     assert_eq!(kind_for(Path::new("shot.png")), ItemKind::Screenshot);
-    assert_eq!(kind_for(Path::new("Replay 2026.mkv")), ItemKind::Replay);
+    assert_eq!(kind_for(Path::new("Replay screenshot.PNG")), ItemKind::Screenshot);
+    assert_eq!(kind_for(Path::new("Replay 2026.MKV")), ItemKind::Replay);
     assert_eq!(kind_for(Path::new("recording-1.mp4")), ItemKind::Recording);
-    assert_eq!(kind_for(Path::new("notes.txt")), ItemKind::Other);
+    assert_eq!(kind_for(Path::new("replay-notes.txt")), ItemKind::Other);
 }
 
 #[test]

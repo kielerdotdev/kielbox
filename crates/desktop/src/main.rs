@@ -97,6 +97,7 @@ fn main() {
             }
             Err(error) => {
                 telemetry::startup_error(&error.to_string());
+                show_windows_error("Kielbox could not start", &error.to_string());
                 std::process::exit(1);
             }
         }
@@ -111,8 +112,11 @@ fn main() {
             if let Some(notice) = update_handoff::check_startup(version.as_deref())? {
                 startup_notice = Some(notice);
             }
-            workspace_selection = true;
-            installation::initialize(version.is_some(), &args)?;
+            let managed = version.is_some();
+            if let Err(error) = installation::initialize(managed, &args) {
+                workspace_selection = installation::can_choose_workspace(managed);
+                return Err(error);
+            }
             Ok(())
         })();
         if let Err(error) = startup {
@@ -321,7 +325,7 @@ fn startup_recovery(error: String, allow_workspace: bool) -> Option<Option<std::
                         .role("button")
                         .focusable(true)
                         .padding(10.0)
-                        .on_press_tx(|_, tx| {
+                        .on_press_tx(|_: &mut Recovery, tx| {
                             tx.open_folder(
                                 rune::FileDialogOptions::default(),
                                 |s: &mut Recovery, outcome, tx| match outcome {
