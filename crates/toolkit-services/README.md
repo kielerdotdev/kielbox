@@ -49,7 +49,7 @@ Built-in names that need no table: `local`, `is.gd`, `v.gd`, `tinyurl`. Unknown 
 with the list of valid ones. A destination that fails to load stays in the registry as *broken*
 with the reason instead of failing the whole service.
 
-Every uploader is wrapped in `RetryingUploader` (`upload::wrap_retry`, public for embedders that
+Every uploader is wrapped in `RetryingUploader` (`toolkit_services::upload::wrap_retry`, public for embedders that
 call `config::build` themselves); Immich also opts into `with_idempotent_requests()` because the
 server deduplicates by checksum. `UploadService::test` runs the destination's own
 `Uploader::check` when it has one (Immich: server version and shared-link permissions, nothing

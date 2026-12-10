@@ -137,6 +137,7 @@ fn sxcu_upload_streams_the_file_reports_progress_and_returns_urls() {
         UploadOutcome {
             delivery: None,
             url: "https://cdn.example/a.png".into(),
+            stored_url: None,
             thumbnail_url: None,
             deletion_url: Some("https://cdn.example/del/1".into()),
         }
@@ -507,11 +508,17 @@ fn immich_uploads_are_replayed_after_a_server_error() {
     mock.mount(Mock::given(method("POST")).and(path("/api/assets")).respond_with(
         ResponseTemplate::new(201).set_body_string(r#"{"id":"as1","status":"created"}"#),
     ));
+    // The link is read once, before the first upload.
+    mock.mount(Mock::given(method("GET")).and(path("/api/shared-links/me")).respond_with(
+        ResponseTemplate::new(200).set_body_string(r#"{"type":"ALBUM","allowUpload":true}"#),
+    ));
     let cfg = tempfile::tempdir().unwrap();
     let svc = service(&immich_settings(&mock.url()), cfg.path(), immich_secrets(), &fast_retry());
     let file = png_file(cfg.path(), 10);
     let out = svc.upload(&image_req("photos", &file), &|_| {}, &CancelToken::new()).unwrap();
     assert_eq!(out.url, format!("{}/share/k3y/photos/as1", mock.url()));
-    assert_eq!(mock.requests().len(), 2, "idempotent: the 500 was retried");
+    assert_eq!(out.stored_url, Some(format!("{}/photos/as1", mock.url())), "no key to store");
+    let posts = mock.requests().iter().filter(|r| r.method.as_str() == "POST").count();
+    assert_eq!(posts, 2, "idempotent: the 500 was retried");
     assert!(mock.requests().iter().all(|r| !r.url.as_str().contains("k3y")));
 }

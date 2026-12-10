@@ -7,7 +7,7 @@ mod common;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use common::{ctx, header, multipart_of, only_request};
+use common::{ctx, header, multipart_of};
 use upload::immich::{
     Credential, ImmichConfig, ImmichUploader, ShareLink, TOO_LARGE, accepts_extension,
 };
@@ -51,7 +51,33 @@ fn assert_no_secret(e: &UploadError) {
     assert!(!text.contains(KEY), "secret leaked into error: {text}");
 }
 
+/// What `GET /api/shared-links/me` answers for a link that allows uploads.
+const LINK_OK: &str = r#"{"id":"l1","type":"ALBUM","allowUpload":true,"expiresAt":null}"#;
+
+/// The link read before the first upload, for any credential.
+async fn mount_link(server: &MockServer, status: u16, body: &str) {
+    Mock::given(method("GET"))
+        .and(path("/api/shared-links/me"))
+        .respond_with(ResponseTemplate::new(status).set_body_string(body))
+        .mount(server)
+        .await;
+}
+
+/// The upload requests the server received (the link read before them is left out).
+async fn posts(server: &MockServer) -> Vec<Request> {
+    let all = server.received_requests().await.unwrap();
+    assert_no_secret_in_urls(&all);
+    all.into_iter().filter(|r| r.method.as_str() == "POST").collect()
+}
+
+async fn only_post(server: &MockServer) -> Request {
+    let mut reqs = posts(server).await;
+    assert_eq!(reqs.len(), 1, "exactly one upload request");
+    reqs.remove(0)
+}
+
 async fn mount_created(server: &MockServer) {
+    mount_link(server, 200, LINK_OK).await;
     Mock::given(method("POST"))
         .and(path("/api/assets"))
         .respond_with(
@@ -153,7 +179,7 @@ async fn upload_sends_the_documented_multipart_with_the_file_last() {
     assert_eq!(r.delivery, upload::Delivery::Remote);
     assert_eq!(r.uploader_name, "Immich");
 
-    let req = only_request(&server).await;
+    let req = only_post(&server).await;
     assert_eq!(req.url.path(), "/api/assets");
     assert_eq!(req.url.query(), None);
     assert_eq!(header(&req, "x-immich-share-key").as_deref(), Some(KEY));
@@ -188,7 +214,7 @@ async fn slug_links_use_the_slug_header() {
     let up = ImmichUploader::new(ImmichConfig::share_slug(server.uri(), "immich-slug")).unwrap();
     let r = up.upload(&png(), &secret_ctx("immich-slug", "trip-2026")).await.unwrap();
     assert_eq!(r.url, format!("{}/s/trip-2026/photos/asset-1", server.uri()));
-    let req = only_request(&server).await;
+    let req = only_post(&server).await;
     assert_eq!(header(&req, "x-immich-share-slug").as_deref(), Some("trip-2026"));
     assert_eq!(header(&req, "x-immich-share-key"), None);
     assert!(!req.url.as_str().contains("trip-2026"));
@@ -200,6 +226,7 @@ async fn slug_links_use_the_slug_header() {
 #[tokio::test]
 async fn duplicates_are_a_success() {
     let server = MockServer::start().await;
+    mount_link(&server, 200, LINK_OK).await;
     Mock::given(method("POST"))
         .and(path("/api/assets"))
         .respond_with(
@@ -249,6 +276,7 @@ async fn a_missing_secret_is_an_auth_error_without_a_request() {
 
 async fn upload_error(status: u16, body: &str) -> UploadError {
     let server = MockServer::start().await;
+    mount_link(&server, 200, LINK_OK).await;
     Mock::given(method("POST"))
         .and(path("/api/assets"))
         .respond_with(ResponseTemplate::new(status).set_body_string(body))
@@ -314,6 +342,89 @@ async fn upload_errors_map_to_the_documented_messages() {
     assert!(matches!(e, UploadError::InvalidResponse { .. }), "{e:?}");
 }
 
+#[tokio::test]
+async fn short_slugs_do_not_break_the_error_messages() {
+    // Redacting the slug "a" from "Invalid share slug" gives "Inv<redacted>lid sh<redacted>re
+    // slug"; the message is classified on the server's own text.
+    let server = MockServer::start().await;
+    mount_link(&server, 200, LINK_OK).await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(401).set_body_string(r#"{"message":"Invalid share slug"}"#),
+        )
+        .mount(&server)
+        .await;
+    let up = ImmichUploader::new(ImmichConfig::share_slug(server.uri(), "s")).unwrap();
+    let e = up.upload(&png(), &secret_ctx("s", "a")).await.unwrap_err();
+    assert_eq!(auth_message(&e), "the share link is invalid, expired or was deleted");
+}
+
+// ---- the link is read before the first upload ----
+
+async fn refused_before_upload(status: u16, body: &str) -> UploadError {
+    let server = MockServer::start().await;
+    mount_created(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/shared-links/me"))
+        .respond_with(ResponseTemplate::new(status).set_body_string(body))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let e = key_uploader(&server).upload(&png(), &key_ctx()).await.unwrap_err();
+    assert!(posts(&server).await.is_empty(), "nothing is uploaded: {e:?}");
+    assert_no_secret(&e);
+    e
+}
+
+#[tokio::test]
+async fn uploads_refuse_password_protected_and_upload_disabled_links() {
+    // Immich v3.4.2 would accept the upload without the password; it is not relied on.
+    let e = refused_before_upload(401, r#"{"message":"Invalid password"}"#).await;
+    assert_eq!(auth_message(&e), "password-protected share links are not supported yet");
+    let e = refused_before_upload(
+        200,
+        &format!(r#"{{"key":"{KEY}","allowUpload":true,"password":"pw"}}"#),
+    )
+    .await;
+    assert_eq!(auth_message(&e), "password-protected share links are not supported yet");
+    let e = refused_before_upload(200, r#"{"allowUpload":false}"#).await;
+    assert!(auth_message(&e).starts_with("this share link does not allow uploads"), "{e:?}");
+    let e =
+        refused_before_upload(200, r#"{"allowUpload":true,"expiresAt":"2020-01-01T00:00:00Z"}"#)
+            .await;
+    assert!(auth_message(&e).contains("expired"), "{e:?}");
+    let e = refused_before_upload(401, r#"{"message":"Invalid share key"}"#).await;
+    assert_eq!(auth_message(&e), "the share link is invalid, expired or was deleted");
+}
+
+#[tokio::test]
+async fn the_link_is_read_once_per_credential_and_again_after_a_401() {
+    let server = MockServer::start().await;
+    mount_created(&server).await;
+    let up = key_uploader(&server);
+    let links =
+        |reqs: &[Request]| reqs.iter().filter(|r| r.url.path() == "/api/shared-links/me").count();
+    up.upload(&png(), &key_ctx()).await.unwrap();
+    up.upload(&png(), &key_ctx()).await.unwrap();
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(links(&reqs), 1);
+    let me = reqs.iter().find(|r| r.url.path() == "/api/shared-links/me").unwrap();
+    assert_eq!(header(me, "x-immich-share-key").as_deref(), Some(KEY));
+
+    // Another key in the store is read again.
+    up.upload(&png(), &secret_ctx("immich-key", "other-key")).await.unwrap();
+    assert_eq!(links(&server.received_requests().await.unwrap()), 2);
+
+    // A 401 on upload forgets the link.
+    let server = MockServer::start().await;
+    mount_link(&server, 200, LINK_OK).await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(401)).mount(&server).await;
+    let up = key_uploader(&server);
+    assert!(up.upload(&png(), &key_ctx()).await.is_err());
+    assert!(up.upload(&png(), &key_ctx()).await.is_err());
+    assert_eq!(links(&server.received_requests().await.unwrap()), 2);
+}
+
 // ---- retries and cancellation ----
 
 fn fast_retry() -> RetryPolicy {
@@ -340,8 +451,8 @@ async fn a_5xx_after_the_body_is_replayed_when_idempotent() {
         .with_idempotent_requests();
     let r = up.upload(&png(), &key_ctx()).await.unwrap();
     assert_eq!(r.extra.get("asset_id").map(String::as_str), Some("asset-1"));
-    let reqs = server.received_requests().await.unwrap();
-    assert_eq!(reqs.len(), 2);
+    let reqs = posts(&server).await;
+    assert_eq!(reqs.len(), 2, "the link is read once, the upload is sent twice");
     let file_of = |r: &Request| {
         multipart_of(r).into_iter().find(|p| p.name == "assetData").expect("file part").data
     };
@@ -350,25 +461,28 @@ async fn a_5xx_after_the_body_is_replayed_when_idempotent() {
 
     // Without the idempotency opt-in the ambiguous failure is final.
     let server = MockServer::start().await;
+    mount_link(&server, 200, LINK_OK).await;
     Mock::given(method("POST")).respond_with(ResponseTemplate::new(502)).mount(&server).await;
     let up = RetryingUploader::new(Arc::new(key_uploader(&server)), fast_retry());
     assert!(up.upload(&png(), &key_ctx()).await.is_err());
-    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert_eq!(posts(&server).await.len(), 1);
 }
 
 #[tokio::test]
 async fn permanent_errors_are_not_retried() {
     let server = MockServer::start().await;
+    mount_link(&server, 200, LINK_OK).await;
     Mock::given(method("POST")).respond_with(ResponseTemplate::new(413)).mount(&server).await;
     let up = RetryingUploader::new(Arc::new(key_uploader(&server)), fast_retry())
         .with_idempotent_requests();
     assert!(up.upload(&png(), &key_ctx()).await.is_err());
-    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert_eq!(posts(&server).await.len(), 1);
 }
 
 #[tokio::test]
 async fn cancelling_a_slow_upload_returns_promptly() {
     let server = MockServer::start().await;
+    mount_link(&server, 200, LINK_OK).await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(201).set_delay(Duration::from_secs(30)))
         .mount(&server)
@@ -476,6 +590,12 @@ async fn check_failures_explain_themselves() {
     assert!(e.contains("password-protected share links are not supported yet"), "{e}");
     let e = msg(check_with((1, 132), 200, &me(true, "null", r#","password":"pw""#)).await);
     assert!(e.contains("password-protected"), "{e}");
+    // Other failures of the link call are not upload errors: no "rejected the upload", no
+    // file-size advice.
+    let e = msg(check_with((1, 132), 400, r#"{"message":"Bad Request"}"#).await);
+    assert!(e.contains("HTTP 400") && !e.contains("rejected the upload"), "{e}");
+    let e = msg(check_with((1, 132), 413, "too large").await);
+    assert!(e.contains("HTTP 413") && !e.contains("Cloudflare"), "{e}");
     let e = msg(check_with((1, 105), 200, &me(true, "null", "")).await);
     assert!(e.contains("v1.105.3 is too old") && e.contains("v1.106.0"), "{e}");
 }

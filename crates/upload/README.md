@@ -26,7 +26,7 @@ pub trait UrlShortener: Send + Sync {
 | Type | Purpose |
 |---|---|
 | `UploadRequest { source: UploadSource, kind: UploadKind, filename }` | `UploadSource::Path(PathBuf)` is streamed from disk, `UploadSource::Bytes { data, filename, mime }` is in memory. `UploadKind` is `Image \| Text \| File \| Video \| Url`. Constructors: `from_path`, `from_bytes`, `text`, `url`. |
-| `UploadResult { url, thumbnail_url, deletion_url, raw_response, uploader_name, extra }` | `raw_response` is capped at `RAW_RESPONSE_LIMIT` (64 KiB). `extra` carries uploader specific data (Imgur `id`/`deletehash`, S3 `key`/`etag`, `original_url` after shortening). |
+| `UploadResult { url, stored_url, thumbnail_url, deletion_url, raw_response, uploader_name, extra }` | `stored_url` is what history keeps when `url` carries a credential (Immich: `<origin>/photos/<id>` instead of the share-key deep link). `raw_response` is capped at `RAW_RESPONSE_LIMIT` (64 KiB). `extra` carries uploader specific data (Imgur `id`/`deletehash`, S3 `key`/`etag`, `original_url` after shortening). |
 | `UploadContext { progress, cancel, http, secrets }` | `ProgressSink` (bytes sent / total; the crate throttles callbacks to one per 50 ms and always delivers the final one), a `tokio_util` `CancellationToken`, a shared `reqwest::Client` (`build_http_client()`), and a `SecretStore`. |
 | `UploadError` | `Connect`, `Network`, `Http { status, message, body_snippet, retry_after }`, `RateLimited`, `Auth`, `Cancelled`, `InvalidResponse`, `Config`, `Unsupported`, `UnsupportedFormat { uploader, extension, accepted }`, `Io`; `is_retryable()` and `retry_after()`. |
 | `CheckReport { summary, server_version, link_type, album_id, album_name, expires_at, extra }` | What `Uploader::check` found. `RetryingUploader`, `ShorteningUploader` and `Arc<T>` forward `check` unchanged (no retries). |
@@ -72,9 +72,15 @@ origin and the *name* of the secret-store entry with the key (`share_key`) or sl
   then `assetData`. Auth is the `x-immich-share-key` / `x-immich-share-slug` header (marked
   sensitive), never a query parameter. No `x-immich-checksum`: with it, a duplicate is answered
   before it is added to the link's album.
+* Before the first upload with a key or slug, `GET /api/shared-links/me` is read once (again
+  after an upload 401) and a password-protected, upload-disabled or expired link is refused
+  without sending the file: Immich v3.4.2 accepts share-key uploads to a password-protected link
+  without the password, and that bypass is not relied on.
 * Result: `url` is the deep link `<origin>/share/<key>/photos/<assetId>` (or `/s/<slug>/...`),
-  which contains the secret; `extra` has `asset_id` and `status` (`created` / `duplicate`). No
-  deletion URL (a share key cannot delete).
+  which contains the secret; `stored_url` is `<origin>/photos/<assetId>` (needs a login, no
+  secret); `extra` has `asset_id` and `status` (`created` / `duplicate`). No deletion URL (a
+  share key cannot delete). Immich v3.4.2 answers the deep link with HTTP 404 to clients that
+  do not run its web app, so link previews fail; browsers show the asset.
 * Formats: images png jpg jpeg webp gif avif heic heif tiff bmp, videos mp4 m4v mov mkv webm
   avi mts m2ts ts 3gp mpg mpeg wmv flv; anything else fails locally with `UnsupportedFormat`.
 * Errors: 401 "the share link is invalid, expired or was deleted" (or "this share link does not

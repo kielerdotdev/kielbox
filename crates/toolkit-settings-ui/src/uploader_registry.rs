@@ -485,6 +485,7 @@ impl Default for FakeTester {
             result: Ok(UploadOutcome {
                 delivery: Some(workflows::workflow::Delivery::Remote),
                 url: "https://i.example.com/ssx-test.png".to_owned(),
+                stored_url: None,
                 thumbnail_url: None,
                 deletion_url: Some("https://i.example.com/delete/abc".to_owned()),
             }),

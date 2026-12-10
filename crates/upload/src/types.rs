@@ -212,6 +212,9 @@ pub enum Delivery {
 pub struct UploadResult {
     /// Public URL of the uploaded item (or the shortened URL).
     pub url: String,
+    /// What history and other files keep instead of `url` when `url` carries a credential
+    /// (an Immich share link's key). `None`: `url` itself is safe to store.
+    pub stored_url: Option<String>,
     /// The independent copy, when the destination can confirm one.
     pub delivery: Delivery,
     /// Thumbnail URL, when the service provides one.

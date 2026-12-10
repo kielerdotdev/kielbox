@@ -614,6 +614,7 @@ impl Uploader for S3Uploader {
         }
         Ok(UploadResult {
             delivery: crate::Delivery::Remote,
+            stored_url: None,
             url: self.public_url(&target, &key),
             thumbnail_url: None,
             deletion_url: None,

@@ -450,6 +450,7 @@ impl Uploaders for UploadService {
             ))),
             Ok(r) => Ok(UploadOutcome {
                 url: r.url,
+                stored_url: r.stored_url.filter(|u| !u.is_empty()),
                 delivery: match r.delivery {
                     upload::Delivery::Unverified => None,
                     upload::Delivery::Remote => Some(workflows::workflow::Delivery::Remote),

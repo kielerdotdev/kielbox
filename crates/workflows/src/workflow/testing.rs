@@ -528,6 +528,7 @@ impl Uploaders for MockUploaders {
         Ok(UploadOutcome {
             delivery: Some(super::Delivery::Remote),
             url: format!("https://{}.test/{}", req.destination, req.file_name),
+            stored_url: None,
             thumbnail_url: Some(format!("https://{}.test/t/{}", req.destination, req.file_name)),
             deletion_url: Some(format!("https://{}.test/del/{}", req.destination, req.file_name)),
         })

@@ -1060,6 +1060,45 @@ fn history_entry_has_everything() {
 }
 
 #[test]
+fn history_keeps_the_stored_url_when_the_url_carries_a_secret() {
+    const LINK: &str = "https://photos.test/share/SECRETKEY/photos/a1";
+    struct ShareLink;
+    impl Uploaders for ShareLink {
+        fn upload(
+            &self,
+            _: &UploadRequest<'_>,
+            _: &dyn Fn(UploadProgress),
+            _: &CancelToken,
+        ) -> Result<UploadOutcome, ServiceError> {
+            Ok(UploadOutcome {
+                delivery: Some(Delivery::Remote),
+                stored_url: Some("https://photos.test/photos/a1".into()),
+                ..UploadOutcome::url(LINK)
+            })
+        }
+    }
+    let world = TestWorld::new();
+    let services = Services { uploaders: &ShareLink, ..world.services() };
+    let report = world.engine(world.settings()).post_screenshot(
+        &standard(),
+        &services,
+        &NullSink,
+        &CancelToken::new(),
+    );
+    assert_eq!(report.items[0].url.as_deref(), Some(LINK), "the user still gets the link");
+    let id = report.items[0].history_id.expect("recorded");
+    let e = world.history.get(id).unwrap().unwrap();
+    assert_eq!(e.upload_url.as_deref(), Some("https://photos.test/photos/a1"));
+    let found = world
+        .history
+        .list(&crate::history::Query { text: Some("SECRETKEY".into()), ..Default::default() })
+        .unwrap();
+    assert!(found.is_empty(), "the key is not in the search index either");
+    let upload = step_of(&report, 0, StepKind::Upload);
+    assert!(!format!("{upload:?}").contains("SECRETKEY"), "{upload:?}");
+}
+
+#[test]
 fn history_can_be_disabled_or_absent() {
     let world = TestWorld::new();
     let mut s = world.settings();

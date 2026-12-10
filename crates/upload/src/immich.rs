@@ -16,11 +16,21 @@
 //!   [`crate::RetryingUploader::with_idempotent_requests`].
 //! * [`Uploader::check`] uploads nothing: it reads the public server version, then
 //!   `GET /api/shared-links/me` with the share header, and reports the album and expiry.
+//!   The first upload with a key or slug reads that link too and refuses a password protected
+//!   one, one without upload permission and an expired one, so the server's password bypass
+//!   for share-key uploads is never relied on, whether or not the user ran a check.
+//! * The result's `url` is the deep link `<origin>/share/<key>/photos/<id>`. It opens the
+//!   capture in a browser, but Immich v3.4.2 answers its server-rendered page with HTTP 404
+//!   (only the bare `/share/<key>` is a 200), so chat apps that fetch a preview show none.
+//!   That is accepted: the bare link would open the whole album instead of the capture.
+//!   `stored_url` is `<origin>/photos/<id>`, which needs an Immich login and holds no secret;
+//!   history keeps that one.
 //! * Formats are checked locally against Immich's list (`server/src/utils/mime-types.ts`), so
 //!   a `.ssxe` project or a text file is refused before any byte is sent.
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -226,6 +236,8 @@ impl ShareLink {
 }
 
 /// The viewer link of `asset_id` on the shared link `credential` of the server at `origin`.
+/// It contains the secret. Immich serves it with HTTP 404 to clients that do not run its web
+/// app (link previews); browsers show the asset.
 pub fn asset_url(origin: &str, credential: &Credential, asset_id: &str) -> String {
     format!(
         "{}/{}/{}/photos/{}",
@@ -234,6 +246,12 @@ pub fn asset_url(origin: &str, credential: &Credential, asset_id: &str) -> Strin
         url_encode(credential.secret()),
         url_encode(asset_id)
     )
+}
+
+/// The link of `asset_id` for someone logged in to the server: `<origin>/photos/<id>`. It holds
+/// no secret, so it is what history keeps.
+pub fn private_asset_url(origin: &str, asset_id: &str) -> String {
+    format!("{}/photos/{}", origin.trim_end_matches('/'), url_encode(asset_id))
 }
 
 /// Replace every occurrence of `secret` (and its percent-encoded form) in `text`.
@@ -299,6 +317,9 @@ impl ImmichConfig {
 pub struct ImmichUploader {
     cfg: ImmichConfig,
     origin: String,
+    /// The credential whose link was last read from `GET /api/shared-links/me` and allows
+    /// uploads; see [`ImmichUploader::verify_link`].
+    verified: Arc<Mutex<Option<Credential>>>,
 }
 
 /// Normalise `server` to an origin, refusing paths (Immich has no sub-path support).
@@ -354,8 +375,14 @@ fn parse_version(v: &Value) -> Option<(u64, u64, u64)> {
     ))
 }
 
+/// RFC 3339 UTC with milliseconds. A time chrono cannot represent (a broken sync tool can set
+/// an mtime thousands of years away) becomes now: `DateTime::from(SystemTime)` would panic.
 fn rfc3339(t: SystemTime) -> String {
-    DateTime::<Utc>::from(t).to_rfc3339_opts(SecondsFormat::Millis, true)
+    i64::try_from(unix_millis(t))
+        .ok()
+        .and_then(DateTime::<Utc>::from_timestamp_millis)
+        .unwrap_or_else(Utc::now)
+        .to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 fn unix_millis(t: SystemTime) -> i128 {
@@ -394,7 +421,7 @@ impl ImmichUploader {
                 "Immich needs the secret name of the share link's key or slug",
             ));
         }
-        Ok(Self { cfg, origin })
+        Ok(Self { cfg, origin, verified: Arc::default() })
     }
 
     /// The server origin.
@@ -437,11 +464,14 @@ impl ImmichUploader {
 
     /// Map a failed upload response. Every server text is redacted.
     fn upload_error(resp: &HttpResponse, secret: &str) -> UploadError {
-        let message = server_message(&resp.text).map(|m| redact(&m, secret));
+        let raw = server_message(&resp.text);
+        // Classified on the server's own text: redacting first can cut words apart when the
+        // secret is a short slug ("a" turns "Invalid" into "Inv<redacted>lid").
+        let lower = raw.as_deref().unwrap_or_default().to_ascii_lowercase();
+        let message = raw.map(|m| redact(&m, secret));
         let code = resp.status.as_u16();
         match code {
             401 => {
-                let lower = message.as_deref().unwrap_or_default().to_ascii_lowercase();
                 let text = if lower.contains("password") {
                     PASSWORD_LINKS
                 } else if lower.contains("invalid")
@@ -500,6 +530,7 @@ impl ImmichUploader {
         extra.insert("status".to_owned(), status);
         Ok(UploadResult {
             url: asset_url(&self.origin, cred, id),
+            stored_url: Some(private_asset_url(&self.origin, id)),
             delivery: crate::Delivery::Remote,
             thumbnail_url: None,
             deletion_url: None,
@@ -507,6 +538,81 @@ impl ImmichUploader {
             uploader_name: self.cfg.name.clone(),
             extra,
         })
+    }
+
+    /// Read the share link with `GET /api/shared-links/me` and refuse what an upload must not
+    /// build on: an invalid, deleted or expired link, one without upload permission, and a
+    /// password protected one. Immich v3.4.2 accepts share-key uploads to a password protected
+    /// link without the password; that is a server-side bypass, not a feature, so it is not
+    /// relied on. The answer echoes the key: it is never kept or shown verbatim.
+    async fn link_info(
+        &self,
+        ctx: &UploadContext,
+        cred: &Credential,
+    ) -> Result<Value, UploadError> {
+        let headers = Self::auth_headers(cred)?;
+        let rb = ctx.http.get(self.api("/shared-links/me")).headers(headers);
+        let resp = http::fetch(ctx, rb, None).await.map_err(|e| redact_error(e, cred.secret()))?;
+        if !resp.is_success() {
+            let raw = server_message(&resp.text);
+            let lower = raw.as_deref().unwrap_or_default().to_ascii_lowercase();
+            return Err(match resp.status.as_u16() {
+                401 if lower.contains("password") => {
+                    UploadError::Auth { message: PASSWORD_LINKS.to_owned() }
+                }
+                401 | 403 | 404 => UploadError::Auth { message: INVALID_LINK.to_owned() },
+                // Nothing is uploaded by this call, so no upload advice (400, 413) either.
+                _ => redact_error(
+                    resp.to_error(raw.map(|m| redact(&m, cred.secret()))),
+                    cred.secret(),
+                ),
+            });
+        }
+        let v: Value = serde_json::from_str(&resp.text).map_err(|_| {
+            UploadError::invalid_response(format!(
+                "{} answered GET /api/shared-links/me with something that is not JSON",
+                self.origin
+            ))
+        })?;
+        if v.get("password").and_then(Value::as_str).is_some_and(|p| !p.is_empty()) {
+            return Err(UploadError::Auth { message: PASSWORD_LINKS.to_owned() });
+        }
+        if let Some(exp) = v.get("expiresAt").and_then(Value::as_str)
+            && let Ok(t) = DateTime::parse_from_rfc3339(exp)
+            && t.with_timezone(&Utc) <= Utc::now()
+        {
+            return Err(UploadError::Auth {
+                message: format!(
+                    "the share link expired on {}",
+                    t.with_timezone(&Utc).to_rfc3339_opts(SecondsFormat::Secs, true)
+                ),
+            });
+        }
+        if v.get("allowUpload").and_then(Value::as_bool) != Some(true) {
+            return Err(UploadError::Auth {
+                message: format!(
+                    "{NO_UPLOADS}; enable \"Allow public user to upload\" on the link in Immich"
+                ),
+            });
+        }
+        Ok(v)
+    }
+
+    /// [`Self::link_info`] once per credential: the first upload (or a check) reads the link,
+    /// later uploads with the same key or slug do not. A 401 on upload forgets it, so a link
+    /// that lost its upload permission or gained a password is read again.
+    async fn verify_link(&self, ctx: &UploadContext, cred: &Credential) -> Result<(), UploadError> {
+        let known =
+            self.verified.lock().unwrap_or_else(PoisonError::into_inner).as_ref() == Some(cred);
+        if !known {
+            self.link_info(ctx, cred).await?;
+            self.remember(Some(cred));
+        }
+        Ok(())
+    }
+
+    fn remember(&self, cred: Option<&Credential>) {
+        *self.verified.lock().unwrap_or_else(PoisonError::into_inner) = cred.cloned();
     }
 
     async fn server_version(&self, ctx: &UploadContext) -> Result<(u64, u64, u64), UploadError> {
@@ -613,6 +719,7 @@ impl Uploader for ImmichUploader {
         }
         let cred = self.credential(ctx)?;
         let mut headers = Self::auth_headers(&cred)?;
+        self.verify_link(ctx, &cred).await?;
         let mtime = match &req.source {
             UploadSource::Path(p) => tokio::fs::metadata(p)
                 .await
@@ -648,6 +755,10 @@ impl Uploader for ImmichUploader {
         let resp =
             http::fetch(ctx, rb, Some(&fault)).await.map_err(|e| redact_error(e, cred.secret()))?;
         if !resp.is_success() {
+            if resp.status.as_u16() == 401 {
+                // The link changed since it was read; read it again before the next upload.
+                self.remember(None);
+            }
             return Err(Self::upload_error(&resp, cred.secret()));
         }
         self.parse_success(&resp, &cred)
@@ -656,7 +767,8 @@ impl Uploader for ImmichUploader {
     async fn check(&self, ctx: &UploadContext) -> Result<Option<CheckReport>, UploadError> {
         ctx.check_cancelled()?;
         let cred = self.credential(ctx)?;
-        let headers = Self::auth_headers(&cred)?;
+        // A key or slug that cannot be sent fails before any request.
+        Self::auth_headers(&cred)?;
         let version = self.server_version(ctx).await?;
         let shown = format!("v{}.{}.{}", version.0, version.1, version.2);
         if version < MIN_SERVER_VERSION {
@@ -665,47 +777,9 @@ impl Uploader for ImmichUploader {
                 "Immich {shown} is too old; uploads need Immich v{a}.{b}.{c} or newer"
             )));
         }
-        let rb = ctx.http.get(self.api("/shared-links/me")).headers(headers);
-        let resp = http::fetch(ctx, rb, None).await.map_err(|e| redact_error(e, cred.secret()))?;
-        if !resp.is_success() {
-            let message = server_message(&resp.text).unwrap_or_default().to_ascii_lowercase();
-            return Err(match resp.status.as_u16() {
-                401 if message.contains("password") => {
-                    UploadError::Auth { message: PASSWORD_LINKS.to_owned() }
-                }
-                401 | 403 | 404 => UploadError::Auth { message: INVALID_LINK.to_owned() },
-                _ => Self::upload_error(&resp, cred.secret()),
-            });
-        }
-        // The answer echoes the key; nothing of it is kept verbatim.
-        let v: Value = serde_json::from_str(&resp.text).map_err(|_| {
-            UploadError::invalid_response(format!(
-                "{} answered GET /api/shared-links/me with something that is not JSON",
-                self.origin
-            ))
-        })?;
-        if v.get("password").and_then(Value::as_str).is_some_and(|p| !p.is_empty()) {
-            return Err(UploadError::Auth { message: PASSWORD_LINKS.to_owned() });
-        }
+        let v = self.link_info(ctx, &cred).await?;
+        self.remember(Some(&cred));
         let expires_at = v.get("expiresAt").and_then(Value::as_str).map(str::to_owned);
-        if let Some(exp) = &expires_at
-            && let Ok(t) = DateTime::parse_from_rfc3339(exp)
-            && t.with_timezone(&Utc) <= Utc::now()
-        {
-            return Err(UploadError::Auth {
-                message: format!(
-                    "the share link expired on {}",
-                    t.with_timezone(&Utc).to_rfc3339_opts(SecondsFormat::Secs, true)
-                ),
-            });
-        }
-        if v.get("allowUpload").and_then(Value::as_bool) != Some(true) {
-            return Err(UploadError::Auth {
-                message: format!(
-                    "{NO_UPLOADS}; enable \"Allow public user to upload\" on the link in Immich"
-                ),
-            });
-        }
         let link_type = v.get("type").and_then(Value::as_str).map(str::to_owned);
         let album = v.get("album").filter(|a| a.is_object());
         let album_name = album
@@ -714,7 +788,8 @@ impl Uploader for ImmichUploader {
             .map(|n| redact(n, cred.secret()));
         let album_id = album.and_then(|a| a.get("id")).and_then(Value::as_str).map(str::to_owned);
         let target = match (&album_name, link_type.as_deref()) {
-            (Some(n), _) => format!("album \"{n}\""),
+            (Some(n), Some("INDIVIDUAL")) => format!("album \"{n}\" (an individual shared link)"),
+            (Some(n), _) => format!("album \"{n}\" (an album shared link)"),
             (None, Some("INDIVIDUAL")) => "an individual shared link".to_owned(),
             (None, _) => "the shared link".to_owned(),
         };
@@ -768,6 +843,11 @@ mod tests {
         let before = SystemTime::UNIX_EPOCH - Duration::from_millis(1500);
         assert_eq!(unix_millis(before), -1500);
         assert_eq!(rfc3339(before), "1969-12-31T23:59:58.500Z");
+        // Out of chrono's range: now, instead of a panic.
+        let far = SystemTime::UNIX_EPOCH + Duration::from_hours(2_500_000_000);
+        let now = rfc3339(far);
+        assert!(now.starts_with("20"), "{now}");
+        assert!(form_fields("a.png", 1, far, DEVICE_ID)[0].1.starts_with("kielbox-a.png-1-"));
     }
 
     #[test]
