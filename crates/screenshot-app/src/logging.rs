@@ -5,8 +5,8 @@
 //!   never stalls a hotkey. `RUST_LOG` overrides the filter.
 //! * The **terminal** gets output only with `--foreground` or `-v` (a tray app started from a
 //!   launcher has no terminal to speak of); the level follows the number of `-v`.
-//! * The **panic hook** writes the panic, location and a backtrace to the log and shows a
-//!   notification, then lets the default behaviour continue: in a release build with
+//! * The **panic hook** (shared with the desktop app, in `telemetry`) appends the panic, location
+//!   and a backtrace to `<data dir>/logs/panic.log`, notes it in the log, shows a notification, then lets the default behaviour continue: in a release build with
 //!   `panic = "abort"` that ends the process (an in-flight recording is fragmented MP4 for
 //!   exactly that reason); in other profiles the panic unwinds and the supervisor turns it into a
 //!   failed run.
@@ -119,24 +119,28 @@ pub fn init(data_dir: &Path, args: &Args) -> LogGuard {
     LogGuard { file: guard, dir }
 }
 
+/// The file the panic hook appends to, next to the daily logs. Written directly rather than
+/// through the non-blocking log writer, which `panic = "abort"` would cut off.
+pub fn panic_log(dir: &Path) -> std::path::PathBuf {
+    dir.join("panic.log")
+}
+
 /// Logs panics (with a backtrace) and tells the user. See the module docs.
-pub fn install_panic_hook(notifier: Arc<DaemonNotifier>) {
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let backtrace = std::backtrace::Backtrace::force_capture();
-        tracing::error!("screenshot-app panicked: {info}\n{backtrace}");
-        let text = info.to_string();
+pub fn install_panic_hook(log_dir: &Path, notifier: Arc<DaemonNotifier>) {
+    telemetry::install_panic_hook(Some(panic_log(log_dir)), move |text| {
+        let text = text.to_owned();
         let n = Arc::clone(&notifier);
-        // Never notify from the panicking thread: the notifier may itself be what broke.
+        // Never log or notify from the panicking thread: the subscriber or the notifier may
+        // itself be what broke (and could be holding a lock).
         let _ = std::thread::Builder::new().name("ssx-panic-notice".into()).spawn(move || {
+            tracing::error!("screenshot-app panicked: {text} (backtrace in panic.log)");
             n.say(
                 workflows::workflow::NotificationLevel::Error,
                 "ssx hit an internal error",
-                &format!("{text}\nThe details are in the ssx log file."),
+                &format!("{text}\nThe details are in the ssx log folder."),
             );
         });
-        previous(info);
-    }));
+    });
 }
 
 #[cfg(test)]

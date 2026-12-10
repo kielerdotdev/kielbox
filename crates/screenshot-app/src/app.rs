@@ -842,7 +842,7 @@ pub fn run(args: Args) -> ExitCode {
         }
     };
     tracing::info!("{}", describe_paths(app.paths(), &app.settings_file));
-    logging::install_panic_hook(Arc::clone(&app.notifier));
+    logging::install_panic_hook(&_log.dir, Arc::clone(&app.notifier));
 
     // IPC.
     let handler = Arc::new(IpcHandler::new(
