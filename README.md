@@ -37,6 +37,10 @@ root with `--working-directory "C:\path\to\existing-data"` on each launch.
 **Capture folder** changes only the recordings location, not the whole workspace.
 Native installer and migration acceptance remain pending.
 
+Coming from ShareX? **Settings → Storage → Import from ShareX…** (or `ssx import sharex`)
+brings hotkeys, uploaders, credentials and history over after showing a report; ShareX's
+files are only read. See [Importing a ShareX setup](docs/IMPORT_SHAREX.md).
+
 Installed builds check for updates in the background. **Settings → App → Updates**
 lets you check, download, and restart to update. Updates and quit wait for capture, jobs and editable recovery checkpoints.
 See the [desktop status](docs/STATUS.md) for validation limits. Closing the window leaves the app in the tray; choose **Quit
@@ -63,7 +67,7 @@ installer requires .NET or a PowerShell launcher.
 
 ## Details
 
-[Utilities](docs/UTILITIES.md) · [Development](docs/DEVELOPMENT.md) ·
+[Utilities](docs/UTILITIES.md) · [Import from ShareX](docs/IMPORT_SHAREX.md) · [Development](docs/DEVELOPMENT.md) ·
 [Desktop status](docs/STATUS.md) · [Dependencies and licenses](THIRD_PARTY.md)
 
 The desktop app is GPL-3.0-or-later. Original RCR core packages are Apache-2.0.

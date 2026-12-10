@@ -46,6 +46,7 @@ desktop app does not use it. Nothing has been built or run on macOS.
 | Image annotation editor | Rune | Not started | Not wired | Not wired |
 | Video editor and export | Yes (FFmpeg) | Not started | Not wired; editor-core tests pass | Not wired |
 | Disk usage | Directory and NTFS scanner | Not started | Directory scanner; not wired in a UI | Same as X11 |
+| ShareX settings import ([details](IMPORT_SHAREX.md)) | Yes, CLI and Settings → Storage; DPAPI secrets decrypted; not yet run against a real ShareX install | Not started | Builds and tests with synthetic fixtures; DPAPI secrets reported, not decrypted | Same as X11 |
 | Developer cleanup CLI (`clean`) | Yes | Not started | Builds and tests | Same as X11 |
 | Kielbox Cloud upload | Yes, unvalidated on Windows | Not started | Client library only | Client library only |
 | File-manager integration | Backend only (Send To, sparse package) | Code only, never built | Backend only (Nautilus, Dolphin, Nemo, Thunar) | Same as X11 |

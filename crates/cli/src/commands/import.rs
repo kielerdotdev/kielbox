@@ -1,5 +1,5 @@
-//! `ssx import sharex`: bring an existing ShareX setup over (one way, ShareX files are only
-//! read).
+//! `ssx import sharex`: bring an existing `ShareX` setup over. One way: the `ShareX` files
+//! are only read.
 
 use std::io::{BufRead as _, IsTerminal as _};
 
