@@ -90,6 +90,14 @@ pub struct OverlayOptions {
     pub timeout_ms: Option<u64>,
     /// Backend override.
     pub backend: BackendPreference,
+    /// Rectangle mode: Shift+press or `M` adds further regions, confirmed as
+    /// [`SelectionShape::Regions`]. Off for callers that need one rectangle (screencasts).
+    #[serde(default = "multi_region_default")]
+    pub multi_region: bool,
+}
+
+const fn multi_region_default() -> bool {
+    true
 }
 
 impl Default for OverlayOptions {
@@ -106,6 +114,7 @@ impl Default for OverlayOptions {
             ui_scale: UiScale::Auto,
             timeout_ms: None,
             backend: BackendPreference::Auto,
+            multi_region: true,
         }
     }
 }
@@ -133,6 +142,9 @@ pub enum SelectionShape {
     Ellipse,
     /// Closed polygon (desktop pixels); the rectangle is its bounding box.
     Freeform(Vec<Point>),
+    /// Several rectangles (desktop pixels); the rectangle is their bounding box and the
+    /// pixels between them are outside the selection (multi-region capture).
+    Regions(Vec<Rect>),
 }
 
 /// A confirmed region.
@@ -156,6 +168,7 @@ impl Selection {
             SelectionShape::Rect => true,
             SelectionShape::Ellipse => crate::model::geometry::in_ellipse(self.rect, p),
             SelectionShape::Freeform(pts) => crate::model::geometry::in_polygon(pts, p),
+            SelectionShape::Regions(rects) => rects.iter().any(|r| r.contains(p)),
         }
     }
 
@@ -163,6 +176,10 @@ impl Selection {
     /// for cropping a frame to the shape.
     pub fn mask(&self) -> Vec<u8> {
         use crate::model::geometry::{ellipse_span, polygon_spans};
+        if let SelectionShape::Regions(rects) = &self.shape {
+            let size = (self.rect.width, self.rect.height);
+            return crate::model::regions::coverage_mask(rects, self.rect, size);
+        }
         let (w, h) = (self.rect.width as usize, self.rect.height as usize);
         let mut out = vec![0u8; w * h];
         let x0 = i64::from(self.rect.x);
@@ -172,6 +189,7 @@ impl Selection {
                 SelectionShape::Rect => vec![(x0, x0 + w as i64)],
                 SelectionShape::Ellipse => ellipse_span(self.rect, y).into_iter().collect(),
                 SelectionShape::Freeform(pts) => polygon_spans(pts, y),
+                SelectionShape::Regions(_) => Vec::new(),
             };
             for (a, b) in spans {
                 let (a, b) =
@@ -355,5 +373,25 @@ mod tests {
         };
         let json = serde_json::to_string(&o).unwrap();
         assert_eq!(serde_json::from_str::<OverlayOptions>(&json).unwrap(), o);
+        // Options from a helper built before `multi_region` existed still parse.
+        let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
+        old.as_object_mut().unwrap().remove("multi_region");
+        let parsed: OverlayOptions = serde_json::from_value(old).unwrap();
+        assert!(parsed.multi_region);
+    }
+
+    #[test]
+    fn multi_region_selection_contains_and_masks_only_its_regions() {
+        let parts = vec![Rect::new(0, 0, 2, 1), Rect::new(3, 1, 1, 1)];
+        let sel = Selection {
+            rect: Rect::new(0, 0, 4, 2),
+            shape: SelectionShape::Regions(parts),
+            snapped_window: None,
+        };
+        assert!(sel.contains(Point::new(1, 0)) && sel.contains(Point::new(3, 1)));
+        assert!(!sel.contains(Point::new(2, 0)) && !sel.contains(Point::new(0, 1)));
+        assert_eq!(sel.mask(), vec![255, 255, 0, 0, 0, 0, 0, 255]);
+        let json = serde_json::to_string(&sel).unwrap();
+        assert_eq!(serde_json::from_str::<Selection>(&json).unwrap(), sel);
     }
 }

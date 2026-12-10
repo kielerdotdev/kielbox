@@ -12,7 +12,7 @@ recording, project, settings and installation formats.
 | Library | Background scanning, imports, search, filters, favorites, open, 100-item paging, persistent Trash recovery, visible-page thumbnails with video length |
 | Capture | NVIDIA AV1 recording, instant replay/save, display/audio selectors, saved endpoint identities, GPU preview |
 | Screencast | Existing WGC/FFmpeg worker with primary display, region, window and screen targets picked on the frozen-screen selector; optional 3/5/10 s countdown (Esc cancels); click-through region outline and capture-excluded floating controls (elapsed time, pause/resume, stop); finalization |
-| Screenshots | Full desktop and active window save straight to the library. Region capture freezes the monitor under the pointer in a Rune overlay: drag to select, move/resize it, annotate with the toolbar under the selection, then copy, save or open in the editor. The overlay starts on the previous region; **Last region** (Capture page, command palette) saves that region again without an overlay. Multi-display region selection snaps to windows, client areas and child controls, and supports a keyboard cursor |
+| Screenshots | Full desktop and active window save straight to the library. Region capture freezes the monitor under the pointer in a Rune overlay: drag to select or click the highlighted window, client area or child control, move/resize it, annotate with the toolbar under the selection (including annotation select with curve handles and the smart eraser), then copy, save or open in the editor. Before a selection, arrows move a keyboard cursor (Shift: 10 px) and Space/Enter start and end a pixel-exact selection. Shift at the press (or the add-regions toggle) keeps the selection and adds another region; Delete/Backspace removes the last; the capture is the regions' bounding box with everything else transparent. The overlay starts on the previous region; **Last region** (Capture page, command palette) saves that region again without an overlay. Multi-display region selection has the same snapping, keyboard cursor and multi-region capture (Shift at the press or `M`); screencast target picking stays single-region |
 | Scrolling capture | **Scrolling capture** (Capture page, command palette) picks a region or window on the frozen screen, hides Kielbox, scrolls it (mouse wheel, scroll messages or Page Down; settle delay, max frames, optional scroll to top) and stitches one tall screenshot. Scrollbar margins, sticky headers/footers and a blinking caret are ignored; frames that do not line up are reused and reported as partial. Esc or Cancel stops it. Saved to the library, optionally opened in the editor. Windows only |
 | Screen tools | Screen ruler (rectangle size, diagonal and angle, or edge-to-edge runs of similar colour) and screen colour picker on the frozen desktop; results go to the clipboard |
 | Video editor | Load/validate existing edits, preview/playback, frame seeking, split/delete, drag-to-trim grips with ripple (one undo step), audio mute, undo/redo, autosave and MP4 export |
@@ -71,6 +71,10 @@ desktop app does not use it. Nothing has been built or run on macOS.
   input there). On Windows the stitcher is unit tested with synthetic targets, but synthetic
   input, smooth-scrolling apps, lazy-loaded pages and mixed-DPI layouts are not yet validated
   on hardware. Horizontal scrolling is not implemented.
+- Region overlay snapping, keyboard cursor and multi-region capture are covered by unit tests
+  only; they still need validation on Windows hardware and mixed-DPI layouts. The
+  multi-region fill is always transparent (no setting yet), and apps that ignore clipboard
+  alpha may show the gaps as black.
 - Pin-to-screen overlays and radial/treemap disk views. Last region is remembered for the
   current session only (not across restarts) and has no default global shortcut.
   OCR/QR capture handoff and utility-specific forms are implemented. Region

@@ -832,7 +832,7 @@ fn arb_op() -> impl Strategy<Value = Op> {
         2 => (-50i32..1100, -50i32..900, 0u8..3).prop_map(|(x, y, b)| Op::Down(x, y, b)),
         2 => (-50i32..1100, -50i32..900, 0u8..3).prop_map(|(x, y, b)| Op::Up(x, y, b)),
         1 => (-3i32..4).prop_map(Op::Wheel),
-        3 => (0u8..14, any::<bool>()).prop_map(|(k, p)| Op::Key(k, p)),
+        3 => (0u8..16, any::<bool>()).prop_map(|(k, p)| Op::Key(k, p)),
         1 => Just(Op::Leave),
     ]
 }
@@ -871,6 +871,8 @@ fn to_event(op: &Op, t: u64) -> InputEvent {
                 Key::Char('c'),
                 Key::Char('x'),
                 Key::Other,
+                Key::Char('m'),
+                Key::Delete,
             ][usize::from(k)];
             InputEvent::Key(KeyEvent { key, pressed })
         }
@@ -917,9 +919,19 @@ proptest! {
                 (None, Some(b)) => finished_seen = Some(b.clone()),
                 (None, None) => {}
             }
-            if let Some(Finish::Selected { rect, .. }) = m.finished() {
+            for r in m.regions() {
+                prop_assert!(!r.is_empty() && r.intersect(B) == Some(*r), "region {:?}", r);
+            }
+            if mode != SelectMode::Rect {
+                prop_assert!(m.regions().is_empty() && !m.multi_region());
+            }
+            if let Some(Finish::Selected { rect, shape, .. }) = m.finished() {
                 prop_assert!(!rect.is_empty());
                 prop_assert_eq!(rect.intersect(B), Some(*rect));
+                if let FinishShape::Regions(parts) = shape {
+                    prop_assert!(parts.len() >= 2);
+                    prop_assert_eq!(super::regions::bounding(parts), Some(*rect));
+                }
             }
             if let Some(Finish::Measured(ms)) = m.finished() {
                 prop_assert!(!ms.rect.is_empty());
@@ -1276,4 +1288,157 @@ fn colour_picker_shows_the_loupe_even_when_disabled() {
     let mut m = model_with(B, vec![], vec![], o);
     mv(&mut m, 300, 300);
     assert!(m.scene().loupe.is_some());
+}
+
+// ---------------------------------------------------------------- multi-region
+
+fn regions_of(m: &SelectionModel) -> (Rect, Vec<Rect>) {
+    match m.finished() {
+        Some(Finish::Selected { rect, shape: FinishShape::Regions(parts), window: None }) => {
+            (*rect, parts.clone())
+        }
+        other => panic!("expected a multi-region selection, got {other:?}"),
+    }
+}
+
+#[test]
+fn shift_press_adds_regions_and_enter_returns_their_bounding_box() {
+    let mut m = model(SelectMode::Rect);
+    drag(&mut m, (10, 10), (110, 60));
+    shift(&mut m, true);
+    drag(&mut m, (300, 200), (400, 300));
+    shift(&mut m, false);
+    assert_eq!(m.regions(), &[Rect::new(10, 10, 100, 50)]);
+    assert_eq!(m.selection(), Some(Rect::new(300, 200, 100, 100)));
+    let scene = m.scene();
+    assert_eq!(scene.regions, vec![Rect::new(10, 10, 100, 50)]);
+    assert!(scene.label.is_some_and(|l| l.lines.iter().any(|t| t == "2 regions")));
+    key(&mut m, Key::Enter);
+    let (rect, parts) = regions_of(&m);
+    assert_eq!(rect, Rect::new(10, 10, 390, 290));
+    assert_eq!(parts, vec![Rect::new(10, 10, 100, 50), Rect::new(300, 200, 100, 100)]);
+}
+
+#[test]
+fn without_shift_or_multi_mode_a_drag_still_replaces_the_selection() {
+    let mut m = model(SelectMode::Rect);
+    drag(&mut m, (10, 10), (110, 60));
+    drag(&mut m, (300, 200), (400, 300));
+    assert!(m.regions().is_empty());
+    key(&mut m, Key::Enter);
+    assert_eq!(selected(&m), Rect::new(300, 200, 100, 100));
+    assert!(matches!(m.finished(), Some(Finish::Selected { shape: FinishShape::Rect, .. })));
+}
+
+#[test]
+fn m_toggles_multi_mode_and_delete_removes_the_last_region() {
+    let mut m = model(SelectMode::Rect);
+    key(&mut m, Key::Char('m'));
+    assert!(m.multi_region());
+    drag(&mut m, (10, 10), (20, 20));
+    drag(&mut m, (30, 30), (40, 40));
+    drag(&mut m, (50, 50), (60, 60));
+    assert_eq!(m.regions().len(), 2);
+    key(&mut m, Key::Delete);
+    assert_eq!(m.selection(), Some(Rect::new(30, 30, 10, 10)));
+    assert_eq!(m.regions(), &[Rect::new(10, 10, 10, 10)]);
+    key(&mut m, Key::Delete);
+    key(&mut m, Key::Delete);
+    assert_eq!(m.selection(), None);
+    assert!(m.regions().is_empty());
+    key(&mut m, Key::Delete); // nothing left: harmless
+    assert_eq!(m.finished(), None);
+    // Off again: a single region confirms as a plain rectangle.
+    key(&mut m, Key::Char('m'));
+    drag(&mut m, (10, 10), (20, 20));
+    key(&mut m, Key::Enter);
+    assert!(matches!(m.finished(), Some(Finish::Selected { shape: FinishShape::Rect, .. })));
+}
+
+#[test]
+fn multi_mode_window_clicks_add_regions_instead_of_confirming() {
+    let mut m = windows_model(SelectMode::Rect);
+    key(&mut m, Key::Char('m'));
+    mv(&mut m, 150, 150);
+    down_at(&mut m, 150, 150, 0);
+    up(&mut m, 150, 150);
+    assert_eq!(m.finished(), None);
+    assert_eq!(m.selection(), Some(Rect::new(100, 100, 300, 200)));
+    // Outside the selection, over the back window: adds it.
+    mv(&mut m, 600, 500);
+    down_at(&mut m, 600, 500, 1000);
+    up(&mut m, 600, 500);
+    assert_eq!(m.regions(), &[Rect::new(100, 100, 300, 200)]);
+    assert_eq!(m.selection(), Some(Rect::new(50, 50, 600, 500)));
+    key(&mut m, Key::Enter);
+    let (rect, parts) = regions_of(&m);
+    assert_eq!(rect, Rect::new(50, 50, 600, 500));
+    assert_eq!(parts.len(), 2);
+}
+
+#[test]
+fn an_empty_multi_drag_and_right_click_behave() {
+    let mut m = model(SelectMode::Rect);
+    drag(&mut m, (10, 10), (110, 60));
+    shift(&mut m, true);
+    drag(&mut m, (300, 200), (400, 300));
+    // A Shift click (no drag, no window) keeps both regions as they are.
+    down_at(&mut m, 700, 700, 50_000);
+    up(&mut m, 700, 700);
+    shift(&mut m, false);
+    assert_eq!(m.regions().len(), 1);
+    assert_eq!(m.selection(), Some(Rect::new(300, 200, 100, 100)));
+    right_click(&mut m, 5, 5);
+    assert!(m.regions().is_empty() && m.selection().is_none());
+    assert_eq!(m.finished(), None, "the first right-click only clears");
+}
+
+#[test]
+fn keyboard_multi_region_with_shift_space() {
+    let mut m = model(SelectMode::Rect);
+    key(&mut m, Key::Char('m'));
+    key(&mut m, Key::Right); // cursor to the primary centre + 1
+    key(&mut m, Key::Space);
+    for _ in 0..5 {
+        key(&mut m, Key::Right);
+        key(&mut m, Key::Down);
+    }
+    key(&mut m, Key::Space);
+    let first = m.selection().unwrap();
+    assert_eq!((first.width, first.height), (5, 5));
+    // Space with a selection in multi mode keeps it and starts the next at the cursor.
+    key(&mut m, Key::Space);
+    assert_eq!(m.regions(), &[first]);
+    for _ in 0..3 {
+        key(&mut m, Key::Right);
+    }
+    key(&mut m, Key::Down);
+    key(&mut m, Key::Space);
+    assert_eq!(m.selection().map(|r| (r.width, r.height)), Some((3, 1)));
+    key(&mut m, Key::Enter);
+    assert_eq!(regions_of(&m).1.len(), 2);
+}
+
+#[test]
+fn multi_region_is_rect_mode_only() {
+    for mode in [SelectMode::Ellipse, SelectMode::Ruler] {
+        let mut m = model(mode);
+        key(&mut m, Key::Char('m'));
+        assert!(!m.multi_region());
+        drag(&mut m, (10, 10), (110, 60));
+        shift(&mut m, true);
+        drag(&mut m, (300, 200), (400, 300));
+        assert!(m.regions().is_empty());
+    }
+}
+
+#[test]
+fn callers_can_turn_multi_region_off() {
+    let o = OverlayOptions { multi_region: false, ..opts(SelectMode::Rect) };
+    let mut m = model_with(B, vec![], vec![], o);
+    key(&mut m, Key::Char('m'));
+    drag(&mut m, (10, 10), (110, 60));
+    shift(&mut m, true);
+    drag(&mut m, (300, 200), (400, 300));
+    assert!(m.regions().is_empty() && !m.multi_region());
 }

@@ -82,6 +82,8 @@ pub struct Scene {
     pub cutout: Cutout,
     /// Committed or in-progress selection rectangle.
     pub selection: Option<Rect>,
+    /// Multi-region capture: further bright rectangles (outlined, no handles).
+    pub regions: Vec<Rect>,
     /// Draw resize handles on `selection`.
     pub handles: bool,
     /// Handle currently being dragged.
@@ -112,6 +114,7 @@ impl Scene {
             ui_scale: 1.0,
             cutout: Cutout::Rect,
             selection: None,
+            regions: Vec::new(),
             handles: false,
             active_handle: None,
             freeform: Vec::new(),

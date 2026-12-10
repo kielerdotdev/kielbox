@@ -62,6 +62,8 @@ pub enum Key {
     Tab,
     /// Move-while-dragging.
     Space,
+    /// Delete or Backspace (removes the last region of a multi-region selection).
+    Delete,
     /// Arrow left.
     Left,
     /// Arrow right.

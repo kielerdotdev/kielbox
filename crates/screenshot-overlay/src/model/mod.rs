@@ -5,6 +5,8 @@
 //! * [`scene`]: [`Scene`], what a frame shows, plus layout helpers (labels, loupe).
 //! * [`damage`]: dirty rectangles between two scenes.
 //! * [`geometry`]: handles, snapping, rectangle subtraction, shape masks.
+//! * [`regions`]: window snapping, multi-region composition and the keyboard cursor, shared
+//!   with the desktop app's inline overlay.
 //!
 //! Nothing in here touches a window, a clock or a pixel buffer, so all of it is unit and
 //! property tested headlessly.
@@ -12,6 +14,7 @@
 pub mod damage;
 pub mod events;
 pub mod geometry;
+pub mod regions;
 pub mod scene;
 pub mod state;
 

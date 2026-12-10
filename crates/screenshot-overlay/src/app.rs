@@ -171,6 +171,7 @@ impl OverlayApp {
                     FinishShape::Rect => SelectionShape::Rect,
                     FinishShape::Ellipse => SelectionShape::Ellipse,
                     FinishShape::Freeform(p) => SelectionShape::Freeform(p.clone()),
+                    FinishShape::Regions(r) => SelectionShape::Regions(r.clone()),
                 },
                 snapped_window: window.and_then(|i| self.windows.get(i).cloned()),
             }),

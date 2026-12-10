@@ -10,6 +10,7 @@ use crate::model::{Key, Modifiers};
 
 /// Virtual-key codes (`winuser.h`).
 mod vk {
+    pub const BACK: u32 = 0x08;
     pub const TAB: u32 = 0x09;
     pub const RETURN: u32 = 0x0d;
     pub const SHIFT: u32 = 0x10;
@@ -21,6 +22,7 @@ mod vk {
     pub const UP: u32 = 0x26;
     pub const RIGHT: u32 = 0x27;
     pub const DOWN: u32 = 0x28;
+    pub const DELETE: u32 = 0x2e;
     pub const LSHIFT: u32 = 0xa0;
     pub const RSHIFT: u32 = 0xa1;
     pub const LCONTROL: u32 = 0xa2;
@@ -36,6 +38,7 @@ pub(crate) fn key_from_vk(code: u32) -> Key {
         vk::RETURN => Key::Enter,
         vk::ESCAPE => Key::Escape,
         vk::SPACE => Key::Space,
+        vk::DELETE | vk::BACK => Key::Delete,
         vk::LEFT => Key::Left,
         vk::UP => Key::Up,
         vk::RIGHT => Key::Right,
@@ -87,6 +90,8 @@ mod tests {
         assert_eq!(key_from_vk(0x43), Key::Char('c'));
         assert_eq!(key_from_vk(0x35), Key::Char('5'));
         assert_eq!(key_from_vk(0x70), Key::Other, "F1");
+        assert_eq!(key_from_vk(0x2e), Key::Delete);
+        assert_eq!(key_from_vk(0x08), Key::Delete, "Backspace");
     }
 
     #[test]

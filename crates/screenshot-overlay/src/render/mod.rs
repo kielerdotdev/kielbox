@@ -280,6 +280,11 @@ impl Renderer {
                 .copy_from_slice(&self.dimmed[src..src + row_bytes]);
         }
         let rows = |r: Rect| i64::from(r.y).max(i64::from(a.y))..r.bottom().min(a.bottom());
+        for r in &scene.regions {
+            for y in rows(*r) {
+                self.copy_bright(buf, a, y, i64::from(r.x), r.right());
+            }
+        }
         // Bright polygon of a freeform stroke.
         if scene.freeform.len() >= 3 {
             let Some(bb) = crate::model::geometry::bounding_points(&scene.freeform) else {
@@ -336,6 +341,13 @@ impl Renderer {
                 2 * s,
                 HIGHLIGHT,
             );
+        }
+
+        // Committed multi-region borders, like the selection's but without handles.
+        for r in &scene.regions {
+            let (x, y) = (i64::from(r.x) - ax, i64::from(r.y) - ay);
+            let (w, h) = (i64::from(r.width), i64::from(r.height));
+            cv.stroke_inside(x - s, y - s, w + 2 * s, h + 2 * s, s, ACCENT);
         }
 
         // Selection border (outside the selected pixels) and handles.
