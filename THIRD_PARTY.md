@@ -40,6 +40,24 @@ Reference: https://github.com/jaimitus/ClipFlow
 
 Exact dependency versions are recorded in `Cargo.lock`; each dependency retains its own license. Original RCR core packages retain Apache-2.0. The combined desktop and toolkit packages are GPL-3.0-or-later.
 
+## SFTP and FTP uploads
+
+The `upload` crate's SFTP and FTP/FTPS destinations (default features `sftp` and `ftp`) use
+pure Rust crates; no C library is linked.
+
+| Crate | Version | License | Use |
+| --- | --- | --- | --- |
+| `russh`, `russh-cryptovec`, `russh-util`, `pageant` | 0.66.x, 0.2.5 | Apache-2.0 | SSH client (server half only in tests), built with the `ring` backend instead of aws-lc-rs |
+| `russh-sftp` | 4.0.0 | Apache-2.0 | SFTP subsystem |
+| `suppaftp` | 13.1.0 | MIT OR Apache-2.0 | FTP/FTPS client on tokio with rustls (ring) |
+
+Their RustCrypto dependencies (`ssh-key` 0.7.0-rc.13, `ssh-encoding`, `ssh-cipher`, `rsa`,
+`p256`/`p384`/`p521`, `aes-gcm`, `bcrypt-pbkdf`, `argon2` and others) are MIT OR Apache-2.0;
+`curve25519-dalek` and `ed25519-dalek` are BSD-3-Clause; `fiat-crypto` is MIT OR Apache-2.0 OR
+BSD-1-Clause; `jiff` is Unlicense OR MIT; `dashmap` and `data-encoding` are MIT. All are
+compatible with GPL-3.0-or-later. The keys in `crates/upload/tests/fixtures/ssh` are
+throwaway test keys.
+
 ## Geist and Geist Mono
 
 `assets/fonts/Geist.ttf` and `GeistMono.ttf` are the Latin subsets embedded in the user-supplied `rcr Quick Editor.html` design. The source WOFF2 files were converted to TrueType containers with FontTools for Windows font loading; the outlines, family names and font metadata are retained. They are bundled under the SIL Open Font License 1.1; both original copyright notices and complete licenses from the supplied document are retained in `assets/fonts/OFL.txt`.

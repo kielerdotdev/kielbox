@@ -50,6 +50,7 @@ desktop app does not use it. Nothing has been built or run on macOS.
 | ShareX settings import ([details](IMPORT_SHAREX.md)) | Yes, CLI and Settings → Storage; DPAPI secrets decrypted; not yet run against a real ShareX install | Not started | Builds and tests with synthetic fixtures; DPAPI secrets reported, not decrypted | Same as X11 |
 | Developer cleanup CLI (`clean`) | Yes | Not started | Builds and tests | Same as X11 |
 | Kielbox Cloud upload | Yes, unvalidated on Windows | Not started | Client library only | Client library only |
+| Upload destinations library (Imgur, S3, HTTP, `.sxcu`, SFTP, FTP/FTPS) | Library and ssx settings window; not wired in the Rune app; SFTP/FTP cross-compile only | Not started | Library tests (SFTP and FTP against in-process servers; FTPS not automated) | Same as X11 |
 | File-manager integration | Backend only (Send To, sparse package) | Code only, never built | Backend only (Nautilus, Dolphin, Nemo, Thunar) | Same as X11 |
 | Installer and updates | Inno installer, preview channel | Not started | Not started | Not started |
 | Local log file and panic record | Yes (`logs/kielbox.log`) | Not started | Daemon only (`logs/panic.log`) | Same as X11 |

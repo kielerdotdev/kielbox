@@ -74,7 +74,7 @@ impl std::fmt::Display for Origin {
 pub struct UploaderInfo {
     /// Name used in settings, workflows and `--to`.
     pub name: String,
-    /// `imgur`, `s3`, `http`, `local`, `sxcu`, `shortener`, or `broken`.
+    /// `imgur`, `s3`, `http`, `local`, `sftp`, `ftp`, `sxcu`, `shortener`, or `broken`.
     pub kind: String,
     /// Where it was defined.
     pub origin: String,
@@ -125,12 +125,20 @@ impl std::fmt::Debug for UploadService {
     }
 }
 
+/// Destinations whose upload can be repeated after a connection drops mid-transfer: SFTP and
+/// FTP write the same remote path again, replacing the partial file.
+const IDEMPOTENT_KINDS: [&str; 2] = ["sftp", "ftp"];
+
 fn wrap_retry(built: Built, policy: &RetryPolicy) -> Built {
+    let idempotent = IDEMPOTENT_KINDS.contains(&built.kind);
     Built {
         kind: built.kind,
-        uploader: built
-            .uploader
-            .map(|u| Arc::new(RetryingUploader::new(u, policy.clone())) as Arc<dyn Uploader>),
+        uploader: built.uploader.map(|u| {
+            let retrying = RetryingUploader::new(u, policy.clone());
+            let retrying =
+                if idempotent { retrying.with_idempotent_requests() } else { retrying };
+            Arc::new(retrying) as Arc<dyn Uploader>
+        }),
         shortener: built.shortener,
     }
 }
