@@ -20,10 +20,11 @@ use image_types::{Monitor, Point, Rect, WindowInfo};
 
 use super::events::{InputEvent, Key, KeyEvent, Modifiers, PointerButton, PointerEvent};
 use super::geometry::{
-    Handle, bounding_points, clamp_inside, handle_at, polygon_area2, rect_from_edges, snap_value,
+    EdgeSpans, Handle, bounding_points, clamp_inside, handle_at, polygon_area2, rect_from_edges,
+    snap_value,
 };
 use super::scene::{CursorHint, Cutout, Scene, handle_size, layout_loupe, place_label, text_scale};
-use crate::types::{OverlayOptions, SelectMode, UiScale};
+use crate::types::{MeasureKind, Measurement, OverlayOptions, SelectMode, UiScale};
 
 /// Pointer travel (desktop pixels) before a press becomes a drag.
 const DRAG_THRESHOLD: i64 = 4;
@@ -39,6 +40,8 @@ pub const LOUPE_ZOOM_RANGE: (u32, u32) = (2, 24);
 const FREEFORM_MIN_STEP: i64 = 2;
 /// Cap on freeform vertices, so a pathological input cannot grow without bound.
 const FREEFORM_MAX_POINTS: usize = 20_000;
+/// Default and largest ruler edge tolerance (per channel), and one wheel notch.
+pub const EDGE_TOLERANCE: (u8, u8, u8) = (12, 128, 4);
 
 /// What the model asks the backend to do when finished.
 #[derive(Debug, Clone, PartialEq)]
@@ -58,8 +61,10 @@ pub enum Finish {
     Window(usize),
     /// Index into the monitor list.
     Monitor(usize),
-    /// `C` was pressed at this pixel.
+    /// `C` was pressed at this pixel (or it was picked in colour-picker mode).
     PickColor(Point),
+    /// A ruler measurement.
+    Measured(Measurement),
 }
 
 /// Mask shape of a finished selection.
@@ -163,6 +168,17 @@ pub struct SelectionModel {
     last_click: Option<(Point, u64)>,
     points: Vec<Point>,
     finish: Option<Finish>,
+    /// The cursor was last placed with the arrow keys, not the pointer.
+    kbd_cursor: bool,
+    /// The selection in `Phase::Creating` follows the keyboard cursor (started with
+    /// Space/Enter), not a held button.
+    kbd_drag: bool,
+    /// Ruler: per-channel tolerance of the edge runs.
+    tolerance: u8,
+    /// Ruler: edge runs at the cursor, supplied by the owner of the pixels.
+    edges: Option<EdgeSpans>,
+    /// Ruler: the drag that made the selection went left / up (the measured direction).
+    flip: (bool, bool),
 }
 
 impl SelectionModel {
@@ -192,6 +208,11 @@ impl SelectionModel {
             last_click: None,
             points: Vec::new(),
             finish: None,
+            kbd_cursor: false,
+            kbd_drag: false,
+            tolerance: EDGE_TOLERANCE.0,
+            edges: None,
+            flip: (false, false),
             cfg,
         };
         if m.is_region_mode()
@@ -203,8 +224,66 @@ impl SelectionModel {
         m
     }
 
+    /// Modes whose result is a dragged rectangle (the ruler measures one).
     fn is_region_mode(&self) -> bool {
-        matches!(self.cfg.options.mode, SelectMode::Rect | SelectMode::Ellipse)
+        matches!(self.cfg.options.mode, SelectMode::Rect | SelectMode::Ellipse | SelectMode::Ruler)
+    }
+
+    fn is_ruler(&self) -> bool {
+        self.cfg.options.mode == SelectMode::Ruler
+    }
+
+    /// Modes with a free cursor the arrow keys can move before anything is selected.
+    fn has_keyboard_cursor(&self) -> bool {
+        self.is_region_mode() || self.cfg.options.mode == SelectMode::ColorPicker
+    }
+
+    /// Ruler edge tolerance.
+    pub fn tolerance(&self) -> u8 {
+        self.tolerance
+    }
+
+    /// Where the ruler wants edge runs measured (`(pixel, tolerance)`), or `None` when they
+    /// are not shown. The model never sees pixels: the owner of the frozen desktop measures
+    /// them (`geometry::similar_runs`) and hands them back with [`Self::set_edge_spans`].
+    pub fn edge_probe(&self) -> Option<(Point, u8)> {
+        (self.is_ruler() && self.phase == Phase::Idle && self.sel.is_none())
+            .then_some(self.cursor)
+            .flatten()
+            .map(|c| (c, self.tolerance))
+    }
+
+    /// Supplies the edge runs for the current [`Self::edge_probe`]. Runs measured for another
+    /// pixel or tolerance are ignored.
+    pub fn set_edge_spans(&mut self, spans: Option<EdgeSpans>) {
+        self.edges = spans;
+    }
+
+    fn current_edges(&self) -> Option<EdgeSpans> {
+        let (at, tolerance) = self.edge_probe()?;
+        self.edges.filter(|e| e.at == at && e.tolerance == tolerance)
+    }
+
+    /// The ruler measurement of the current selection.
+    fn measurement(&self, sel: Rect) -> Measurement {
+        let (l, t, r, b) = (sel.x, sel.y, sel.right() as i32, sel.bottom() as i32);
+        let (fx, fy) = self.flip;
+        Measurement {
+            rect: sel,
+            start: Point::new(if fx { r } else { l }, if fy { b } else { t }),
+            end: Point::new(if fx { l } else { r }, if fy { t } else { b }),
+            kind: MeasureKind::Drag,
+        }
+    }
+
+    fn edge_measurement(e: EdgeSpans) -> Measurement {
+        let rect = e.rect();
+        Measurement {
+            rect,
+            start: rect.origin(),
+            end: Point::new(rect.right() as i32, rect.bottom() as i32),
+            kind: MeasureKind::Edges,
+        }
     }
 
     /// The result, once the interaction has ended.
@@ -373,8 +452,69 @@ impl SelectionModel {
                     None
                 }
             }
-            SelectMode::Freeform => None,
+            SelectMode::Freeform | SelectMode::Ruler | SelectMode::ColorPicker => None,
         };
+    }
+
+    // ---------------------------------------------------------------- keyboard cursor
+
+    /// Moves the overlay's own cursor (the OS pointer is never warped). Before the pointer
+    /// has been seen, the cursor starts in the middle of the primary monitor.
+    fn move_cursor(&mut self, dx: i64, dy: i64) {
+        let c = self.cursor.unwrap_or_else(|| {
+            let m = self.cfg.monitors.iter().find(|m| m.primary).unwrap_or(&self.cfg.monitors[0]);
+            let r = m.rect.intersect(self.cfg.bounds).unwrap_or(self.cfg.bounds);
+            Point::new(
+                (i64::from(r.x) + i64::from(r.width) / 2) as i32,
+                (i64::from(r.y) + i64::from(r.height) / 2) as i32,
+            )
+        });
+        let next = self.clamp_point(Point::new(
+            (i64::from(c.x) + dx).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            (i64::from(c.y) + dy).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        ));
+        self.cursor = Some(next);
+        self.kbd_cursor = true;
+        self.mon_focus = None;
+        if self.kbd_drag {
+            self.drag_to(next, false);
+        }
+        self.last_ptr = next;
+        self.update_hover();
+    }
+
+    /// Space/Enter before a selection exists: anchor a new rectangle at the cursor.
+    fn start_kbd_drag(&mut self) -> bool {
+        let Some(c) = self.cursor else { return false };
+        if !self.is_region_mode() || self.phase != Phase::Idle {
+            return false;
+        }
+        let anchor = Point::new(self.edge_x(c.x) as i32, self.edge_y(c.y) as i32);
+        self.phase = Phase::Creating { anchor, cur: anchor };
+        self.kbd_drag = true;
+        self.snapped = None;
+        self.hover = None;
+        self.drag_to(c, false);
+        true
+    }
+
+    /// Space/Enter again: the keyboard rectangle ends where the cursor is.
+    fn end_kbd_drag(&mut self) {
+        self.kbd_drag = false;
+        self.finish_create();
+        self.update_hover();
+    }
+
+    fn finish_create(&mut self) {
+        if let Phase::Creating { anchor, cur } = self.phase {
+            self.flip = (cur.x < anchor.x, cur.y < anchor.y);
+        }
+        if self.sel.is_none_or(Rect::is_empty) {
+            self.sel = None;
+            self.phase = Phase::Idle;
+        } else {
+            self.phase = Phase::Selected;
+        }
     }
 
     fn hover_rect(&self) -> Option<Rect> {
@@ -425,6 +565,11 @@ impl SelectionModel {
                 self.cursor = None;
                 self.update_hover();
             }
+            PointerEvent::Wheel { delta } if self.is_ruler() && !self.mods.ctrl => {
+                let step = i64::from(EDGE_TOLERANCE.2) * i64::from(delta.signum());
+                self.tolerance =
+                    (i64::from(self.tolerance) + step).clamp(0, i64::from(EDGE_TOLERANCE.1)) as u8;
+            }
             PointerEvent::Wheel { delta } => {
                 let z = i64::from(self.zoom) + i64::from(delta.signum());
                 self.zoom =
@@ -436,6 +581,7 @@ impl SelectionModel {
                 self.cursor = Some(pos);
                 if moved {
                     self.mon_focus = None;
+                    self.kbd_cursor = false;
                 }
                 self.on_move(pos);
                 self.last_ptr = pos;
@@ -444,6 +590,12 @@ impl SelectionModel {
             PointerEvent::Down { pos, button, time_ms } => {
                 let pos = self.clamp_point(pos);
                 self.cursor = Some(pos);
+                self.kbd_cursor = false;
+                if self.kbd_drag {
+                    // A click while the keyboard drags ends that rectangle first.
+                    self.kbd_drag = false;
+                    self.finish_create();
+                }
                 self.last_ptr = pos;
                 self.update_hover();
                 match button {
@@ -477,6 +629,7 @@ impl SelectionModel {
                     self.drag_to(pos, true);
                 }
             }
+            Phase::Creating { .. } if self.kbd_drag => self.drag_to(pos, false),
             Phase::Creating { .. } | Phase::Moving { .. } | Phase::Resizing { .. } => {
                 self.drag_to(pos, true);
             }
@@ -498,10 +651,10 @@ impl SelectionModel {
                 self.points.push(Point::new(self.edge_x(pos.x) as i32, self.edge_y(pos.y) as i32));
                 self.phase = Phase::Freeform;
             }
-            SelectMode::Monitor | SelectMode::Window => {
+            SelectMode::Monitor | SelectMode::Window | SelectMode::ColorPicker => {
                 self.phase = Phase::Pending { down: pos };
             }
-            SelectMode::Rect | SelectMode::Ellipse => {
+            SelectMode::Rect | SelectMode::Ellipse | SelectMode::Ruler => {
                 if is_double && self.inside_sel(pos) && matches!(self.phase, Phase::Selected) {
                     self.confirm();
                     return;
@@ -525,9 +678,9 @@ impl SelectionModel {
 
     fn on_right_down(&mut self) {
         let clearable = match self.cfg.options.mode {
-            SelectMode::Rect | SelectMode::Ellipse => self.sel.is_some(),
+            SelectMode::Rect | SelectMode::Ellipse | SelectMode::Ruler => self.sel.is_some(),
             SelectMode::Freeform => matches!(self.phase, Phase::Freeform),
-            SelectMode::Monitor | SelectMode::Window => false,
+            SelectMode::Monitor | SelectMode::Window | SelectMode::ColorPicker => false,
         };
         if clearable {
             self.sel = None;
@@ -542,14 +695,7 @@ impl SelectionModel {
     fn on_left_up(&mut self, pos: Point) {
         match self.phase.clone() {
             Phase::Pending { .. } => self.on_click(pos),
-            Phase::Creating { .. } => {
-                if self.sel.is_some_and(Rect::is_empty) {
-                    self.sel = None;
-                    self.phase = Phase::Idle;
-                } else {
-                    self.phase = Phase::Selected;
-                }
-            }
+            Phase::Creating { .. } => self.finish_create(),
             Phase::Moving { .. } | Phase::Resizing { .. } => {
                 self.phase = if self.sel.is_some() { Phase::Selected } else { Phase::Idle };
             }
@@ -582,6 +728,14 @@ impl SelectionModel {
                     self.confirm();
                 }
             }
+            SelectMode::Ruler => {
+                if self.sel.is_none()
+                    && let Some(e) = self.current_edges()
+                {
+                    self.end(Finish::Measured(Self::edge_measurement(e)));
+                }
+            }
+            SelectMode::ColorPicker => self.end(Finish::PickColor(pos)),
             SelectMode::Freeform => {}
         }
     }
@@ -591,10 +745,14 @@ impl SelectionModel {
     fn drag_to(&mut self, pos: Point, is_move_event: bool) {
         match self.phase.clone() {
             Phase::Creating { anchor, cur } => {
-                if (self.space_down || self.mods.alt) && is_move_event {
+                if self.kbd_drag {
+                    // Pixel-exact keyboard selection: no square or snapping constraints
+                    // (Shift and Ctrl change the arrow step instead).
+                    self.drag_create(anchor, pos, false);
+                } else if (self.space_down || self.mods.alt) && is_move_event {
                     self.drag_translate(anchor, cur, pos);
                 } else {
-                    self.drag_create(anchor, pos);
+                    self.drag_create(anchor, pos, true);
                 }
             }
             Phase::Moving { grab, orig } => self.drag_move(grab, orig, pos),
@@ -603,15 +761,15 @@ impl SelectionModel {
         }
     }
 
-    fn drag_create(&mut self, anchor: Point, pos: Point) {
+    fn drag_create(&mut self, anchor: Point, pos: Point, constrain: bool) {
         let (ax, ay) = (i64::from(anchor.x), i64::from(anchor.y));
         let mut cx = self.edge_x(pos.x);
         let mut cy = self.edge_y(pos.y);
-        if self.mods.ctrl {
+        if constrain && self.mods.ctrl {
             cx = self.snap_x(cx);
             cy = self.snap_y(cy);
         }
-        if self.mods.shift {
+        if constrain && self.mods.shift {
             let b = self.cfg.bounds;
             let (dx, dy) = (cx - ax, cy - ay);
             let (sx, sy) = (if dx < 0 { -1 } else { 1 }, if dy < 0 { -1 } else { 1 });
@@ -762,15 +920,22 @@ impl SelectionModel {
                 }
                 self.set_modifiers(m);
             }
-            Key::Space => self.space_down = ev.pressed,
+            Key::Space => {
+                let fresh = ev.pressed && !self.space_down;
+                self.space_down = ev.pressed;
+                if fresh {
+                    self.on_space();
+                }
+            }
             _ if !ev.pressed => {}
             Key::Escape => self.end(Finish::Cancelled),
-            Key::Enter => self.confirm_key(),
+            Key::Enter => self.on_enter(),
             Key::Tab if self.cfg.options.mode == SelectMode::Window => {
                 self.cycle_window(self.mods.shift);
             }
             Key::Tab => self.cycle_monitor(self.mods.shift),
             Key::Left | Key::Right | Key::Up | Key::Down => self.nudge(ev.key),
+            Key::Char('c') if self.is_ruler() => self.confirm_key(),
             Key::Char('c') if self.cfg.options.allow_color_pick => {
                 if let Some(c) = self.cursor {
                     self.end(Finish::PickColor(c));
@@ -780,8 +945,48 @@ impl SelectionModel {
         }
     }
 
+    /// Space: starts/ends a keyboard selection, picks in colour-picker mode; otherwise it
+    /// only matters while held during a pointer drag (move the rectangle).
+    fn on_space(&mut self) {
+        if self.kbd_drag {
+            self.end_kbd_drag();
+        } else if self.cfg.options.mode == SelectMode::ColorPicker {
+            self.confirm_key();
+        } else if self.phase == Phase::Idle && self.sel.is_none() {
+            self.start_kbd_drag();
+        }
+    }
+
+    /// Enter: ends a keyboard selection; starts one when the cursor was last placed with the
+    /// arrow keys and nothing is selected; otherwise confirms.
+    fn on_enter(&mut self) {
+        if self.kbd_drag {
+            self.end_kbd_drag();
+        } else if self.kbd_cursor
+            && self.is_region_mode()
+            && self.phase == Phase::Idle
+            && self.sel.is_none()
+        {
+            self.start_kbd_drag();
+        } else {
+            self.confirm_key();
+        }
+    }
+
     fn confirm_key(&mut self) {
         match self.cfg.options.mode {
+            SelectMode::Ruler => {
+                if self.sel.is_some() {
+                    self.confirm();
+                } else if let Some(e) = self.current_edges() {
+                    self.end(Finish::Measured(Self::edge_measurement(e)));
+                }
+            }
+            SelectMode::ColorPicker => {
+                if let Some(c) = self.cursor {
+                    self.end(Finish::PickColor(c));
+                }
+            }
             SelectMode::Rect | SelectMode::Ellipse => {
                 if self.sel.is_none()
                     && let Some(Hover::Window(i)) = self.hover
@@ -808,6 +1013,10 @@ impl SelectionModel {
 
     fn confirm(&mut self) {
         let Some(rect) = self.sel.filter(|r| !r.is_empty()) else { return };
+        if self.is_ruler() {
+            self.end(Finish::Measured(self.measurement(rect)));
+            return;
+        }
         let shape = if self.cfg.options.mode == SelectMode::Ellipse {
             FinishShape::Ellipse
         } else {
@@ -846,7 +1055,7 @@ impl SelectionModel {
         self.mon_focus = Some(next);
         match self.cfg.options.mode {
             SelectMode::Monitor => self.hover = Some(Hover::Monitor(next)),
-            SelectMode::Rect | SelectMode::Ellipse => {
+            SelectMode::Rect | SelectMode::Ellipse | SelectMode::Ruler => {
                 if let Some(r) = self.cfg.monitors[next].rect.intersect(self.cfg.bounds) {
                     self.sel = Some(r);
                     self.snapped = None;
@@ -857,11 +1066,9 @@ impl SelectionModel {
         }
     }
 
+    /// Arrow keys: with a selection, move it (Ctrl: resize); before one exists (or while the
+    /// keyboard drags one), move the overlay cursor.
     fn nudge(&mut self, key: Key) {
-        if !matches!(self.phase, Phase::Selected) || !self.is_region_mode() {
-            return;
-        }
-        let Some(sel) = self.sel else { return };
         let step = if self.mods.shift { 10i64 } else { 1 };
         let (dx, dy) = match key {
             Key::Left => (-step, 0),
@@ -869,6 +1076,15 @@ impl SelectionModel {
             Key::Up => (0, -step),
             _ => (0, step),
         };
+        let free = self.kbd_drag || (self.phase == Phase::Idle && self.sel.is_none());
+        if free && self.has_keyboard_cursor() {
+            self.move_cursor(dx, dy);
+            return;
+        }
+        if !matches!(self.phase, Phase::Selected) || !self.is_region_mode() {
+            return;
+        }
+        let Some(sel) = self.sel else { return };
         let b = self.cfg.bounds;
         self.snapped = None;
         if self.mods.ctrl {
@@ -913,6 +1129,23 @@ impl SelectionModel {
                 && (self.inside_sel(c) || self.handle_under(c).is_some())
         });
         let guides_mode = !matches!(opts.mode, SelectMode::Window | SelectMode::Monitor);
+        let ruler = self.is_ruler();
+        if ruler && let Some(sel) = s.selection.filter(|r| !r.is_empty()) {
+            let m = self.measurement(sel);
+            let px = |p: Point| {
+                Point::new(
+                    if p.x as i64 >= sel.right() { p.x - 1 } else { p.x },
+                    if p.y as i64 >= sel.bottom() { p.y - 1 } else { p.y },
+                )
+            };
+            let (a, b) = if let Phase::Creating { anchor, cur } = self.phase {
+                (anchor, cur)
+            } else {
+                (m.start, m.end)
+            };
+            s.measure_line = Some((px(a), px(b)));
+        }
+        s.edges = self.current_edges();
         s.crosshair = self.cursor.filter(|_| guides_mode && !dragging && !over_sel);
         s.cursor = match self.phase {
             Phase::Resizing { handle, .. } => CursorHint::Resize(handle),
@@ -937,13 +1170,26 @@ impl SelectionModel {
             let subject = if s.freeform.len() >= 2 {
                 bounding_points(&s.freeform)
             } else {
-                s.selection.or(s.highlight)
+                s.selection.or(s.highlight).or(s.edges.map(|e| e.rect()))
             };
             if let Some(r) = subject {
-                let mut lines = vec![
-                    format!("{} x {}", r.width, r.height),
-                    format!("{}, {}", r.x, r.y),
-                ];
+                let mut lines = if ruler {
+                    let mut m = match (s.selection, s.edges) {
+                        (Some(sel), _) => self.measurement(sel),
+                        (None, Some(e)) => Self::edge_measurement(e),
+                        (None, None) => self.measurement(r),
+                    };
+                    if let Phase::Creating { anchor, cur } = self.phase {
+                        (m.start, m.end) = (anchor, cur);
+                    }
+                    let mut lines = m.label_lines();
+                    if s.selection.is_none() {
+                        lines.push(format!("tol {}", self.tolerance));
+                    }
+                    lines
+                } else {
+                    vec![format!("{} x {}", r.width, r.height), format!("{}, {}", r.x, r.y)]
+                };
                 if opts.mode == SelectMode::Window
                     && let Some(Hover::Window(index)) = self.hover
                 {
@@ -959,7 +1205,8 @@ impl SelectionModel {
                 s.label = place_label(r, lines, ui, area);
             }
         }
-        if opts.show_loupe
+        let loupe = opts.show_loupe || opts.mode == SelectMode::ColorPicker;
+        if loupe
             && guides_mode
             && let Some(c) = self.cursor
         {

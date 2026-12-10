@@ -314,6 +314,73 @@ pub fn coalesce(rects: impl IntoIterator<Item = Rect>, bounds: Rect, max: usize)
     v
 }
 
+/// Horizontal and vertical runs of similar colour through one pixel (the ruler's
+/// edge-snap measurement). Edges are corner coordinates: `left..right` and `top..bottom`
+/// always include `at` itself, so each run is at least one pixel long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EdgeSpans {
+    /// The pixel both runs pass through.
+    pub at: Point,
+    /// Tolerance the runs were measured with.
+    pub tolerance: u8,
+    /// Left edge of the horizontal run.
+    pub left: i32,
+    /// Right edge (exclusive) of the horizontal run.
+    pub right: i32,
+    /// Top edge of the vertical run.
+    pub top: i32,
+    /// Bottom edge (exclusive) of the vertical run.
+    pub bottom: i32,
+}
+
+impl EdgeSpans {
+    /// Bounding box of both runs.
+    pub fn rect(&self) -> Rect {
+        rect_from_edges(
+            i64::from(self.left),
+            i64::from(self.top),
+            i64::from(self.right),
+            i64::from(self.bottom),
+        )
+    }
+}
+
+/// Measures the runs of pixels through `at` whose every channel is within `tolerance` of the
+/// colour at `at`, without leaving `area`. `pixel` returns sRGB values (`None` outside the
+/// frozen desktop, which ends a run). `None` if `at` itself has no pixel.
+///
+/// Cost is proportional to the run lengths (at most the width plus height of `area`), so it
+/// is cheap enough to redo on every pointer move.
+pub fn similar_runs(
+    at: Point,
+    tolerance: u8,
+    area: Rect,
+    pixel: impl Fn(Point) -> Option<[u8; 3]>,
+) -> Option<EdgeSpans> {
+    if !area.contains(at) {
+        return None;
+    }
+    let origin = pixel(at)?;
+    let similar = |p: Point| {
+        pixel(p).is_some_and(|c| c.iter().zip(origin).all(|(a, b)| a.abs_diff(b) <= tolerance))
+    };
+    let (mut left, mut right) = (at.x, at.x + 1);
+    while i64::from(left) > i64::from(area.x) && similar(Point::new(left - 1, at.y)) {
+        left -= 1;
+    }
+    while i64::from(right) < area.right() && similar(Point::new(right, at.y)) {
+        right += 1;
+    }
+    let (mut top, mut bottom) = (at.y, at.y + 1);
+    while i64::from(top) > i64::from(area.y) && similar(Point::new(at.x, top - 1)) {
+        top -= 1;
+    }
+    while i64::from(bottom) < area.bottom() && similar(Point::new(at.x, bottom)) {
+        bottom += 1;
+    }
+    Some(EdgeSpans { at, tolerance, left, right, top, bottom })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,5 +543,32 @@ mod tests {
         let r = rect_from_edges(i64::MIN, i64::MIN, i64::MAX, i64::MAX);
         assert_eq!(r.x, i32::MIN);
         assert_eq!(r.width, u32::MAX);
+    }
+
+    #[test]
+    fn similar_runs_stop_at_colour_edges_and_area() {
+        // 20x10 image: a 6-wide grey bar (x 5..11) on black, with a slightly lighter pixel.
+        let pixel = |p: Point| -> Option<[u8; 3]> {
+            if !(0..20).contains(&p.x) || !(0..10).contains(&p.y) {
+                return None;
+            }
+            Some(match (p.x, p.y) {
+                (9, _) => [104, 100, 100],
+                (5..=10, _) => [100, 100, 100],
+                _ => [0, 0, 0],
+            })
+        };
+        let area = Rect::new(0, 0, 20, 10);
+        let exact = similar_runs(Point::new(6, 4), 0, area, pixel).unwrap();
+        assert_eq!((exact.left, exact.right), (5, 9), "stops before the lighter column");
+        assert_eq!((exact.top, exact.bottom), (0, 10), "the bar spans the full height");
+        let loose = similar_runs(Point::new(6, 4), 4, area, pixel).unwrap();
+        assert_eq!((loose.left, loose.right), (5, 11));
+        assert_eq!(loose.rect(), Rect::new(5, 0, 6, 10));
+        let clipped = similar_runs(Point::new(6, 4), 4, Rect::new(6, 2, 3, 3), pixel).unwrap();
+        assert_eq!(clipped.rect(), Rect::new(6, 2, 3, 3));
+        let lone = similar_runs(Point::new(15, 0), 0, area, pixel).unwrap();
+        assert_eq!((lone.left, lone.right, lone.top, lone.bottom), (11, 20, 0, 10));
+        assert!(similar_runs(Point::new(30, 4), 0, area, pixel).is_none());
     }
 }

@@ -121,6 +121,27 @@ fn golden_ellipse_selection() {
 }
 
 #[test]
+fn golden_ruler_measurement_and_edge_runs() {
+    let mut r = renderer(320, 200);
+    let mut s = base_scene(320, 200);
+    let sel = Rect::new(40, 30, 120, 80);
+    s.selection = Some(sel);
+    s.handles = true;
+    s.measure_line = Some((Point::new(40, 109), Point::new(159, 30)));
+    // On a grid row: the horizontal run spans the image, the vertical one is a pixel.
+    let at = Point::new(250, 140);
+    s.edges = crate::model::geometry::similar_runs(at, 12, s.bounds, |p| r.pixel(p));
+    s.crosshair = Some(at);
+    s.label = crate::model::scene::place_label(
+        sel,
+        vec!["120 x 80 px".into(), "diag 144.2 px".into(), "angle 33.7 deg".into()],
+        1.0,
+        s.bounds,
+    );
+    assert_golden("ruler_measurement_edges", &r.render_to_frame(&s));
+}
+
+#[test]
 fn golden_freeform_in_progress() {
     let mut r = renderer(320, 200);
     let mut s = base_scene(320, 200);
@@ -334,7 +355,7 @@ fn apply(m: &mut SelectionModel, op: &Op, t: u64) {
                 Key::Left,
                 Key::Down,
                 Key::Tab,
-                Key::Other,
+                Key::Enter,
             ][usize::from(k)],
             pressed,
         }),
@@ -383,6 +404,10 @@ fn soundness_run(mode: SelectMode, ui: f32, ops: &[Op]) -> Result<(), TestCaseEr
     let mut prev: Option<Scene> = None;
     for (i, op) in ops.iter().enumerate() {
         apply(&mut m, op, i as u64 * 40);
+        if let Some((at, tol)) = m.edge_probe() {
+            let spans = crate::model::geometry::similar_runs(at, tol, bounds, |p| r.pixel(p));
+            m.set_edge_spans(spans);
+        }
         let scene = m.scene();
         let dirty = damage::between(prev.as_ref(), &scene);
         for d in &dirty {
@@ -428,6 +453,16 @@ proptest! {
     #[test]
     fn incremental_render_equals_full_render_freeform(ops in proptest::collection::vec(arb_op(), 1..60)) {
         soundness_run(SelectMode::Freeform, 1.0, &ops)?;
+    }
+
+    #[test]
+    fn incremental_render_equals_full_render_ruler(ops in proptest::collection::vec(arb_op(), 1..60), hidpi in any::<bool>()) {
+        soundness_run(SelectMode::Ruler, if hidpi { 2.0 } else { 1.0 }, &ops)?;
+    }
+
+    #[test]
+    fn incremental_render_equals_full_render_colour_picker(ops in proptest::collection::vec(arb_op(), 1..40)) {
+        soundness_run(SelectMode::ColorPicker, 1.0, &ops)?;
     }
 
     #[test]
