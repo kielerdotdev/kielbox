@@ -540,8 +540,14 @@ fn poll(s: &mut Shot, _: f64, tx: &mut Tx) -> bool {
                 let destination =
                     std::mem::replace(&mut session.destination, CaptureDestination::Library);
                 let consent = session.consent.take();
+                let recalled = s
+                    .last_region
+                    .map(|(desktop, region)| region.translate(desktop.x, desktop.y));
                 if let Some(app) = &s.app {
                     app.update(move |s, _| {
+                        if recalled.is_some() {
+                            s.last_region = recalled;
+                        }
                         if let Some(path) = path {
                             s.finalized_capture(path.clone(), consent);
                             match destination {

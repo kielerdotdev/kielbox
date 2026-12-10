@@ -28,6 +28,7 @@ mod rune_gpu;
 static PENDING_UPDATE: std::sync::Mutex<Option<(updates::PreparedUpdate, std::path::PathBuf)>> =
     std::sync::Mutex::new(None);
 mod rune_palette;
+mod rune_screen_tools;
 mod rune_shot;
 mod rune_theme;
 mod rune_thumbs;

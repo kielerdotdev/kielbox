@@ -12,7 +12,8 @@ recording, project, settings and installation formats.
 | Library | Background scanning, imports, search, filters, favorites, open, 100-item paging, persistent Trash recovery, visible-page thumbnails with video length |
 | Capture | NVIDIA AV1 recording, instant replay/save, display/audio selectors, saved endpoint identities, GPU preview |
 | Screencast | Existing WGC/FFmpeg worker, desktop recording, pause, stop and finalization |
-| Screenshots | Full desktop and active window save straight to the library. Region capture freezes the monitor under the pointer in a Rune overlay: drag to select, move/resize it, annotate with the toolbar under the selection, then copy, save or open in the editor |
+| Screenshots | Full desktop and active window save straight to the library. Region capture freezes the monitor under the pointer in a Rune overlay: drag to select, move/resize it, annotate with the toolbar under the selection, then copy, save or open in the editor. The overlay starts on the previous region; **Last region** (Capture page, command palette) saves that region again without an overlay. Multi-display region selection snaps to windows, client areas and child controls, and supports a keyboard cursor |
+| Screen tools | Screen ruler (rectangle size, diagonal and angle, or edge-to-edge runs of similar colour) and screen colour picker on the frozen desktop; results go to the clipboard |
 | Video editor | Load/validate existing edits, preview/playback, frame seeking, split/delete, drag-to-trim grips with ripple (one undo step), audio mute, undo/redo, autosave and MP4 export |
 | Images | Existing annotation actor, all tool choices, drag input, text labels, crop, rotate, undo/redo, image/project save |
 | Disk | Existing cancellable directory/NTFS scanner, progress, directory navigation and size bars |
@@ -39,7 +40,8 @@ owned through shutdown. Native lifecycle acceptance is still required.
 - Annotation selection overlays, clipboard/IME integration, detailed style controls,
   insert-image/sticker dialogs and configured screenshot/upload workflows. Source
   annotation models remain available, but the full former workflow UI is not wired.
-- Last-region recall, screen ruler/pin/color overlays and radial/treemap disk views.
+- Pin-to-screen overlays and radial/treemap disk views. Last region is remembered for the
+  current session only (not across restarts) and has no default global shortcut.
   OCR/QR capture handoff and utility-specific forms are implemented. Region
   screenshots already freeze the monitor under the pointer; this is not pending.
 - Full setup diagnostics UI. Installed first run now opens Storage guidance and

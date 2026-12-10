@@ -801,6 +801,10 @@ pub mod icons {
         "<path d=\"M6 2.5V16a2 2 0 0 0 2 2h13.5\"/><path d=\"M18 21.5V8a2 2 0 0 0-2-2H2.5\"/>"
     );
     line_icon!(
+        RULER,
+        "<rect x=\"2.5\" y=\"8\" width=\"19\" height=\"8\" rx=\"1.5\"/><path d=\"M6.5 8v3M10 8v4.5M13.5 8v3M17 8v4.5\"/>"
+    );
+    line_icon!(
         WINDOW,
         "<rect x=\"3\" y=\"4\" width=\"18\" height=\"16\" rx=\"2.5\"/><path d=\"M3 9h18\"/><path d=\"M6 6.5h.01M8.5 6.5h.01\"/>"
     );

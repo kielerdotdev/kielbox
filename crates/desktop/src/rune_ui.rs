@@ -212,6 +212,9 @@ pub struct State {
     window_picker_revision: u64,
     #[cfg(windows)]
     window_picker_open: bool,
+    /// The last delivered region screenshot in desktop pixels, for "Last region". Kept for
+    /// this session only.
+    pub(crate) last_region: Option<toolkit::types::Rect>,
     #[cfg(windows)]
     pub(crate) selected_region: Option<(
         std::sync::Arc<toolkit::types::Frame>,
@@ -306,6 +309,7 @@ impl State {
             window_picker_revision: 0,
             #[cfg(windows)]
             window_picker_open: false,
+            last_region: None,
             #[cfg(windows)]
             selected_region: None,
             #[cfg(windows)]
@@ -867,7 +871,9 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
             }
             #[cfg(windows)]
             Ok(JobResult::RegionDelivered(output)) => {
-                s.selected_region = None;
+                if let Some((frame, ..)) = s.selected_region.take() {
+                    s.last_region = Some(frame.rect());
+                }
                 s.region_delivery_pending = false;
                 if let Some((path, consent, open)) = output {
                     s.finalized_capture(path.clone(), consent);

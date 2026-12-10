@@ -25,6 +25,8 @@ enum Target {
     Screenshot(toolkit::core::workflow::CaptureTarget),
     OpenFile,
     Tool(Tool),
+    Ruler,
+    PickColor,
     Clip(PathBuf),
 }
 
@@ -97,6 +99,27 @@ fn items(s: &State) -> Vec<Item> {
             title: "Screenshot window".into(),
             hint: crate::rune_ui::keys(&keys[5]),
             target: Target::Screenshot(CaptureTarget::Window),
+        },
+        Item {
+            group: "Actions",
+            icon: &icons::REGION,
+            title: "Screenshot last region".into(),
+            hint: String::new(),
+            target: Target::Screenshot(CaptureTarget::LastRegion),
+        },
+        Item {
+            group: "Actions",
+            icon: &icons::RULER,
+            title: "Screen ruler".into(),
+            hint: String::new(),
+            target: Target::Ruler,
+        },
+        Item {
+            group: "Actions",
+            icon: &icons::PICKER,
+            title: "Pick color from screen".into(),
+            hint: String::new(),
+            target: Target::PickColor,
         },
         Item {
             group: "Actions",
@@ -204,6 +227,8 @@ fn run(s: &mut State, tx: &mut Tx, target: Target) {
         }
         Target::OpenFile => s.browse(tx),
         Target::Tool(tool) => crate::rune_tools::open_tool(s, tool),
+        Target::Ruler => crate::rune_screen_tools::ruler(s),
+        Target::PickColor => crate::rune_screen_tools::pick_color(s),
         Target::Clip(path) => s.open(path),
         #[cfg(windows)]
         Target::SaveReplay => s.save_replay(),

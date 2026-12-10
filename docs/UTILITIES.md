@@ -30,7 +30,8 @@ Reveal/Copy path. Failed saves retain the generated result for retry.
 
 | Tool | Current behavior |
 | --- | --- |
-| Color picker | Typed hex/RGBA conversion, not screen sampling |
+| Color picker | Typed hex/RGBA conversion. **Pick from screen** freezes the desktop: move with the mouse or arrow keys (loupe shows the pixel), click/Enter/Space picks, Esc cancels. The hex value is copied and converted here |
+| Screen ruler | In the Screen group and the command palette. Drag (or arrows + Space) a rectangle for width, height, diagonal and angle; without one, hover to measure the runs of similar colour through the pointer (wheel: tolerance, Ctrl+wheel: zoom). Click, Enter or C copies the measurement |
 | Window inspector | Window enumeration, not process monitoring or borderless control |
 | Text from image / Read QR code | File input or Capture region; Use capture attaches the reviewed saved image to the originating tool |
 | Clipboard viewer | Explicit read of current contents, not clipboard history |
@@ -47,8 +48,8 @@ Reveal/Copy path. Failed saves retain the generated result for retry.
 OCR requires an installed Windows language pack. Video tools need FFmpeg;
 editing/probing also need FFprobe. Utilities do not upload output. Image/video
 publication refuses existing destinations. Split and conversion use temporary
-outputs rather than publishing partial final files. Screen sampler, ruler,
-pinning and borderless controls in the historical guide are not current Rune UI.
+outputs rather than publishing partial final files. Pinning and borderless
+controls in the historical guide are not current Rune UI.
 
 ## Captures and editable images
 
