@@ -38,7 +38,7 @@ Reveal/Copy path. Failed saves retain the generated result for retry.
 | Beautify / Effects / Combine | Padding/radius, selectable effects, orientation and input ordering |
 | Split | Columns/Rows, existing output folder, unique child directory |
 | Thumbnails | Aspect-preserving image fit without upscaling |
-| Convert video | MP4, WebM or GIF, with format-specific options |
+| Convert video | MP4, WebM or GIF, with format-specific options. GIFs use a motion-weighted palette and re-dither only changed areas |
 | Video thumbnails | Timestamp in seconds and maximum width |
 | Make QR code | Text/URL to local QR image |
 | File hash | Streaming digests; optional expected digest starts blank |

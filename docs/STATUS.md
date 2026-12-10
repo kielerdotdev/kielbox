@@ -11,7 +11,7 @@ recording, project, settings and installation formats.
 | Shell | Six pages, keyboard focus, native file dialogs, existing tray and global shortcut service |
 | Library | Background scanning, imports, search, filters, favorites, open, 100-item paging, persistent Trash recovery, visible-page thumbnails with video length |
 | Capture | NVIDIA AV1 recording, instant replay/save, display/audio selectors, saved endpoint identities, GPU preview |
-| Screencast | Existing WGC/FFmpeg worker, desktop recording, pause, stop and finalization |
+| Screencast | Existing WGC/FFmpeg worker with primary display, region, window and screen targets picked on the frozen-screen selector; optional 3/5/10 s countdown (Esc cancels); click-through region outline and capture-excluded floating controls (elapsed time, pause/resume, stop); finalization |
 | Screenshots | Full desktop and active window save straight to the library. Region capture freezes the monitor under the pointer in a Rune overlay: drag to select, move/resize it, annotate with the toolbar under the selection, then copy, save or open in the editor |
 | Video editor | Load/validate existing edits, preview/playback, frame seeking, split/delete, drag-to-trim grips with ripple (one undo step), audio mute, undo/redo, autosave and MP4 export |
 | Images | Existing annotation actor, all tool choices, drag input, text labels, crop, rotate, undo/redo, image/project save |
@@ -30,9 +30,11 @@ owned through shutdown. Native lifecycle acceptance is still required.
 
 - Custom-name editing, sort controls, grid/list layout,
   and watch queues. Paging and persistent Trash recovery are now implemented.
-- Application-audio selectors and capture recovery presentation,
-  quick-recorder window/region targets, countdown and floating controls. Existing
-  saved recording display and endpoint identities are still honored.
+- Application-audio selectors and capture recovery presentation. Existing
+  saved recording display and endpoint identities are still honored. Quick
+  screencast targets, countdown, region outline and floating controls are
+  implemented but not yet validated on Windows hardware or mixed-DPI layouts.
+  A region spanning displays is clipped to the display it overlaps most.
 - Dragging/moving timeline pieces, speed/gain controls, waveforms,
   multi-clip joining, export presets, native GPU video playback, watch/share/fullscreen
   windows and editor-session caching. Playback currently uses the existing CPU path.
