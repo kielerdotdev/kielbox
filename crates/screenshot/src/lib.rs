@@ -61,6 +61,14 @@ pub trait CaptureBackend: Send + Sync + std::fmt::Debug {
         Err(CaptureError::unsupported(self.name(), "window enumeration"))
     }
 
+    /// Rectangles a region selection can snap to, front to back with each window's nested
+    /// targets (client area, child controls) listed **innermost first**, so that the first
+    /// entry containing a point is the deepest target under it. Entries are window-like:
+    /// nested ones carry their top-level window's title. Defaults to [`Self::windows`].
+    fn snap_targets(&self) -> Result<Vec<WindowInfo>> {
+        self.windows()
+    }
+
     /// Captures one monitor by [`Monitor::id`]. The returned frame's `origin`,
     /// `scale_factor` and (for HDR) `sdr_white_nits` must be filled in.
     fn capture_monitor(&self, monitor_id: &str, opts: &CaptureOptions) -> Result<Frame>;

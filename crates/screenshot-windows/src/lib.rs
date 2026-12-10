@@ -45,6 +45,8 @@ mod hdr;
 #[cfg_attr(not(windows), allow(dead_code, reason = "used only by the Windows glue"))]
 mod pixels;
 #[cfg_attr(not(windows), allow(dead_code, reason = "used only by the Windows glue"))]
+mod targets;
+#[cfg_attr(not(windows), allow(dead_code, reason = "used only by the Windows glue"))]
 mod topology;
 
 #[cfg(windows)]
