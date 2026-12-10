@@ -269,6 +269,53 @@ fn run_command_steps_have_their_own_editor_and_are_validated() {
 }
 
 #[test]
+fn copy_text_steps_offer_presets_and_are_validated() {
+    let (mut h, fx) = open();
+    click(&mut h, "Add after-upload step");
+    click(&mut h, "Copy formatted text");
+    let first = workflows::workflow::COPY_TEXT_PRESETS[0].1;
+    assert_eq!(text_of(&h, "Text template"), first);
+    click(&mut h, "Text preset");
+    click(&mut h, "BBCode image");
+    assert_eq!(
+        working(&h).workflows[0].after_upload.last(),
+        Some(&AfterUpload::CopyText { template: "[img]{url}[/img]".into() })
+    );
+    set_text(&mut h, "Text template", "{nope}");
+    assert!(has(&h, "unknown variable"));
+    assert!(h.state().model.current_issues().blocks_save());
+    set_text(&mut h, "Text template", "[{file_name}]({url})");
+    assert!(!h.state().model.current_issues().blocks_save());
+    click(&mut h, "Apply");
+    assert_eq!(
+        fx.load().workflows[0].after_upload.last(),
+        Some(&AfterUpload::CopyText { template: "[{file_name}]({url})".into() })
+    );
+}
+
+#[test]
+fn overrides_replace_global_settings_for_one_workflow() {
+    let (app, fx) = app(Page::Workflows);
+    let mut h = window(app, vec2(1120.0, 2600.0));
+    click(&mut h, "JPEG");
+    click(&mut h, "Override quality");
+    click(&mut h, "Hide");
+    set_text(&mut h, "File name override", "bug_%y");
+    set_text(&mut h, "Save folder override", "/tmp/bugs");
+    let o = working(&h).workflows[0].overrides.clone();
+    assert_eq!(o.image_format, Some(workflows::settings::ImageFormatKind::Jpg));
+    assert_eq!(o.image_quality, Some(Settings::default().general.image_quality));
+    assert_eq!(o.show_cursor, Some(false));
+    assert_eq!(o.file_name_pattern.as_deref(), Some("bug_%y"));
+    assert_eq!(o.save_dir.as_deref(), Some(std::path::Path::new("/tmp/bugs")));
+    assert_eq!(working(&h).workflows[1].overrides, Default::default(), "only the selected one");
+    click(&mut h, "Apply");
+    assert_eq!(fx.load().workflows[0].overrides, o);
+    set_text(&mut h, "File name override", "");
+    assert_eq!(working(&h).workflows[0].overrides.file_name_pattern, None, "empty means global");
+}
+
+#[test]
 fn a_hotkey_can_be_recorded_from_the_keyboard() {
     let (mut h, fx) = open();
     click(
