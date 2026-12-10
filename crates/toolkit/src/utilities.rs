@@ -809,11 +809,25 @@ fn video_args(
             _ => "gif",
         };
         ensure!(ext == expected, "Output extension must be .{expected}");
-        match mode{0=>args.extend(["-map","0:v:0","-map","0:a?","-c:v","libx264","-preset","veryfast","-crf","20","-pix_fmt","yuv420p","-vf","scale=trunc(iw/2)*2:trunc(ih/2)*2","-c:a","aac","-movflags","+faststart"].map(String::from)),1=>args.extend(["-map","0:v:0","-map","0:a?","-c:v","libvpx-vp9","-row-mt","1","-crf","32","-b:v","0","-c:a","libopus"].map(String::from)),_=>args.extend(["-an".into(),"-filter_complex".into(),format!("fps={},scale='min({},iw)':-1:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse",a.clamp(1,30),b.clamp(32,1920))])};
+        match mode{0=>args.extend(["-map","0:v:0","-map","0:a?","-c:v","libx264","-preset","veryfast","-crf","20","-pix_fmt","yuv420p","-vf","scale=trunc(iw/2)*2:trunc(ih/2)*2","-c:a","aac","-movflags","+faststart"].map(String::from)),1=>args.extend(["-map","0:v:0","-map","0:a?","-c:v","libvpx-vp9","-row-mt","1","-crf","32","-b:v","0","-c:a","libopus"].map(String::from)),_=>args.extend(["-an".into(),"-filter_complex".into(),gif_filter(a,b)])};
         args.extend(["-threads".into(), "2".into()]);
     }
     args.push(output.to_string_lossy().into_owned());
     Ok(args)
+}
+/// One-pass GIF graph. The palette favors pixels that change between frames
+/// (`stats_mode=diff`), so moving content such as a cursor or text is not starved
+/// by a static background. `diff_mode=rectangle` re-dithers only the changed
+/// rectangle of each frame, which keeps static areas stable (no crawling
+/// dither noise) and lets the GIF muxer store small frame deltas.
+fn gif_filter(fps: u32, max_width: u32) -> String {
+    format!(
+        "fps={},scale='min({},iw)':-1:flags=lanczos,split[a][b];\
+         [a]palettegen=max_colors=256:stats_mode=diff[p];\
+         [b][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle",
+        fps.clamp(1, 30),
+        max_width.clamp(32, 1920)
+    )
 }
 #[cfg(windows)]
 fn ocr(f: &Frame) -> Result<String> {
@@ -976,5 +990,53 @@ mod tests {
         assert!(args.contains(&"0:a?".into()) && args.contains(&"-n".into()));
         assert!(args.windows(2).any(|a| a == ["-threads", "2"]));
         assert!(video_args(Path::new("in.mkv"), Path::new("out.gif"), false, 0, 0, 0).is_err());
+    }
+    #[test]
+    fn gif_graph_uses_difference_palette_and_rectangle_dithering() {
+        let args =
+            video_args(Path::new("in.mp4"), Path::new("out.gif"), false, 2, 99, 4000).unwrap();
+        let graph = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
+        assert!(graph.starts_with("fps=30,scale='min(1920,iw)'"), "{graph}");
+        assert!(graph.contains("palettegen=max_colors=256:stats_mode=diff[p]"));
+        assert!(graph.contains("paletteuse=dither=sierra2_4a:diff_mode=rectangle"));
+        assert!(!graph.contains(char::is_whitespace), "{graph}");
+        assert!(args.contains(&"-an".into()));
+    }
+    /// Runs only where FFmpeg is installed: a real conversion through the graph.
+    #[test]
+    fn gif_conversion_produces_an_animated_gif_when_ffmpeg_is_available() {
+        let ffmpeg = |args: &[&str]| {
+            std::process::Command::new("ffmpeg")
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+        };
+        if !ffmpeg(&["-version"]).is_ok_and(|s| s.success()) {
+            eprintln!("skipping: ffmpeg is not on PATH");
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let input = d.path().join("in.mp4");
+        let source = input.to_string_lossy().into_owned();
+        assert!(ffmpeg(&["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+            "testsrc2=size=160x90:rate=10:duration=1", "-pix_fmt", "yuv420p", &source])
+            .unwrap()
+            .success());
+        let output = d.path().join("out.gif");
+        let mut r = request(Tool::VideoConvert);
+        r.files = vec![input];
+        r.output = Some(output.clone());
+        r.mode = 2;
+        r.a = 10;
+        r.b = 120;
+        let result = run(r, &CancelToken::new()).unwrap();
+        assert_eq!(result.files, vec![output.clone()]);
+        let bytes = fs::read(&output).unwrap();
+        assert!(bytes.starts_with(b"GIF89a"));
+        let frames = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes))
+            .map(|d| image::AnimationDecoder::into_frames(d).count())
+            .unwrap();
+        assert!(frames >= 5, "{frames} frames");
     }
 }
