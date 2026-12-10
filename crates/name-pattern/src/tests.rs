@@ -604,3 +604,45 @@ mod property {
         }
     }
 }
+
+// ---- ShareX custom-uploader compatibility knobs (used by the upload crate) -------------
+
+#[test]
+fn sharex_parsing_has_no_percent_escape() {
+    let f = Fixture::new();
+    let sharex = |p: &str| Pattern::parse_sharex(p).render(&f.ctx(), PatternKind::Text).unwrap();
+    assert_eq!(f.text("%%y"), "%y");
+    assert_eq!(sharex("%%y"), "%2024");
+    assert_eq!(sharex("100%"), "100%");
+    assert_eq!(sharex("%%"), "%%");
+}
+
+#[test]
+fn plain_text_keeps_newline_tokens_and_does_not_sanitise() {
+    let mut f = Fixture::new();
+    f.inputs.window_title = Some("a/b: c".into());
+    let plain = |f: &Fixture, p: &str| Pattern::parse(p).render(&f.ctx(), PatternKind::PlainText).unwrap();
+    assert_eq!(plain(&f, "x%ny"), "x%ny");
+    assert_eq!(f.text("x%ny"), "x\ny");
+    assert_eq!(plain(&f, "%t/<>"), "a/b:_c/<>");
+}
+
+#[test]
+fn missing_window_info_can_stay_as_typed() {
+    let mut f = Fixture::new();
+    assert_eq!(f.text("[%t|%pn]"), "[|]");
+    f.options.missing_inputs = MissingInputs::Keep;
+    assert_eq!(f.text("[%t|%pn]"), "[%t|%pn]");
+    f.inputs.process_name = Some("app.exe".into());
+    assert_eq!(f.text("[%t|%pn]"), "[%t|app.exe]");
+}
+
+#[test]
+fn random_file_errors_can_render_as_nothing() {
+    let mut f = Fixture::new();
+    assert!(Pattern::parse("a%rf{/nope}b").render(&f.ctx(), PatternKind::Text).is_err());
+    f.options.random_file_errors = RandomFileErrors::Empty;
+    assert_eq!(f.text("a%rf{/nope}b"), "ab");
+    f.env.files.insert("/empty".into(), vec![" ".into()]);
+    assert_eq!(f.text("a%rf{/empty}b"), "ab");
+}

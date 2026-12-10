@@ -8745,6 +8745,7 @@ dependencies = [
  "httpdate",
  "indexmap",
  "mime_guess",
+ "name-pattern",
  "percent-encoding",
  "proptest",
  "rand 0.9.5",

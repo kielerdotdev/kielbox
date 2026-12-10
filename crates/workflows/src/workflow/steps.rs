@@ -66,6 +66,7 @@ impl Run<'_> {
                 unknown: UnknownTokens::Keep,
                 max_name_len: (g.max_file_name_len > 0).then_some(g.max_file_name_len),
                 max_title_len: (g.max_title_len > 0).then_some(g.max_title_len),
+                ..RenderOptions::default()
             },
         }
     }

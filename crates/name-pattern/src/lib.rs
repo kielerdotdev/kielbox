@@ -68,9 +68,9 @@ mod tests;
 use std::path::PathBuf;
 
 pub use context::{
-    Clock, CounterStore, Env, FileCounter, FixedClock, MemoryCounter, NameInputs, PatternContext,
-    PatternKind, RenderOptions, Rng, SeededRng, StaticEnv, SystemClock, SystemEnv, SystemRng,
-    UnknownTokens,
+    Clock, CounterStore, Env, FileCounter, FixedClock, MemoryCounter, MissingInputs, NameInputs,
+    PatternContext, PatternKind, RandomFileErrors, RenderOptions, Rng, SeededRng, StaticEnv,
+    SystemClock, SystemEnv, SystemRng, UnknownTokens,
 };
 pub use parse::{Pattern, known_token_names};
 pub use sanitize::{

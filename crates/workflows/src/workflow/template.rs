@@ -211,7 +211,7 @@ mod tests {
     #[test]
     fn variables_are_listed_and_checked() {
         assert_eq!(variables("[{file_name}]({url}) {{url}}").unwrap(), ["file_name", "url"]);
-        assert!(variables("plain").unwrap().is_empty());
+        assert_eq!(variables("plain").unwrap(), Vec::<String>::new());
         assert!(matches!(variables("{nope}"), Err(TemplateError::UnknownVariable(..))));
         assert!(matches!(variables("{url"), Err(TemplateError::Unbalanced(_))));
     }

@@ -401,7 +401,7 @@ impl Engine {
                 item.created = true;
                 vec![item]
             }
-            Input::Record { stop } => self.record(run, &stop, run_steps).into_iter().collect(),
+            Input::Record { stop } => Self::record(run, &stop, run_steps).into_iter().collect(),
             Input::Auto => {
                 if let Some(target) = run.wf.input.capture_target() {
                     return self.capture(run, target, run_steps).into_iter().collect();
@@ -565,7 +565,6 @@ impl Engine {
     }
 
     fn record(
-        &self,
         run: &Run<'_>,
         stop: &CancelToken,
         run_steps: &mut Vec<StepReport>,

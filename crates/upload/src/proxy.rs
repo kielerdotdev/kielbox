@@ -2,7 +2,7 @@
 //! updates).
 //!
 //! * [`ProxyMode::System`] (the default) is reqwest's own behaviour: `HTTP(S)_PROXY` /
-//!   `ALL_PROXY` with `NO_PROXY`, and on Windows the system (WinINet) proxy settings.
+//!   `ALL_PROXY` with `NO_PROXY`, and on Windows the system (`WinINet`) proxy settings.
 //! * [`ProxyMode::None`] connects directly, ignoring all of that.
 //! * [`ProxyMode::Manual`] sends everything through one proxy: `http://`, `https://`,
 //!   `socks5://` or `socks5h://` (DNS resolved by the proxy). Optional Basic credentials:
@@ -262,7 +262,7 @@ mod tests {
     fn serde_defaults_and_names() {
         let c: ProxyConfig = serde_json::from_str(r#"{"mode":"manual","url":"http://p:1"}"#).unwrap();
         assert_eq!(c.mode, ProxyMode::Manual);
-        assert!(c.username.is_empty());
+        assert_eq!(c.username, "");
         let c: ProxyConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(c, ProxyConfig::default());
     }

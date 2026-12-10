@@ -23,7 +23,7 @@ use std::{
 use super::io::atomic_write;
 
 /// How old the weekly copy may get before a save replaces it.
-pub const WEEKLY_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+pub const WEEKLY_MAX_AGE: Duration = Duration::from_hours(7 * 24);
 
 fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
