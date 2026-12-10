@@ -151,8 +151,9 @@ fn main() {
     // Installation may change the workspace; load preferences only after that decision.
     let endpoint = if headless { String::new() } else { preferences::Preferences::load().otel_url };
     // The workspace is the current directory by now. Headless verification runs from
-    // arbitrary folders and keeps its logs on stderr.
-    let log_dir = (!headless).then(|| std::path::absolute("logs").ok()).flatten();
+    // arbitrary folders, and --diagnose promises not to create folders: both keep stderr only.
+    let file_logs = !headless && !args.iter().any(|a| a == "--diagnose");
+    let log_dir = file_logs.then(|| std::path::absolute("logs").ok()).flatten();
     let (telemetry_guard, telemetry_failed) =
         match telemetry::init_with_log_dir(&endpoint, log_dir.as_deref()) {
             Ok(guard) => (guard, false),

@@ -44,6 +44,27 @@ Explicit diagnostic errors can include local paths or details from an underlying
 tool. Use a collector you trust. Collector URLs cannot contain credentials,
 query strings or fragments; use a local collector/relay for authenticated backends.
 
+## Local log file
+
+The desktop app writes its local JSON log to `logs/kielbox.log` in the active
+workspace (the data folder chosen in **Settings → Storage**; for installed builds
+`%LOCALAPPDATA%\KielboxData\workspace` by default, for portable builds the
+launch folder or `--working-directory`). Release builds have no console, so this
+file is their only log. The file rotates at 4 MiB to `kielbox.1.log`, then
+`kielbox.2.log` and `kielbox.3.log`; at most four files (16 MiB plus one record)
+are kept. The same lines still go to stderr in every build. Headless verification
+and `--diagnose` write no log file. Startup failures that happen before the
+workspace is resolved are reported on stderr and in the error dialog only.
+
+A panic appends one JSON record (`"target": "panic"`, with message, location,
+thread name and a backtrace) to the same file before the process exits. It is
+written directly with its own file handle rather than through the non-blocking
+writer, so it survives `panic = "abort"`, and the hook takes no application lock.
+The legacy screenshot daemon (`screenshot-app`) uses the same hook and writes
+`logs/panic.log` beside its daily logs in its data directory.
+
+Logs can contain local paths and error details. Review them before sharing.
+
 ## Logging rule
 
 Use `tracing` inside an operation span in Rust and `tracedLog` inside a request
