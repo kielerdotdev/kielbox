@@ -843,6 +843,8 @@ pub(crate) fn pick_target(s: &mut AppState, mode: screenshot_overlay::SelectMode
                     dim: 0.35,
                     mode,
                     allow_color_pick: false,
+                    // A recording has one rectangle.
+                    multi_region: false,
                     ..Default::default()
                 },
             };

@@ -112,6 +112,9 @@ fn runtime(e: impl std::fmt::Display) -> Failure {
 /// evdev scancodes (Linux `input-event-codes.h`) used by the overlay.
 mod code {
     pub const ESC: u32 = 1;
+    pub const BACKSPACE: u32 = 14;
+    pub const DELETE: u32 = 111;
+    pub const M: u32 = 50;
     pub const TAB: u32 = 15;
     pub const ENTER: u32 = 28;
     pub const LCTRL: u32 = 29;
@@ -157,6 +160,8 @@ pub(crate) fn key_from_evdev(code: u32) -> Key {
         code::LEFT => Key::Left,
         code::RIGHT => Key::Right,
         code::C => Key::Char('c'),
+        code::M => Key::Char('m'),
+        code::BACKSPACE | code::DELETE => Key::Delete,
         _ => Key::Other,
     }
 }
@@ -1060,6 +1065,9 @@ mod tests {
         assert_eq!(key_from_evdev(106), Key::Right);
         assert_eq!(key_from_evdev(46), Key::Char('c'));
         assert_eq!(key_from_evdev(30), Key::Other);
+        assert_eq!(key_from_evdev(50), Key::Char('m'));
+        assert_eq!(key_from_evdev(14), Key::Delete);
+        assert_eq!(key_from_evdev(111), Key::Delete);
         assert_eq!(modifier_bit(42), Some((Key::Shift, 1)));
         assert_eq!(modifier_bit(54), Some((Key::Shift, 2)));
         assert_eq!(modifier_bit(97), Some((Key::Control, 2)));

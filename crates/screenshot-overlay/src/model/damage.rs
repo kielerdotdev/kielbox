@@ -45,6 +45,13 @@ pub fn between(old: Option<&Scene>, new: &Scene) -> Vec<Rect> {
 
     // Borders and handles of both selection and highlight.
     let pad = decor_pad(old.ui_scale.max(new.ui_scale));
+
+    // Multi-region cut-outs: bright interior plus outline, only for regions that changed.
+    if old.regions != new.regions || scale_changed {
+        let grow = |r: &Rect| inflate_i64(*r, i64::from(pad));
+        d.extend(old.regions.iter().filter(|r| scale_changed || !new.regions.contains(r)).map(grow));
+        d.extend(new.regions.iter().filter(|r| scale_changed || !old.regions.contains(r)).map(grow));
+    }
     let decor = |s: &Scene, which: fn(&Scene) -> Option<Rect>, d: &mut Vec<Rect>| {
         if let Some(r) = which(s) {
             d.extend(ring(r, pad, pad));

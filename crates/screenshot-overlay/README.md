@@ -96,6 +96,7 @@ possibly negative, exactly as `screenshot-wayland/docs/wayland-coordinates.md` d
 | `Ctrl` | snap edges to window / monitor / desktop edges within 8 UI px |
 | arrows / `Shift`+arrows | with a selection: nudge it 1 px / 10 px, `Ctrl`+arrows resize the right/bottom edge. Before one exists: move the overlay's own cursor (guides, loupe) 1 px / 10 px; the OS pointer is not warped |
 | `Space` (or `Enter` after arrow keys), again to end | start a keyboard selection at the cursor, then end it where the arrows took the cursor (pixel-exact; Shift/Ctrl only change the step) |
+| `Shift` held at the press, or `M` to toggle multi-region mode (Rect mode, `OverlayOptions::multi_region`) | the press keeps the current selection as a region and adds a new one (drag, window click, or `Space` for a keyboard rectangle); `Delete`/`Backspace` removes the last region; `Enter` confirms them all as `SelectionShape::Regions`: the bounding box, where `Selection::mask` covers only the regions (callers make the rest transparent) |
 | `Enter`, double-click inside | confirm (Enter over a highlighted window confirms it) |
 | `Esc` | cancel |
 | right-click | clears the selection; on an empty overlay cancels (ShareX behaviour) |

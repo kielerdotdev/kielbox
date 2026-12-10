@@ -76,6 +76,8 @@ pub enum FinishShape {
     Ellipse,
     /// Polygon.
     Freeform(Vec<Point>),
+    /// Several rectangles; the finished rectangle is their bounding box.
+    Regions(Vec<Rect>),
 }
 
 /// Static inputs of the model.
@@ -126,9 +128,11 @@ enum Hover {
 #[derive(Debug, Clone, PartialEq)]
 enum Phase {
     Idle,
-    /// Left is down, pointer has not moved far enough yet.
+    /// Left is down, pointer has not moved far enough yet. `add`: the press keeps the
+    /// current selection as a committed region (multi-region capture).
     Pending {
         down: Point,
+        add: bool,
     },
     Creating {
         anchor: Point,
@@ -179,6 +183,10 @@ pub struct SelectionModel {
     edges: Option<EdgeSpans>,
     /// Ruler: the drag that made the selection went left / up (the measured direction).
     flip: (bool, bool),
+    /// Multi-region capture: regions committed before the current selection, oldest first.
+    regions: Vec<Rect>,
+    /// Multi-region mode toggled with `M`: every new rectangle or window click adds a region.
+    multi: bool,
 }
 
 impl SelectionModel {
@@ -213,6 +221,8 @@ impl SelectionModel {
             tolerance: EDGE_TOLERANCE.0,
             edges: None,
             flip: (false, false),
+            regions: Vec::new(),
+            multi: false,
             cfg,
         };
         if m.is_region_mode()
@@ -309,6 +319,47 @@ impl SelectionModel {
     /// The current selection rectangle, if any.
     pub fn selection(&self) -> Option<Rect> {
         self.sel
+    }
+
+    /// Regions committed before the current selection (multi-region capture), oldest first.
+    pub fn regions(&self) -> &[Rect] {
+        &self.regions
+    }
+
+    /// Whether multi-region mode (`M`) is on.
+    pub fn multi_region(&self) -> bool {
+        self.multi
+    }
+
+    /// Multi-region capture is offered in rectangle mode only.
+    fn multi_capable(&self) -> bool {
+        self.cfg.options.mode == SelectMode::Rect && self.cfg.options.multi_region
+    }
+
+    /// A new rectangle started now adds to the selection instead of replacing it: multi-region
+    /// mode, or Shift held at the press, with an existing selection to keep.
+    fn adds_region(&self) -> bool {
+        self.multi_capable()
+            && (self.multi || self.mods.shift)
+            && self.sel.is_some_and(|r| !r.is_empty())
+    }
+
+    /// Moves the current selection into the committed regions.
+    fn commit_selection(&mut self) {
+        if let Some(sel) = self.sel.take().filter(|r| !r.is_empty()) {
+            self.regions.push(sel);
+        }
+        self.snapped = None;
+    }
+
+    /// Delete/Backspace: drops the current selection; the previous region becomes current.
+    fn remove_last_region(&mut self) {
+        if !self.multi_capable() || !matches!(self.phase, Phase::Selected | Phase::Idle) {
+            return;
+        }
+        self.sel = self.regions.pop();
+        self.snapped = None;
+        self.phase = if self.sel.is_some() { Phase::Selected } else { Phase::Idle };
     }
 
     /// Desktop bounds.
@@ -510,8 +561,9 @@ impl SelectionModel {
             self.flip = (cur.x < anchor.x, cur.y < anchor.y);
         }
         if self.sel.is_none_or(Rect::is_empty) {
-            self.sel = None;
-            self.phase = Phase::Idle;
+            // A multi-region drag that came to nothing gives the previous region back.
+            self.sel = self.regions.pop();
+            self.phase = if self.sel.is_some() { Phase::Selected } else { Phase::Idle };
         } else {
             self.phase = Phase::Selected;
         }
@@ -619,10 +671,13 @@ impl SelectionModel {
 
     fn on_move(&mut self, pos: Point) {
         match self.phase.clone() {
-            Phase::Pending { down } => {
+            Phase::Pending { down, add } => {
                 let far = i64::from(pos.x - down.x).abs().max(i64::from(pos.y - down.y).abs())
                     >= DRAG_THRESHOLD;
                 if far && self.is_region_mode() {
+                    if add {
+                        self.commit_selection();
+                    }
                     let anchor = Point::new(self.edge_x(down.x) as i32, self.edge_y(down.y) as i32);
                     self.phase = Phase::Creating { anchor, cur: anchor };
                     self.snapped = None;
@@ -652,7 +707,7 @@ impl SelectionModel {
                 self.phase = Phase::Freeform;
             }
             SelectMode::Monitor | SelectMode::Window | SelectMode::ColorPicker => {
-                self.phase = Phase::Pending { down: pos };
+                self.phase = Phase::Pending { down: pos, add: false };
             }
             SelectMode::Rect | SelectMode::Ellipse | SelectMode::Ruler => {
                 if is_double && self.inside_sel(pos) && matches!(self.phase, Phase::Selected) {
@@ -671,19 +726,22 @@ impl SelectionModel {
                         return;
                     }
                 }
-                self.phase = Phase::Pending { down: pos };
+                self.phase = Phase::Pending { down: pos, add: self.adds_region() };
             }
         }
     }
 
     fn on_right_down(&mut self) {
         let clearable = match self.cfg.options.mode {
-            SelectMode::Rect | SelectMode::Ellipse | SelectMode::Ruler => self.sel.is_some(),
+            SelectMode::Rect | SelectMode::Ellipse | SelectMode::Ruler => {
+                self.sel.is_some() || !self.regions.is_empty()
+            }
             SelectMode::Freeform => matches!(self.phase, Phase::Freeform),
             SelectMode::Monitor | SelectMode::Window | SelectMode::ColorPicker => false,
         };
         if clearable {
             self.sel = None;
+            self.regions.clear();
             self.snapped = None;
             self.points.clear();
             self.phase = Phase::Idle;
@@ -694,7 +752,7 @@ impl SelectionModel {
 
     fn on_left_up(&mut self, pos: Point) {
         match self.phase.clone() {
-            Phase::Pending { .. } => self.on_click(pos),
+            Phase::Pending { add, .. } => self.on_click(pos, add),
             Phase::Creating { .. } => self.finish_create(),
             Phase::Moving { .. } | Phase::Resizing { .. } => {
                 self.phase = if self.sel.is_some() { Phase::Selected } else { Phase::Idle };
@@ -704,8 +762,8 @@ impl SelectionModel {
         }
     }
 
-    /// A press-release without a drag.
-    fn on_click(&mut self, pos: Point) {
+    /// A press-release without a drag. `add`: the press was meant to add a region.
+    fn on_click(&mut self, pos: Point, add: bool) {
         self.phase = if self.sel.is_some() { Phase::Selected } else { Phase::Idle };
         match self.cfg.options.mode {
             SelectMode::Monitor => {
@@ -723,6 +781,15 @@ impl SelectionModel {
                     && let Some(i) = self.window_at(pos)
                     && let Some(r) = self.window_rect(i)
                 {
+                    if add || (self.multi && self.multi_capable()) {
+                        // Multi-region: the window becomes another region; Enter confirms.
+                        if add {
+                            self.commit_selection();
+                        }
+                        self.sel = Some(r);
+                        self.phase = Phase::Selected;
+                        return;
+                    }
                     self.sel = Some(r);
                     self.snapped = Some(i);
                     self.confirm();
@@ -936,6 +1003,8 @@ impl SelectionModel {
             Key::Tab => self.cycle_monitor(self.mods.shift),
             Key::Left | Key::Right | Key::Up | Key::Down => self.nudge(ev.key),
             Key::Char('c') if self.is_ruler() => self.confirm_key(),
+            Key::Char('m') if self.multi_capable() => self.multi = !self.multi,
+            Key::Delete => self.remove_last_region(),
             Key::Char('c') if self.cfg.options.allow_color_pick => {
                 if let Some(c) = self.cursor {
                     self.end(Finish::PickColor(c));
@@ -953,6 +1022,11 @@ impl SelectionModel {
         } else if self.cfg.options.mode == SelectMode::ColorPicker {
             self.confirm_key();
         } else if self.phase == Phase::Idle && self.sel.is_none() {
+            self.start_kbd_drag();
+        } else if self.phase == Phase::Selected && self.adds_region() && self.cursor.is_some() {
+            // Multi-region by keyboard: keep this region and start the next at the cursor.
+            self.commit_selection();
+            self.phase = Phase::Idle;
             self.start_kbd_drag();
         }
     }
@@ -1012,6 +1086,14 @@ impl SelectionModel {
     }
 
     fn confirm(&mut self) {
+        if self.multi_capable() && !self.regions.is_empty() {
+            let mut parts = self.regions.clone();
+            parts.extend(self.sel.filter(|r| !r.is_empty()));
+            if let Some(rect) = super::regions::bounding(&parts) {
+                self.end(Finish::Selected { rect, shape: FinishShape::Regions(parts), window: None });
+            }
+            return;
+        }
         let Some(rect) = self.sel.filter(|r| !r.is_empty()) else { return };
         if self.is_ruler() {
             self.end(Finish::Measured(self.measurement(rect)));
@@ -1109,6 +1191,7 @@ impl SelectionModel {
         let region = self.is_region_mode();
         if region {
             s.selection = self.sel;
+            s.regions.clone_from(&self.regions);
         }
         s.handles = region
             && matches!(
@@ -1190,6 +1273,10 @@ impl SelectionModel {
                 } else {
                     vec![format!("{} x {}", r.width, r.height), format!("{}, {}", r.x, r.y)]
                 };
+                if self.multi_capable() && (self.multi || !self.regions.is_empty()) {
+                    let n = self.regions.len() + usize::from(s.selection.is_some());
+                    lines.push(format!("{n} region{}{}", if n == 1 { "" } else { "s" }, if self.multi { " (M)" } else { "" }));
+                }
                 if opts.mode == SelectMode::Window
                     && let Some(Hover::Window(index)) = self.hover
                 {
