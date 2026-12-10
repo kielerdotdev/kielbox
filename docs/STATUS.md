@@ -45,6 +45,7 @@ desktop app does not use it. Nothing has been built or run on macOS.
 | Tray | Yes | Not started | Backend only (StatusNotifierItem) | Backend only (StatusNotifierItem) |
 | Image annotation editor | Rune | Not started | Not wired | Not wired |
 | Video editor and export | Yes (FFmpeg) | Not started | Not wired; editor-core tests pass | Not wired |
+| OCR (Text from image) | Offline engine ([PaddleOCR + ONNX Runtime](OCR.md), models installed separately; not yet run on Windows), else Windows OCR | Not started; engine code is portable but never built | Offline engine tested end to end (library only); desktop utility not validated | Same as X11 |
 | Disk usage | Directory and NTFS scanner | Not started | Directory scanner; not wired in a UI | Same as X11 |
 | Developer cleanup CLI (`clean`) | Yes | Not started | Builds and tests | Same as X11 |
 | Kielbox Cloud upload | Yes, unvalidated on Windows | Not started | Client library only | Client library only |
