@@ -197,7 +197,9 @@ pub fn outcome_to_picked(outcome: OverlayOutcome) -> Option<Picked> {
         OverlayOutcome::Window(w) => Some(Picked { rect: w.rect, mask: None, window: Some(w) }),
         OverlayOutcome::Monitor(m) => Some(Picked::rect(m.rect)),
         // Colour picking is not enabled for captures; treat a stray answer as "no".
-        OverlayOutcome::ColorPicked(_) | OverlayOutcome::Cancelled => None,
+        OverlayOutcome::ColorPicked(_) | OverlayOutcome::Measured(_) | OverlayOutcome::Cancelled => {
+            None
+        }
     }
 }
 

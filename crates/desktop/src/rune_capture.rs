@@ -798,7 +798,9 @@ pub(crate) fn target_from_outcome(
                 placed: index.map(|i| placed(i, monitor.rect, false)),
             }
         }
-        OverlayOutcome::ColorPicked(_) | OverlayOutcome::Cancelled => return Ok(None),
+        OverlayOutcome::ColorPicked(_)
+        | OverlayOutcome::Measured(_)
+        | OverlayOutcome::Cancelled => return Ok(None),
     }))
 }
 
@@ -1262,7 +1264,22 @@ pub fn view(s: &AppState) -> rune::El {
                     &icons::DISPLAY,
                     CaptureTarget::Fullscreen,
                 )),
-        );
+        )
+        .child(
+            row().w_full().gap(8.0).child(shot(
+                "screenshot-last-region",
+                "Last region",
+                &icons::REGION,
+                CaptureTarget::LastRegion,
+            )),
+        )
+        .child(theme::small(match s.last_region {
+            Some(r) => format!(
+                "Last region repeats {} x {} at {}, {} without the overlay.",
+                r.width, r.height, r.x, r.y
+            ),
+            None => "Last region asks for a region until one has been captured.".into(),
+        }));
     let quick_label = c
         .quick_target
         .as_ref()

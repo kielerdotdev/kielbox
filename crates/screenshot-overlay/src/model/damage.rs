@@ -9,7 +9,9 @@
 use image_types::{Point, Rect};
 
 use super::geometry::{bounding_points, coalesce, inflate_i64, ring, subtract};
-use super::scene::{Cutout, Scene, crosshair_strips, decor_pad};
+use super::scene::{
+    Cutout, Scene, crosshair_strips, decor_pad, edges_bounds, measure_line_bounds,
+};
 
 /// Maximum number of rectangles returned; more than this costs more in per-rect overhead
 /// than it saves in area.
@@ -90,6 +92,16 @@ pub fn between(old: Option<&Scene>, new: &Scene) -> Vec<Rect> {
         if let Some(p) = new.crosshair {
             d.extend(crosshair_strips(p, new.ui_scale, new.bounds));
         }
+    }
+
+    // Ruler guides.
+    if old.measure_line != new.measure_line || scale_changed {
+        d.extend(old.measure_line.map(|(a, b)| measure_line_bounds(a, b, old.ui_scale)));
+        d.extend(new.measure_line.map(|(a, b)| measure_line_bounds(a, b, new.ui_scale)));
+    }
+    if old.edges != new.edges || scale_changed {
+        d.extend(old.edges.as_ref().map(|e| edges_bounds(e, old.ui_scale)));
+        d.extend(new.edges.as_ref().map(|e| edges_bounds(e, new.ui_scale)));
     }
 
     // Label and loupe boxes.

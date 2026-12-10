@@ -83,6 +83,11 @@ impl ScreenSource {
         self.backend.windows()
     }
 
+    /// Region-overlay snap targets (see [`screenshot::CaptureBackend::snap_targets`]).
+    pub fn snap_targets(&self) -> Result<Vec<WindowInfo>> {
+        self.backend.snap_targets()
+    }
+
     /// The focused, non-minimised window, if the backend can enumerate windows.
     pub fn active_window(&self) -> Result<Option<WindowInfo>> {
         Ok(self.backend.windows()?.into_iter().find(|w| w.focused && !w.minimized))

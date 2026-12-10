@@ -118,6 +118,10 @@ impl CaptureBackend for WindowsCapture {
         Ok(top_level::enumerate()?)
     }
 
+    fn snap_targets(&self) -> CaptureResult<Vec<WindowInfo>> {
+        Ok(top_level::enumerate_snap_targets()?)
+    }
+
     fn capture_monitor(&self, monitor_id: &str, opts: &CaptureOptions) -> CaptureResult<Frame> {
         let target = display::target_by_id(monitor_id)?;
         Ok(capture_with_chain(&self.chain, &target, *opts)?)

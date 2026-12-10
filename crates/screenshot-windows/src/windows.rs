@@ -10,15 +10,20 @@
 //! queries happen afterwards in safe-looking straight-line code, so the callback stays tiny
 //! and cannot panic across the FFI boundary.
 
-use std::{collections::HashMap, ffi::c_void, mem::size_of};
+use std::{
+    collections::HashMap,
+    ffi::c_void,
+    mem::size_of,
+    time::{Duration, Instant},
+};
 
 use image_types::{HdrInfo, Rect, WindowInfo};
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT},
+        Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT},
         Graphics::{
             Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
-            Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
+            Gdi::{ClientToScreen, MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
         },
         System::Threading::{
             OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -27,7 +32,8 @@ use windows::{
         UI::{
             HiDpi::GetDpiForWindow,
             WindowsAndMessaging::{
-                EnumWindows, GWL_EXSTYLE, GetClassNameW, GetDesktopWindow, GetForegroundWindow,
+                EnumChildWindows, EnumWindows, GA_PARENT, GWL_EXSTYLE, GetAncestor,
+                GetClassNameW, GetClientRect, GetDesktopWindow, GetForegroundWindow,
                 GetShellWindow, GetWindowDisplayAffinity, GetWindowLongW, GetWindowPlacement,
                 GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
                 IsIconic, IsWindow, IsWindowVisible, WINDOWPLACEMENT,
@@ -46,7 +52,12 @@ use crate::{
     },
     geometry::{rect_from_edges, scale_factor_from_dpi},
     sys::hwnd,
+    targets::{ChildWindow, MAX_CHILD_TARGETS, WindowTree, flatten},
 };
+
+/// Time spent walking child windows before the remaining windows are listed without
+/// their controls. Enumeration runs before the overlay appears, so it is start-up latency.
+const CHILD_BUDGET: Duration = Duration::from_millis(60);
 
 /// A window resolved and validated for capture.
 #[derive(Debug, Clone)]
@@ -234,6 +245,107 @@ pub(crate) fn enumerate() -> Result<Vec<WindowInfo>, WinError> {
             focused: window == foreground,
         });
     }
+    Ok(out)
+}
+
+/// State of one `EnumChildWindows` walk.
+struct ChildCollector {
+    handles: Vec<isize>,
+    limit: usize,
+}
+
+unsafe extern "system" fn collect_child(window: HWND, data: LPARAM) -> BOOL {
+    // SAFETY: `data` is the `&mut ChildCollector` passed by `child_handles`, valid for the
+    // whole synchronous `EnumChildWindows` call.
+    let out = unsafe { &mut *(data.0 as *mut ChildCollector) };
+    out.handles.push(window.0 as isize);
+    BOOL(i32::from(out.handles.len() < out.limit))
+}
+
+/// Up to `limit` descendants of `parent`, each parent before its children, siblings in
+/// z-order (top first).
+fn child_handles(parent: HWND, limit: usize) -> Vec<isize> {
+    let mut collector = ChildCollector { handles: Vec::new(), limit };
+    if limit == 0 {
+        return collector.handles;
+    }
+    // SAFETY: the callback only pushes to the collector behind `data`, valid for the call.
+    // The return value only reports whether the walk was stopped early.
+    let _ = unsafe {
+        EnumChildWindows(Some(parent), Some(collect_child), LPARAM((&raw mut collector) as isize))
+    };
+    collector.handles
+}
+
+/// Client area of `window` in desktop pixels.
+fn client_rect(window: HWND) -> Option<Rect> {
+    let mut r = RECT::default();
+    let mut origin = POINT::default();
+    // SAFETY: valid out-pointers; plain queries on a window handle.
+    unsafe {
+        GetClientRect(window, &raw mut r).ok()?;
+        ClientToScreen(window, &raw mut origin).ok().ok()?;
+    }
+    Some(rect_from_edges(origin.x, origin.y, origin.x + r.right, origin.y + r.bottom))
+}
+
+/// Visible, non-empty descendants of a top-level window.
+///
+/// Titles of child controls are deliberately not read: `GetWindowTextW` on another
+/// process's control sends it a message and can block on a hung application.
+fn visible_children(top: HWND, limit: usize) -> Vec<ChildWindow> {
+    child_handles(top, limit)
+        .into_iter()
+        .filter_map(|raw| {
+            let window = hwnd(raw);
+            // SAFETY: plain queries; a handle destroyed meanwhile yields defaults.
+            let (visible, parent) =
+                unsafe { (IsWindowVisible(window).as_bool(), GetAncestor(window, GA_PARENT)) };
+            if !visible {
+                return None;
+            }
+            let mut r = RECT::default();
+            // SAFETY: valid out-pointer.
+            unsafe { GetWindowRect(window, &raw mut r) }.ok()?;
+            let rect = rect_from_edges(r.left, r.top, r.right, r.bottom);
+            (!rect.is_empty()).then_some(ChildWindow {
+                handle: raw,
+                parent: parent.0 as isize,
+                rect,
+            })
+        })
+        .collect()
+}
+
+/// Snap targets for the region overlay: every capturable window's child controls, client
+/// area and frame, innermost first (see `targets.rs`). Child controls are capped in number
+/// and enumeration time; windows past the budget keep their frame and client area.
+pub(crate) fn enumerate_snap_targets() -> Result<Vec<WindowInfo>, WinError> {
+    let started = Instant::now();
+    let mut budget = MAX_CHILD_TARGETS;
+    let trees = enumerate()?
+        .into_iter()
+        .filter_map(|info| {
+            let raw = parse_window_id(&info.id)?;
+            let window = hwnd(raw);
+            let (client, children) = if info.minimized {
+                (None, Vec::new())
+            } else {
+                let limit = if started.elapsed() < CHILD_BUDGET { budget } else { 0 };
+                let children = visible_children(window, limit);
+                budget = budget.saturating_sub(children.len());
+                (client_rect(window), children)
+            };
+            Some(WindowTree { handle: raw, info, client, children })
+        })
+        .collect::<Vec<_>>();
+    let out = flatten(&trees);
+    tracing::debug!(
+        windows = trees.len(),
+        targets = out.len(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "enumerated snap targets"
+    );
     Ok(out)
 }
 
