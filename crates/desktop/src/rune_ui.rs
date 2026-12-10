@@ -87,6 +87,9 @@ pub enum JobResult {
     RegionDeliveryFailed(String),
     #[cfg(windows)]
     ScreenshotFinished(Result<ScreenshotResult, String>),
+    /// The quick screencast target picker closed (`None`: cancelled).
+    #[cfg(windows)]
+    ScreencastTarget(Result<Option<crate::rune_capture::QuickTarget>, String>),
     /// Work that reports elsewhere (the screenshot overlay).
     Quiet,
 }
@@ -400,6 +403,10 @@ impl State {
         let consent = crate::rune_cloud::capture_consent(self);
         self.capture
             .quick(&self.preferences, &mut self.notice, consent);
+    }
+    #[cfg(windows)]
+    pub(crate) fn cancel_screencast_countdown(&mut self) {
+        self.capture.cancel_countdown(&mut self.notice);
     }
     #[cfg(windows)]
     pub(crate) fn begin_window_picker(&mut self) -> u64 {
@@ -910,6 +917,19 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
                     Err(error) => s.notify(NoticeKind::Error, error),
                 }
             }
+            #[cfg(windows)]
+            Ok(JobResult::ScreencastTarget(outcome)) => {
+                s.capture.picking = false;
+                match outcome {
+                    Ok(Some(target)) => {
+                        let consent = crate::rune_cloud::capture_consent(s);
+                        s.capture
+                            .start_quick(target, &s.preferences, &mut s.notice, consent);
+                    }
+                    Ok(None) => s.notify(NoticeKind::Success, "Screencast cancelled."),
+                    Err(error) => s.notify(NoticeKind::Error, error),
+                }
+            }
             Ok(JobResult::Quiet) => {}
             Err(e) => s.notify(NoticeKind::Error, e),
         }
@@ -925,6 +945,11 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         s.region_delivery_error = Some(
             "Screenshot delivery stopped unexpectedly. Your selection is still available.".into(),
         );
+        changed = true;
+    }
+    #[cfg(windows)]
+    if s.jobs.is_empty() && s.capture.picking {
+        s.capture.picking = false;
         changed = true;
     }
     #[cfg(windows)]
