@@ -186,6 +186,7 @@ pub struct State {
     pub library_width: f32,
     pub settings_tab: usize,
     diagnostics: Diagnostics,
+    pub sharex: crate::rune_sharex::SharexImport,
     pub palette: Option<crate::rune_palette::Palette>,
     pub preferences: Preferences,
     pub otel_url: TextEdit,
@@ -290,6 +291,7 @@ impl State {
             library_width: 0.0,
             settings_tab: 0,
             diagnostics: Diagnostics::default(),
+            sharex: Default::default(),
             palette: None,
             otel_url: TextEdit::new(&preferences.otel_url),
             proxy_url: TextEdit::new(&preferences.proxy.url),
@@ -805,6 +807,7 @@ pub fn setup(s: &mut State, wake: rune::Waker) {
 }
 pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     let mut changed = s.diagnostics.poll();
+    changed |= s.sharex.poll();
     changed |= s.poll_trash();
     if let Some(scanner) = &mut s.scanner {
         if let Some(mut result) = scanner.poll() {
@@ -2780,7 +2783,7 @@ fn settings_storage(s: &State) -> El {
                     }
                 })).build(), true));
     }
-    content
+    content.child(theme::hr()).child(crate::rune_sharex::view(s))
 }
 
 fn settings_app(s: &State) -> El {

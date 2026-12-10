@@ -31,6 +31,7 @@ mod rune_palette;
 mod rune_screen_tools;
 #[cfg(windows)]
 mod rune_scrolling;
+mod rune_sharex;
 mod rune_shot;
 mod rune_theme;
 mod rune_thumbs;
