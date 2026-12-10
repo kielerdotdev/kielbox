@@ -3161,7 +3161,9 @@ mod rune_tests {
 
     #[test]
     fn proxy_settings_validate_before_saving() {
-        let mut rt = runtime();
+        // Tall enough that the proxy section, last on the App tab, is on screen.
+        let mut rt =
+            Runtime::new(State::with_headless(true), view, (1200.0, 1600.0), Env::new(true, 1.0));
         rt.state.page = Page::Settings;
         rt.state.settings_tab = 4;
         rt.frame(0.0);
