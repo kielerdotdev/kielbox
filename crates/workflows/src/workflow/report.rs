@@ -39,6 +39,8 @@ pub enum StepKind {
     CopyUrl,
     /// `copy_short_url`.
     CopyShortUrl,
+    /// `copy_text`.
+    CopyText,
     /// `open_url`.
     OpenUrl,
     /// `shorten_url`.
@@ -85,6 +87,7 @@ impl StepKind {
             Self::DeleteLocalFile => "delete_local_file",
             Self::CopyUrl => "copy_url",
             Self::CopyShortUrl => "copy_short_url",
+            Self::CopyText => "copy_text",
             Self::OpenUrl => "open_url",
             Self::ShortenUrl => "shorten_url",
             Self::ShowQrCode => "show_qr_code",
@@ -114,6 +117,7 @@ impl StepKind {
             | Self::Ocr
             | Self::CopyUrl
             | Self::CopyShortUrl
+            | Self::CopyText
             | Self::OpenUrl
             | Self::ShowQrCode
             | Self::ShowNotification

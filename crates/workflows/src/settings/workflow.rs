@@ -7,7 +7,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use std::path::PathBuf;
+
 use super::destinations::DestinationOverride;
+use super::model::{CaptureSettings, General, ImageFormatKind};
 use crate::workflow::CaptureTarget;
 
 /// What starts a workflow and how it can be addressed.
@@ -102,6 +105,14 @@ pub enum AfterUpload {
     /// Copy the shortened URL, shortening first if `shorten_url` has not run. Does not change
     /// which URL later steps see.
     CopyShortUrl,
+    /// Copy `template` expanded per item (one line per item) with the same variables as
+    /// `run_command` (`{url}`, `{short_url}`, `{deletion_url}`, `{file_name}`, ...), e.g.
+    /// `![{file_name}]({url})`. Items for which a used variable has no value are left out.
+    /// See [`crate::workflow::COPY_TEXT_PRESETS`].
+    CopyText {
+        /// Text template; `{{` and `}}` for literal braces.
+        template: String,
+    },
     /// Open the current URL in the default browser.
     OpenUrl,
     /// Shorten the URL; later steps see the short URL as *the* URL.
@@ -122,6 +133,40 @@ pub enum AfterUpload {
     },
 }
 
+/// Per-workflow replacements for global [`General`] and [`CaptureSettings`] values (ShareX
+/// "override task settings"). `None` means "use the global setting". Resolved once per run,
+/// in the same place as [`DestinationOverride`], by [`Workflow::effective_general`] and
+/// [`Workflow::effective_capture`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkflowOverrides {
+    /// Replaces `general.image_format`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_format: Option<ImageFormatKind>,
+    /// Replaces `general.image_quality` (1-100).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_quality: Option<u8>,
+    /// Replaces `general.save_dir`. Type subfolders and the dated folder still apply.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_dir: Option<PathBuf>,
+    /// Replaces `general.file_name_pattern`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_name_pattern: Option<String>,
+    /// Replaces `capture.show_cursor`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_cursor: Option<bool>,
+    /// Replaces `capture.delay_ms`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<u32>,
+}
+
+impl WorkflowOverrides {
+    /// `true` if nothing is overridden (the table is then not written).
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// One user-visible pipeline: input → after-capture tasks → upload → after-upload tasks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -138,6 +183,10 @@ pub struct Workflow {
     pub after_capture: Vec<AfterCapture>,
     /// Per-workflow destination overrides.
     pub destination: DestinationOverride,
+    /// Per-workflow format, naming and capture overrides. Omitted from the file when empty,
+    /// so settings written before this existed load and save unchanged.
+    #[serde(skip_serializing_if = "WorkflowOverrides::is_empty")]
+    pub overrides: WorkflowOverrides,
     /// Tasks after a successful upload, in order.
     pub after_upload: Vec<AfterUpload>,
 }
@@ -151,6 +200,7 @@ impl Default for Workflow {
             input: InputKind::CaptureRegion,
             after_capture: Vec::new(),
             destination: DestinationOverride::default(),
+            overrides: WorkflowOverrides::default(),
             after_upload: Vec::new(),
         }
     }
@@ -160,6 +210,36 @@ impl Workflow {
     /// `true` if the workflow contains an upload step.
     pub fn uploads(&self) -> bool {
         self.after_capture.contains(&AfterCapture::Upload)
+    }
+
+    /// `global` with this workflow's [`WorkflowOverrides`] applied. An empty override string
+    /// or path counts as unset.
+    pub fn effective_general(&self, global: &General) -> General {
+        let o = &self.overrides;
+        let mut g = global.clone();
+        if let Some(f) = o.image_format {
+            g.image_format = f;
+        }
+        if let Some(q) = o.image_quality {
+            g.image_quality = q;
+        }
+        if let Some(d) = o.save_dir.as_ref().filter(|d| !d.as_os_str().is_empty()) {
+            g.save_dir = Some(d.clone());
+        }
+        if let Some(p) = o.file_name_pattern.as_ref().filter(|p| !p.trim().is_empty()) {
+            g.file_name_pattern.clone_from(p);
+        }
+        g
+    }
+
+    /// `global` with this workflow's capture overrides applied.
+    pub fn effective_capture(&self, global: &CaptureSettings) -> CaptureSettings {
+        let o = &self.overrides;
+        CaptureSettings {
+            show_cursor: o.show_cursor.unwrap_or(global.show_cursor),
+            delay_ms: o.delay_ms.unwrap_or(global.delay_ms),
+            ..*global
+        }
     }
 }
 
@@ -182,6 +262,7 @@ pub fn builtin_workflows() -> Vec<Workflow> {
         input,
         after_capture,
         destination: DestinationOverride::default(),
+        overrides: WorkflowOverrides::default(),
         after_upload,
     };
     vec![
@@ -293,6 +374,64 @@ mod tests {
         cli.sort_unstable();
         cli.dedup();
         assert_eq!(cli.len(), wfs.len());
+    }
+
+    #[test]
+    fn overrides_fall_back_to_global() {
+        let global = General::default();
+        let cap = CaptureSettings { show_cursor: true, delay_ms: 500, ..CaptureSettings::default() };
+        let w = Workflow::default();
+        assert_eq!(w.effective_general(&global), global);
+        assert_eq!(w.effective_capture(&cap), cap);
+
+        let w = Workflow {
+            overrides: WorkflowOverrides {
+                image_format: Some(ImageFormatKind::Jpg),
+                image_quality: Some(70),
+                save_dir: Some(PathBuf::from("/shots")),
+                file_name_pattern: Some("bug_%y".into()),
+                show_cursor: Some(false),
+                delay_ms: Some(0),
+            },
+            ..Workflow::default()
+        };
+        let g = w.effective_general(&global);
+        assert_eq!(g.image_format, ImageFormatKind::Jpg);
+        assert_eq!(g.image_quality, 70);
+        assert_eq!(g.save_dir, Some(PathBuf::from("/shots")));
+        assert_eq!(g.file_name_pattern, "bug_%y");
+        assert_eq!(g.folder_pattern, global.folder_pattern, "untouched keys stay global");
+        let c = w.effective_capture(&cap);
+        assert!(!c.show_cursor);
+        assert_eq!(c.delay_ms, 0);
+        assert_eq!(c.hdr, cap.hdr);
+    }
+
+    #[test]
+    fn empty_override_strings_count_as_unset() {
+        let w = Workflow {
+            overrides: WorkflowOverrides {
+                save_dir: Some(PathBuf::new()),
+                file_name_pattern: Some("  ".into()),
+                ..WorkflowOverrides::default()
+            },
+            ..Workflow::default()
+        };
+        let g = w.effective_general(&General::default());
+        assert_eq!(g, General::default());
+    }
+
+    #[test]
+    fn overrides_round_trip_and_stay_out_of_old_files() {
+        let plain = toml::to_string(&Workflow::default()).unwrap();
+        assert!(!plain.contains("overrides"), "{plain}");
+        let src = "id = \"a\"\n[overrides]\nimage_format = \"webp\"\ndelay_ms = 250\n";
+        let w: Workflow = toml::from_str(src).unwrap();
+        assert_eq!(w.overrides.image_format, Some(ImageFormatKind::Webp));
+        assert_eq!(w.overrides.delay_ms, Some(250));
+        assert_eq!(w.overrides.image_quality, None);
+        let back: Workflow = toml::from_str(&toml::to_string(&w).unwrap()).unwrap();
+        assert_eq!(back, w);
     }
 
     #[test]

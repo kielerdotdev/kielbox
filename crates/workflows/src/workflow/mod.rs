@@ -77,5 +77,6 @@ pub use services::{
     UploadSource, Uploaders, UrlOpener, UrlShortener, Zipper,
 };
 pub use template::{
-    TemplateError, TemplateVars, expand as expand_template, expand_all as expand_templates,
+    COPY_TEXT_PRESETS, TemplateError, TemplateVars, UPLOAD_VARIABLES, expand as expand_template,
+    expand_all as expand_templates, variables as template_variables,
 };

@@ -332,6 +332,89 @@ fn folders_formats_and_names_follow_settings() {
 }
 
 #[test]
+fn workflow_overrides_replace_global_format_naming_and_capture() {
+    let world = TestWorld::new();
+    let mut s = world.settings();
+    s.general.use_type_subfolders = false;
+    s.general.folder_pattern = String::new();
+    s.capture.show_cursor = true;
+    s.capture.delay_ms = 60_000;
+    let mut w = wf(InputKind::CaptureRegion, vec![C::SaveToFile, C::Upload], vec![]);
+    w.overrides = crate::settings::WorkflowOverrides {
+        image_format: Some(crate::settings::ImageFormatKind::Jpg),
+        image_quality: Some(40),
+        save_dir: Some(PathBuf::from("/bugs")),
+        file_name_pattern: Some("bug_%y".into()),
+        show_cursor: Some(false),
+        delay_ms: Some(0),
+    };
+    let start = std::time::Instant::now();
+    let Ran { report, .. } = shot_with(&world, s.clone(), &w);
+    assert!(start.elapsed() < Duration::from_secs(30), "the override removed the delay");
+    assert_eq!(report.outcome, Outcome::Success, "{}", report.summary());
+    assert_eq!(
+        report.items[0].local_path.as_deref(),
+        Some(Path::new("/bugs").join("bug_2024.jpg").as_path())
+    );
+    assert!(!world.capturer.requests.lock().unwrap().last().unwrap().include_cursor);
+    assert_eq!(world.uploaders.uploads.lock().unwrap()[0].mime, "image/jpeg");
+
+    // Another workflow in the same settings still uses the globals.
+    s.capture.delay_ms = 0;
+    let plain = wf(InputKind::CaptureRegion, vec![C::SaveToFile], vec![]);
+    let Ran { report, .. } = shot_with(&world, s, &plain);
+    let p = report.items[0].local_path.clone().unwrap();
+    assert_eq!(p.extension().unwrap(), "png");
+    assert!(p.starts_with("/shots"));
+    assert!(world.capturer.requests.lock().unwrap().last().unwrap().include_cursor);
+}
+
+#[test]
+fn copy_text_expands_the_template_per_item() {
+    let world = TestWorld::new();
+    let w = wf(
+        InputKind::CaptureRegion,
+        vec![C::SaveToFile, C::Upload],
+        vec![
+            U::CopyText { template: "![{file_name}]({url})".into() },
+            U::CopyText { template: "{short_url}".into() },
+        ],
+    );
+    let Ran { report, .. } = shot(&world, &w);
+    assert_eq!(report.outcome, Outcome::Success, "{}", report.summary());
+    let copied = world.log.with_prefix("clipboard.text");
+    assert_eq!(copied, vec![format!("clipboard.text:![{SHOT_NAME}]({})", url_of("test", SHOT_NAME))]);
+    let skipped = report.steps.iter().filter(|s| s.kind == StepKind::CopyText).nth(1).unwrap();
+    assert!(matches!(skipped.status, StepStatus::Skipped(_)), "no short URL: {skipped:?}");
+}
+
+#[test]
+fn copy_text_with_a_broken_template_is_an_optional_failure() {
+    let world = TestWorld::new();
+    let w = wf(
+        InputKind::CaptureRegion,
+        vec![C::SaveToFile, C::Upload],
+        vec![U::CopyText { template: "{nope}".into() }, U::CopyUrl],
+    );
+    let Ran { report, .. } = shot(&world, &w);
+    let step = run_step(&report, StepKind::CopyText);
+    assert!(failure(step).message.contains("unknown variable"));
+    assert!(run_step(&report, StepKind::CopyUrl).status.is_success(), "later steps still run");
+}
+
+#[test]
+fn copy_text_without_upload_can_use_local_variables() {
+    let world = TestWorld::new();
+    let w = wf(
+        InputKind::CaptureRegion,
+        vec![C::SaveToFile],
+        vec![U::CopyText { template: "saved {file_name}".into() }],
+    );
+    shot(&world, &w);
+    assert_eq!(world.log.with_prefix("clipboard.text"), vec![format!("clipboard.text:saved {SHOT_NAME}")]);
+}
+
+#[test]
 fn saved_png_is_a_valid_image() {
     let world = TestWorld::new();
     shot(&world, &wf(InputKind::CaptureRegion, vec![C::SaveToFile], vec![]));

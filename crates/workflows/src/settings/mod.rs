@@ -44,7 +44,9 @@ pub use model::{
 };
 pub use paths::{CONFIG_DIR_ENV, Paths, PathsError};
 pub use validate::{KEYRING_PREFIX, Severity, ValidationIssue};
-pub use workflow::{AfterCapture, AfterUpload, InputKind, Trigger, Workflow, builtin_workflows};
+pub use workflow::{
+    AfterCapture, AfterUpload, InputKind, Trigger, Workflow, WorkflowOverrides, builtin_workflows,
+};
 
 /// Everything that can go wrong loading or saving settings.
 #[derive(Debug, thiserror::Error)]

@@ -54,7 +54,7 @@ impl Run<'_> {
     // ---- naming --------------------------------------------------------------------
 
     fn pattern_ctx<'b>(&'b self, inputs: &'b NameInputs) -> PatternContext<'b> {
-        let g = &self.settings().general;
+        let g = &self.general;
         let naming = &self.engine.naming;
         PatternContext {
             clock: &*naming.clock,
@@ -72,12 +72,12 @@ impl Run<'_> {
 
     /// Renders the file name pattern (for `ext == ""` a bare, sanitised stem).
     pub fn file_name(&self, inputs: &NameInputs, ext: &str) -> Result<String, PatternError> {
-        render_file_name(&self.settings().general.file_name_pattern, ext, &self.pattern_ctx(inputs))
+        render_file_name(&self.general.file_name_pattern, ext, &self.pattern_ctx(inputs))
     }
 
     /// The folder new files of `kind` are saved in: save dir / type subfolder / dated folder.
     pub fn save_dir(&self, kind: EntryKind, inputs: &NameInputs) -> Result<PathBuf, PatternError> {
-        let g = &self.settings().general;
+        let g = &self.general;
         let mut dir = g.resolve_save_dir();
         if g.use_type_subfolders {
             dir.push(match kind {
@@ -140,7 +140,7 @@ impl Run<'_> {
                 .frame
                 .as_ref()
                 .ok_or_else(|| StepEnd::fail(FailureKind::Invalid, "there is no image"))?;
-            let opts = self.settings().general.encode_options();
+            let opts = self.general.encode_options();
             let bytes = frame.encode(opts).map_err(|e| {
                 StepEnd::fail(FailureKind::Invalid, format!("cannot encode the image: {e}"))
             })?;
@@ -614,6 +614,9 @@ impl Run<'_> {
                         .collect();
                     run_steps.push(self.copy_text(kind, &urls, na("no short URL available")));
                 }
+                AfterUpload::CopyText { template } => {
+                    run_steps.push(self.copy_template(kind, template, items));
+                }
                 AfterUpload::OpenUrl => {
                     let targets = self.with_url(items);
                     if targets.is_empty() {
@@ -708,6 +711,30 @@ impl Run<'_> {
         })
     }
 
+    /// `copy_text`: one expanded line per eligible item that has every variable the template
+    /// uses. A broken template fails the step; missing values only skip that item.
+    fn copy_template(&self, kind: StepKind, template: &str, items: &[Item]) -> StepReport {
+        let mut lines = Vec::new();
+        for item in items.iter().filter(|i| self.eligible(i)) {
+            match super::template::expand(template, &template_vars(item)) {
+                Ok(line) => lines.push(line),
+                Err(super::template::TemplateError::Unavailable(_)) => {}
+                Err(e) => {
+                    return self
+                        .step(None, kind, || Err(StepEnd::fail(FailureKind::Invalid, e.to_string())));
+                }
+            }
+        }
+        if lines.is_empty() {
+            return self.skipped(None, kind, na("the template's variables have no value (for example {url} needs a successful upload)"));
+        }
+        let text = lines.join("\n");
+        self.step(None, kind, || {
+            self.svc.clipboard.set_text(&text)?;
+            Ok(Some(format!("copied text for {} item(s)", lines.len())))
+        })
+    }
+
     /// Shortens the item's URL. `replace_current` makes the short URL the one later steps use.
     fn shorten(&self, item: &mut Item, replace_current: bool) -> StepReport {
         let idx = Some(item.index);
@@ -749,7 +776,7 @@ impl Run<'_> {
         if self.user_cancelled(items, run_steps) {
             return self.skipped(None, kind, SkipReason::Cancelled);
         }
-        if !self.settings().general.show_notifications {
+        if !self.general.show_notifications {
             return self.skipped(None, kind, na("notifications are disabled in settings"));
         }
         let n = Self::build_notification(items, run_steps);
@@ -929,6 +956,7 @@ fn after_upload_kind(step: &AfterUpload) -> StepKind {
     match step {
         AfterUpload::CopyUrl => StepKind::CopyUrl,
         AfterUpload::CopyShortUrl => StepKind::CopyShortUrl,
+        AfterUpload::CopyText { .. } => StepKind::CopyText,
         AfterUpload::OpenUrl => StepKind::OpenUrl,
         AfterUpload::ShortenUrl => StepKind::ShortenUrl,
         AfterUpload::ShowQrCode => StepKind::ShowQrCode,

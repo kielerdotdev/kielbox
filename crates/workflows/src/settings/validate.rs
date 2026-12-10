@@ -13,7 +13,10 @@ use toml::Value;
 use super::{
     AfterCapture, AfterUpload, Hotkey, InputKind, Settings, Workflow, destinations::DestinationType,
 };
-use crate::pattern::{Pattern, SanitizeOptions, sanitize_file_name, suspicious_tokens};
+use crate::{
+    pattern::{Pattern, SanitizeOptions, sanitize_file_name, suspicious_tokens},
+    workflow::{UPLOAD_VARIABLES, template_variables},
+};
 
 /// How serious an issue is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -462,8 +465,10 @@ fn validate_workflow_steps(s: &Settings, w: &Workflow, base: &str, out: &mut Sin
         );
     }
 
-    let needs_url = |a: &AfterUpload| {
-        !matches!(a, AfterUpload::ShowNotification | AfterUpload::RunCommand { .. })
+    let needs_url = |a: &AfterUpload| match a {
+        AfterUpload::ShowNotification | AfterUpload::RunCommand { .. } => false,
+        AfterUpload::CopyText { template } => uses_upload_vars(template),
+        _ => true,
     };
     if !w.uploads()
         && let Some(i) = w.after_upload.iter().position(needs_url)
@@ -483,9 +488,74 @@ fn validate_workflow_steps(s: &Settings, w: &Workflow, base: &str, out: &mut Sin
         {
             out.error(&p, "run_command needs a program, e.g. program = \"/usr/bin/notify-send\"");
         }
+        if let AfterUpload::CopyText { template } = step {
+            validate_copy_text(w, i, template, &p, out);
+        }
     }
     for (ty, name) in w.destination.entries() {
         check_uploader_ref(s, out, &format!("{base}.destination.{}", type_key(ty)), name);
+    }
+    validate_overrides(w, base, out);
+}
+
+/// Same ranges as the global keys they replace.
+fn validate_overrides(w: &Workflow, base: &str, out: &mut Sink) {
+    let o = &w.overrides;
+    if let Some(q) = o.image_quality
+        && !(1..=100).contains(&q)
+    {
+        out.error(
+            format!("{base}.overrides.image_quality"),
+            format!("{q} is out of range; use a value from 1 to 100, or remove it to use the global quality"),
+        );
+    }
+    if let Some(d) = o.delay_ms
+        && d > 60_000
+    {
+        out.error(
+            format!("{base}.overrides.delay_ms"),
+            format!("{d} ms is more than one minute; use at most 60000"),
+        );
+    }
+    if let Some(p) = &o.file_name_pattern {
+        let path = format!("{base}.overrides.file_name_pattern");
+        if p.trim().is_empty() {
+            out.warn(&path, "is empty, so the global file name pattern is used; remove it");
+        } else {
+            check_pattern(out, &path, p);
+        }
+    }
+    if o.save_dir.as_ref().is_some_and(|d| d.as_os_str().is_empty()) {
+        out.warn(
+            format!("{base}.overrides.save_dir"),
+            "is empty, so the global save folder is used; remove it",
+        );
+    }
+}
+
+fn uses_upload_vars(template: &str) -> bool {
+    template_variables(template)
+        .is_ok_and(|names| names.iter().any(|n| UPLOAD_VARIABLES.contains(&n.as_str())))
+}
+
+fn validate_copy_text(w: &Workflow, i: usize, template: &str, path: &str, out: &mut Sink) {
+    if template.trim().is_empty() {
+        out.error(path, "copy_text needs a template, e.g. template = \"![{file_name}]({url})\"");
+        return;
+    }
+    let names = match template_variables(template) {
+        Ok(names) => names,
+        Err(e) => return out.error(path, e.to_string()),
+    };
+    // `{short_url}` only has a value once a shorten step ran earlier in the list.
+    let shortened = w.after_upload[..i]
+        .iter()
+        .any(|s| matches!(s, AfterUpload::ShortenUrl | AfterUpload::CopyShortUrl));
+    if w.uploads() && !shortened && names.iter().any(|n| n == "short_url") {
+        out.warn(
+            path,
+            "the template uses {short_url}, but no shorten_url or copy_short_url step runs before it, so it will be skipped; move it after shorten_url",
+        );
     }
 }
 
@@ -741,6 +811,66 @@ mod tests {
             )
         );
         assert!(find(&errors(&s), "workflows[0].after_upload[1]").is_some());
+    }
+
+    #[test]
+    fn copy_text_checks() {
+        let mut s = Settings::default();
+        let mut w = wf("t");
+        w.after_capture = vec![AfterCapture::Upload];
+        w.after_upload = vec![
+            AfterUpload::CopyText { template: "[img]{url}[/img]".into() },
+            AfterUpload::CopyText { template: "{short_url}".into() },
+            AfterUpload::ShortenUrl,
+            AfterUpload::CopyText { template: "<{short_url}>".into() },
+            AfterUpload::CopyText { template: "{nope}".into() },
+            AfterUpload::CopyText { template: " ".into() },
+        ];
+        s.workflows = vec![w.clone()];
+        let all = validate(&s);
+        assert!(find(&all, "workflows[0].after_upload[0]").is_none(), "{all:#?}");
+        let short = find(&all, "workflows[0].after_upload[1]").unwrap();
+        assert_eq!(short.severity, Severity::Warning);
+        assert!(short.message.contains("shorten_url"));
+        assert!(find(&all, "workflows[0].after_upload[3]").is_none(), "after shorten_url");
+        assert!(find(&errors(&s), "workflows[0].after_upload[4]").is_some());
+        assert!(find(&errors(&s), "workflows[0].after_upload[5]").is_some());
+
+        // Without an upload step, upload variables cannot have values; local ones can.
+        w.after_capture = vec![AfterCapture::SaveToFile];
+        w.after_upload = vec![
+            AfterUpload::CopyText { template: "{path}".into() },
+            AfterUpload::CopyText { template: "![]({url})".into() },
+        ];
+        s.workflows = vec![w];
+        let all = validate(&s);
+        assert!(find(&all, "workflows[0].after_upload[0]").is_none(), "{all:#?}");
+        let up = find(&all, "workflows[0].after_upload[1]").unwrap();
+        assert_eq!(up.severity, Severity::Warning);
+        assert!(up.message.contains("no upload step"));
+    }
+
+    #[test]
+    fn workflow_overrides_are_checked() {
+        let mut s = Settings::default();
+        let mut w = wf("o");
+        w.overrides.image_quality = Some(0);
+        w.overrides.delay_ms = Some(70_000);
+        w.overrides.file_name_pattern = Some("%date".into());
+        w.overrides.save_dir = Some(std::path::PathBuf::new());
+        s.workflows = vec![w];
+        let e = errors(&s);
+        assert!(find(&e, "workflows[0].overrides.image_quality").is_some());
+        assert!(find(&e, "workflows[0].overrides.delay_ms").is_some());
+        let all = validate(&s);
+        assert!(find(&all, "workflows[0].overrides.file_name_pattern").is_some());
+        assert!(find(&all, "workflows[0].overrides.save_dir").is_some());
+        s.workflows[0].overrides = crate::settings::WorkflowOverrides {
+            image_quality: Some(50),
+            delay_ms: Some(1000),
+            ..Default::default()
+        };
+        assert!(validate(&s).iter().all(|i| !i.path.contains("overrides")));
     }
 
     #[test]

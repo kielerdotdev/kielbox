@@ -43,9 +43,16 @@ fn custom() -> Settings {
         input: InputKind::CaptureMonitor,
         after_capture: vec![AfterCapture::OpenEditor, AfterCapture::Upload],
         destination: DestinationOverride { image: Some("imgur".into()), ..Default::default() },
+        overrides: crate::settings::WorkflowOverrides {
+            image_format: Some(ImageFormatKind::Jpg),
+            image_quality: Some(80),
+            show_cursor: Some(true),
+            ..Default::default()
+        },
         after_upload: vec![
             AfterUpload::ShortenUrl,
             AfterUpload::CopyUrl,
+            AfterUpload::CopyText { template: "![{file_name}]({url})".into() },
             AfterUpload::RunCommand {
                 program: "notify-send".into(),
                 args: vec!["Uploaded".into(), "{url}".into()],
