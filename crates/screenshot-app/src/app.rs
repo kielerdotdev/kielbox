@@ -94,9 +94,16 @@ pub fn resolve_paths(config_dir: Option<&Path>) -> Result<Paths, AppError> {
     .map_err(|e| AppError::Paths(format!("{e} (pass --config-dir DIR or set SSX_CONFIG_DIR)")))
 }
 
-/// The capture backend named by `--backend` or `SSX_BACKEND`.
+/// The capture backend named by `--backend`, `KIELBOX_BACKEND_CAPTURE` or the deprecated
+/// `SSX_BACKEND`.
 pub fn resolve_backend(flag: Option<&str>) -> Option<BackendKind> {
-    let name = flag.map(str::to_owned).or_else(|| std::env::var("SSX_BACKEND").ok())?;
+    let name = flag.map(str::to_owned).or_else(|| {
+        platform::session::Env::from_env().capture_override().map(|(_, v)| v.to_owned())
+    })?;
+    if flag.is_none() && name.contains(',') {
+        // An ordered list from the environment: `platform` reads and plans it itself.
+        return None;
+    }
     let kind = BackendKind::from_name(name.trim());
     if kind.is_none() {
         tracing::warn!(

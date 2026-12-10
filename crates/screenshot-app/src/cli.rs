@@ -17,7 +17,7 @@ use clap::Parser;
                   time just tells the running one to show its settings.\n\n\
                   Normally started with `ssx daemon start` or at login (`ssx daemon autostart \
                   enable`).",
-    after_help = "ENVIRONMENT:\n  SSX_CONFIG_DIR    relocate settings and data (config in DIR, data in DIR/data)\n  SSX_BACKEND       force the capture backend: windows, wayland, portal or x11\n  SSX_OVERLAY       path of the screenshot-overlay helper, or `none`\n  SSX_EDITOR_UI     path of the image-editor-ui helper, or `none`\n  SSX_SETTINGS_UI   path of the toolkit-settings-ui helper, or `none`\n  RUST_LOG          log filter for the log file (default: ssx at info)"
+    after_help = "ENVIRONMENT:\n  SSX_CONFIG_DIR    relocate settings and data (config in DIR, data in DIR/data)\n  KIELBOX_BACKEND_CAPTURE  force the capture backend(s): windows, wayland, portal, x11\n                    (SSX_BACKEND is the deprecated alias)\n  KIELBOX_BACKEND_HOTKEYS  force the hotkey strategies: global-hotkey, portal, sway-config,\n                    hyprland-config, gnome-gsettings, kde-shortcuts, cli-only\n  SSX_OVERLAY       path of the screenshot-overlay helper, or `none`\n  SSX_EDITOR_UI     path of the image-editor-ui helper, or `none`\n  SSX_SETTINGS_UI   path of the toolkit-settings-ui helper, or `none`\n  RUST_LOG          log filter for the log file (default: ssx at info)"
 )]
 pub struct Args {
     /// Use this directory for settings and data instead of the default (like `SSX_CONFIG_DIR`)
@@ -35,7 +35,7 @@ pub struct Args {
     /// More log detail on the terminal (-v debug, -vv trace); implies --foreground
     #[arg(short, long, action = clap::ArgAction::Count)]
     pub verbose: u8,
-    /// Force a capture backend: windows, wayland, portal or x11 (like `SSX_BACKEND`)
+    /// Force a capture backend: windows, wayland, portal or x11 (like `KIELBOX_BACKEND_CAPTURE`)
     #[arg(long, value_name = "NAME")]
     pub backend: Option<String>,
 }

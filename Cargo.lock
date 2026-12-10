@@ -1730,6 +1730,7 @@ dependencies = [
  "image",
  "media-core",
  "media-io",
+ "platform",
  "recording-tools",
  "reqwest 0.13.5",
  "rune",

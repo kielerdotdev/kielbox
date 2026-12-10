@@ -22,6 +22,7 @@ disk = { path = "../disk" }
 screenshot-overlay.workspace = true
 cloud.workspace = true
 toolkit-services.workspace = true
+platform.workspace = true
 upload = { workspace = true, default-features = false }
 bytes = "1"
 tokio = { version = "1", features = ["rt", "time", "sync"] }

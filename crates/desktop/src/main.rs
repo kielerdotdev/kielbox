@@ -181,6 +181,11 @@ fn main() {
         tracing::info!("{notice}");
     }
     if args.iter().any(|a| a == "--diagnose") {
+        if args.iter().any(|a| a == "--export-profile") {
+            // Every OS: the session profile needs no Windows-only checks.
+            print_profile();
+            return;
+        }
         #[cfg(windows)]
         {
             let report = setup_diagnostics::collect(
@@ -398,6 +403,15 @@ fn startup_recovery(error: String, allow_workspace: bool) -> Option<Option<std::
 #[allow(clippy::print_stdout, reason = "--diagnose writes a requested report, not a log")]
 fn print_report(report: impl std::fmt::Display) {
     println!("{report}");
+}
+
+/// `--diagnose --export-profile`: the detected desktop-session profile and backend plan as
+/// redacted JSON (see docs/SETUP_DIAGNOSTICS.md). Probes Wayland globals; captures nothing.
+#[allow(clippy::print_stdout, reason = "--diagnose writes a requested report, not a log")]
+fn print_profile() {
+    let mut profile = platform::session::SessionProfile::detect();
+    platform::probe_capabilities(&mut profile);
+    println!("{}", platform::session::ProfileExport::new(&profile).to_json());
 }
 
 struct DesktopCompositor {
