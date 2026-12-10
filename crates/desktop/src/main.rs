@@ -150,15 +150,31 @@ fn main() {
     }
     // Installation may change the workspace; load preferences only after that decision.
     let endpoint = if headless { String::new() } else { preferences::Preferences::load().otel_url };
-    let (telemetry_guard, telemetry_failed) = match telemetry::init(&endpoint) {
-        Ok(guard) => (guard, false),
-        Err(_) => (telemetry::init("").expect("Install local tracing"), true),
-    };
+    // The workspace is the current directory by now. Headless verification runs from
+    // arbitrary folders and keeps its logs on stderr.
+    let log_dir = (!headless).then(|| std::path::PathBuf::from("logs"))
+        .and_then(|dir| std::path::absolute(dir).ok());
+    let (telemetry_guard, telemetry_failed) =
+        match telemetry::init_with_log_dir(&endpoint, log_dir.as_deref()) {
+            Ok(guard) => (guard, false),
+            Err(_) => (
+                telemetry::init_with_log_dir("", log_dir.as_deref()).expect("Install local tracing"),
+                true,
+            ),
+        };
+    telemetry::install_panic_hook(telemetry_guard.log_file().map(Into::into), |_| {});
     let session = tracing::info_span!("app.session");
     let entered = session.enter();
-    tracing::info!(elapsed_ms = startup_started.elapsed().as_millis() as u64, "startup initialized");
+    tracing::info!(
+        elapsed_ms = startup_started.elapsed().as_millis() as u64,
+        log_file = ?telemetry_guard.log_file(),
+        "startup initialized"
+    );
     if telemetry_failed {
         tracing::warn!("Tracing unavailable; check the OTEL collector URL in Settings");
+    }
+    if let Some(error) = telemetry_guard.log_file_error() {
+        tracing::warn!("{error}");
     }
     #[cfg(windows)]
     if let Some(notice) = &startup_notice {
