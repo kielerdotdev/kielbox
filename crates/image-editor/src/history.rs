@@ -12,7 +12,7 @@
 //! when either the entry count or the byte budget is exceeded.
 
 use crate::{
-    doc::Document,
+    doc::{Canvas, Document},
     geom::RectF,
     object::{Object, ObjectId},
 };
@@ -63,6 +63,13 @@ pub enum Command {
         /// Document after.
         after: Box<Document>,
     },
+    /// Change the canvas (padding / background) without touching the image or objects.
+    SetCanvas {
+        /// Canvas before.
+        before: Canvas,
+        /// Canvas after.
+        after: Canvas,
+    },
     /// Several commands undone/redone together.
     Batch(Vec<Command>),
 }
@@ -84,6 +91,7 @@ impl Command {
             Command::Modify { after, .. } => replace_objects(doc, after),
             Command::Reorder { after, .. } => doc.set_order(after),
             Command::SetDocument { after, .. } => *doc = (**after).clone(),
+            Command::SetCanvas { after, .. } => doc.canvas = *after,
             Command::Batch(cmds) => cmds.iter().for_each(|c| c.apply(doc)),
         }
     }
@@ -105,6 +113,7 @@ impl Command {
             Command::Modify { before, .. } => replace_objects(doc, before),
             Command::Reorder { before, .. } => doc.set_order(before),
             Command::SetDocument { before, .. } => *doc = (**before).clone(),
+            Command::SetCanvas { before, .. } => doc.canvas = *before,
             Command::Batch(cmds) => cmds.iter().rev().for_each(|c| c.revert(doc)),
         }
     }
@@ -121,7 +130,9 @@ impl Command {
                 union(&mut before.iter().chain(after).map(Object::render_bounds))
                     .unwrap_or_default(),
             ),
-            Command::Reorder { .. } | Command::SetDocument { .. } => None,
+            Command::Reorder { .. } | Command::SetDocument { .. } | Command::SetCanvas { .. } => {
+                None
+            }
             Command::Batch(cmds) => {
                 let mut acc: Option<RectF> = None;
                 for c in cmds {
@@ -147,6 +158,7 @@ impl Command {
             }
             Command::Modify { before, after } => objs(before) + objs(after) + 64,
             Command::Reorder { before, after } => (before.len() + after.len()) * 8 + 64,
+            Command::SetCanvas { .. } => 128,
             Command::SetDocument { before, after } => {
                 let new_base = if std::sync::Arc::ptr_eq(before.base(), after.base()) {
                     0
@@ -302,6 +314,37 @@ impl History {
             let e = self.undo.remove(0);
             self.bytes -= e.bytes;
         }
+    }
+
+    /// `true` while the top undo step still accepts merges (a gesture is in progress).
+    pub fn is_open(&self) -> bool {
+        !self.sealed && !self.undo.is_empty()
+    }
+
+    /// Applies `cmd` and folds it into the open top step, so one undo reverts both (used to
+    /// grow the canvas as part of the drag that needed it). Without an open step it becomes
+    /// a step of its own.
+    pub fn append_to_open(&mut self, doc: &mut Document, cmd: Command) {
+        if self.sealed {
+            self.execute(doc, cmd, None);
+            return;
+        }
+        let Some(top) = self.undo.last_mut() else {
+            self.execute(doc, cmd, None);
+            return;
+        };
+        cmd.apply(doc);
+        self.redo.clear();
+        let prev = std::mem::replace(&mut top.cmd, Command::Batch(Vec::new()));
+        let mut cmds = match prev {
+            Command::Batch(v) => v,
+            other => vec![other],
+        };
+        cmds.push(cmd);
+        top.cmd = Command::Batch(cmds);
+        let nb = top.cmd.approx_bytes();
+        self.bytes = self.bytes + nb - top.bytes;
+        top.bytes = nb;
     }
 
     /// Ends the current coalescing run: the next command starts a new undo step.

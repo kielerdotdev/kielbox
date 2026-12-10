@@ -965,6 +965,9 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     }
     changed |= crate::rune_cloud::poll(s, tx);
     changed |= s.editor.poll();
+    if let Some(a) = &mut s.editor.annotation {
+        a.sync_auto_expand(s.preferences.annotation_auto_expand);
+    }
     if let Some((path, consent)) = s.editor.take_exported() {
         s.finalized_capture(path, consent);
     }

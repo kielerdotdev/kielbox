@@ -119,6 +119,10 @@ pub struct Preferences {
     pub cloud_share_days: u32,
     /// Seconds counted down before a quick screencast starts: 0, 3, 5 or 10.
     pub screencast_countdown: u32,
+    /// Image editor: grow the canvas when an annotation is drawn past the image edge.
+    pub annotation_auto_expand: bool,
+    /// Image editor: saved effect chains (borders, watermarks, ...), applied in order.
+    pub effect_presets: Vec<toolkit::effects::EffectPreset>,
 }
 pub fn default_hotkeys() -> [String; 7] {
     [
@@ -174,6 +178,8 @@ impl Default for Preferences {
             cloud_auto_upload: false,
             cloud_share_days: 7,
             screencast_countdown: crate::screencast_layout::DEFAULT_COUNTDOWN_SECONDS,
+            annotation_auto_expand: true,
+            effect_presets: Vec::new(),
         }
     }
 }

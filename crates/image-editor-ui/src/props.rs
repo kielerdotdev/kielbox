@@ -136,6 +136,7 @@ impl Controls {
             ObjectKind::Blur(_) | ObjectKind::Pixelate(_) => {
                 Controls { amount: true, ..Controls::default() }
             }
+            ObjectKind::SmartErase(_) => Controls::default(),
             ObjectKind::Highlight(h) => Controls {
                 highlight: true,
                 stroke_width: !h.points.is_empty(),

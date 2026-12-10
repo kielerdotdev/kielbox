@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 use image_types::{Frame, Point, Rect};
 
 use crate::{
+    BasicResources, EffectResources, ImageWatermark, SmartFill, TextWatermark, place_watermark,
+    smart_fill,
+};
+use crate::{
     BlurMethod, EdgeKind, EdgeSides, Placed, Result, Rgba, ShadowParams, add_border, brightness,
     contrast, drop_shadow, edge_effect, gamma, gaussian_blur, grayscale, hue_rotate, invert,
     outline, pixelate, resize::tight_copy, round_corners, saturation, sepia, sharpen, threshold,
@@ -123,6 +127,17 @@ pub enum Effect {
         /// Wavelength.
         period: f32,
     },
+    /// Cover the region with colour sampled around it ("smart eraser"). Without a region
+    /// the whole image is filled from its own border.
+    SmartFill {
+        /// How the fill is derived.
+        #[serde(default)]
+        mode: SmartFill,
+    },
+    /// Text watermark (needs [`EffectResources::text_image`]).
+    TextWatermark(TextWatermark),
+    /// Image watermark (needs [`EffectResources::load_image`]).
+    ImageWatermark(ImageWatermark),
 }
 
 impl Effect {
@@ -147,6 +162,9 @@ impl Effect {
             Effect::RoundedCorners { .. } => "Rounded corners",
             Effect::TornEdge { .. } => "Torn edge",
             Effect::WaveEdge { .. } => "Wave edge",
+            Effect::SmartFill { .. } => "Smart erase",
+            Effect::TextWatermark(_) => "Text watermark",
+            Effect::ImageWatermark(_) => "Image watermark",
         }
     }
 
@@ -155,8 +173,24 @@ impl Effect {
         matches!(self, Effect::DropShadow { .. } | Effect::Border { .. } | Effect::Outline { .. })
     }
 
-    /// Applies the effect to a copy of `frame`.
+    /// `true` when the effect needs pixels from an [`EffectResources`] (watermarks).
+    pub fn needs_resources(&self) -> bool {
+        matches!(self, Effect::TextWatermark(_) | Effect::ImageWatermark(_))
+    }
+
+    /// Applies the effect to a copy of `frame`, loading watermark images from disk with
+    /// [`BasicResources`] (text watermarks fail; use [`Effect::apply_with`]).
     pub fn apply(&self, frame: &Frame, region: Option<Rect>) -> Result<Placed> {
+        self.apply_with(frame, region, &BasicResources)
+    }
+
+    /// Applies the effect to a copy of `frame`, taking watermark pixels from `res`.
+    pub fn apply_with(
+        &self,
+        frame: &Frame,
+        region: Option<Rect>,
+        res: &dyn EffectResources,
+    ) -> Result<Placed> {
         let origin = Point::new(0, 0);
         let mut f = tight_copy(frame);
         crate::check(&f)?;
@@ -187,6 +221,20 @@ impl Effect {
             }
             Effect::WaveEdge { sides, depth, period } => {
                 edge_effect(&mut f, *sides, EdgeKind::Wave, *depth, *period, 0)?;
+            }
+            Effect::SmartFill { mode } => {
+                let r = region.unwrap_or_else(|| f.rect());
+                smart_fill(&mut f, r, *mode)?;
+            }
+            Effect::TextWatermark(w) => {
+                if !w.text.trim().is_empty() {
+                    let mark = res.text_image(w)?;
+                    place_watermark(&mut f, &mark, &w.placement)?;
+                }
+            }
+            Effect::ImageWatermark(w) => {
+                let mark = res.load_image(&w.path)?;
+                place_watermark(&mut f, &mark, &w.placement)?;
             }
         }
         Ok(Placed { frame: f, origin })
@@ -223,6 +271,8 @@ mod tests {
             Effect::RoundedCorners { radius: 9.0 },
             Effect::TornEdge { sides: EdgeSides::ALL, depth: 5.0, period: 8.0, seed: 7 },
             Effect::WaveEdge { sides: EdgeSides::ALL, depth: 5.0, period: 8.0 },
+            Effect::SmartFill { mode: SmartFill::Median },
+            Effect::SmartFill { mode: SmartFill::Stretch },
         ];
         let src = noise(30, 20, true, 1);
         for e in all {

@@ -15,7 +15,7 @@ use crate::{
     object::{
         ArrowHeads, ArrowShape, BalloonShape, BoxShape, BuiltinSticker, CursorShape, EffectBox,
         FreehandShape, GridShape, HeadStyle, HighlightShape, ImageShape, LineShape, MagnifyShape,
-        ObjectKind, SpotlightShape, StepShape, StickerShape, StickerSource, TextContent, TextShape,
+        ObjectKind, SmartEraseShape, SpotlightShape, StepShape, StickerShape, StickerSource, TextContent, TextShape,
     },
     style::{BlendMode, Fill, Shadow, Style},
 };
@@ -66,6 +66,8 @@ pub enum Tool {
     Grid,
     /// Object eraser.
     Eraser,
+    /// Smart eraser: covers a region with colour sampled around it (redaction that blends).
+    SmartEraser,
     /// Rectangular crop.
     Crop,
     /// Elliptical crop (bakes annotations into the image).
@@ -78,7 +80,7 @@ pub enum Tool {
 
 impl Tool {
     /// Every tool, in toolbar order.
-    pub const ALL: [Tool; 25] = [
+    pub const ALL: [Tool; 26] = [
         Tool::Select,
         Tool::Rectangle,
         Tool::Ellipse,
@@ -100,6 +102,7 @@ impl Tool {
         Tool::Cursor,
         Tool::Grid,
         Tool::Eraser,
+        Tool::SmartEraser,
         Tool::Crop,
         Tool::CropEllipse,
         Tool::CropFreeform,
@@ -133,6 +136,7 @@ impl Tool {
             ObjectKind::Sticker(_) => Tool::Sticker,
             ObjectKind::Cursor(_) => Tool::Cursor,
             ObjectKind::Grid(_) => Tool::Grid,
+            ObjectKind::SmartErase(_) => Tool::SmartEraser,
             ObjectKind::Unknown(_) => return None,
         })
     }
@@ -238,6 +242,10 @@ impl Tool {
             Tool::Grid => none(
                 Style { stroke: Color::rgba(0, 0, 0, 180), stroke_width: 1.0, ..red },
                 ObjectKind::Grid(GridShape::default()),
+            ),
+            Tool::SmartEraser => none(
+                Style { stroke_width: 0.0, ..red },
+                ObjectKind::SmartErase(SmartEraseShape::default()),
             ),
             _ => None,
         }

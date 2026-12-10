@@ -49,6 +49,13 @@ pub enum Command {
     Rotate,
     Flip,
     Effect(effects::Effect),
+    /// Runs a saved effect chain (watermarks, borders...) on the base image; one undo step.
+    Preset(effects::EffectPreset),
+    /// Grows the canvas when annotations are drawn past the image edge. Off by default:
+    /// region-capture overlays crop in canvas coordinates and must never grow.
+    AutoExpand(bool),
+    /// Pads every side by this many pixels in the colour of the image edge.
+    SmartPadding(u32),
     InsertImage(PathBuf),
     Project(PathBuf),
     /// Ordered durable editable snapshot, acknowledged even when writing fails.
@@ -843,6 +850,9 @@ fn apply_with_clipboard(
         Command::Rotate => session.orient(a::object::Orient::Rotate90)?,
         Command::Flip => session.orient(a::object::Orient::FlipH)?,
         Command::Effect(effect) => session.apply_effect(&effect, None)?,
+        Command::Preset(preset) => session.apply_preset(&preset)?,
+        Command::AutoExpand(on) => session.set_auto_expand(on.then(a::AutoExpand::default)),
+        Command::SmartPadding(px) => session.smart_padding(a::Padding::uniform(px.min(4096)))?,
         Command::InsertImage(path) => {
             let frame = Frame::decode(&std::fs::read(path)?)?;
             session.insert_image(frame, None);
@@ -1557,6 +1567,11 @@ mod tests {
             Command::Undo,
             Command::Redo,
             Command::Effect(effects::Effect::Grayscale),
+            Command::SmartPadding(12),
+            Command::Preset(effects::EffectPreset::new(
+                "frame",
+                vec![effects::Effect::Border { width: 4, color: [0, 0, 0, 255] }],
+            )),
             Command::Rotate,
         ] {
             apply(&mut session, &mut view, command, &tx).unwrap();
@@ -1574,6 +1589,7 @@ mod tests {
             a::Tool::Pixelate,
             a::Tool::Magnify,
             a::Tool::Spotlight,
+            a::Tool::SmartEraser,
         ] {
             session.set_tool(tool);
             session.pointer_down(a::PointF::new(490., 100.), a::Modifiers::NONE, None);

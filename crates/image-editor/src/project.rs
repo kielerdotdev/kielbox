@@ -31,7 +31,7 @@ use crate::{
 /// The format version this build writes and fully understands.
 pub const FORMAT_VERSION: u32 = 1;
 /// The additive revision within [`FORMAT_VERSION`].
-pub const FORMAT_MINOR: u32 = 0;
+pub const FORMAT_MINOR: u32 = 1;
 /// Magic value of the `format` field.
 pub const FORMAT_NAME: &str = "ssxe";
 

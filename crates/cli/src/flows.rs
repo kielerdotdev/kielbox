@@ -71,6 +71,7 @@ pub fn adhoc_workflow(
         after_capture,
         destination: DestinationOverride::default(),
         after_upload,
+        effect_preset: None,
     };
     if let Some(name) = to {
         route_everything_to(&mut wf.destination, name);

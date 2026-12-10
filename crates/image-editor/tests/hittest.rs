@@ -65,6 +65,7 @@ fn every_kind_is_hittable_where_it_is_drawn() {
                 a: PointF::new(10.0, 30.0),
                 b: PointF::new(90.0, 30.0),
                 heads: ArrowHeads::default(),
+                control: None,
             }),
         );
         add(

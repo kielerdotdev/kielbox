@@ -196,6 +196,8 @@ impl EditorSession {
                 let item = (i, self.doc.objects()[i].clone());
                 self.exec(Command::Remove { items: vec![item] }, None);
             }
+        } else {
+            self.auto_expand_objects(&[te.id]);
         }
         self.history.seal();
         self.events.push(SessionEvent::OverlayChanged);

@@ -10226,6 +10226,8 @@ dependencies = [
  "directories",
  "fs4 0.13.1",
  "image",
+ "image-editor",
+ "image-effects",
  "image-types",
  "proptest",
  "qrcode",

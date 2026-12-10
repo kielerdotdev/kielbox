@@ -35,6 +35,8 @@ pub enum StepKind {
     Upload,
     /// `delete_local_file`.
     DeleteLocalFile,
+    /// `apply_effects`.
+    ApplyEffects,
     /// `copy_url`.
     CopyUrl,
     /// `copy_short_url`.
@@ -83,6 +85,7 @@ impl StepKind {
             Self::Ocr => "ocr",
             Self::Upload => "upload",
             Self::DeleteLocalFile => "delete_local_file",
+            Self::ApplyEffects => "apply_effects",
             Self::CopyUrl => "copy_url",
             Self::CopyShortUrl => "copy_short_url",
             Self::OpenUrl => "open_url",
@@ -102,7 +105,8 @@ impl StepKind {
             | Self::ReadClipboard
             | Self::LoadFile
             | Self::Zip
-            | Self::OpenEditor => Importance::Critical,
+            | Self::OpenEditor
+            | Self::ApplyEffects => Importance::Critical,
             Self::SaveToFile
             | Self::SaveAsDialog
             | Self::Upload

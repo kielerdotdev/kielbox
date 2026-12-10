@@ -794,6 +794,10 @@ pub mod icons {
         DISPLAY,
         "<rect x=\"3\" y=\"4\" width=\"18\" height=\"12\" rx=\"2\"/><path d=\"M8.5 20h7M12 16v4\"/>"
     );
+    line_icon!(
+        ERASER,
+        "<path d=\"m7.5 20-4-4L14 5.5l6 6L11.5 20z\"/><path d=\"m9 10.5 6 6\"/><path d=\"M11.5 20H21\"/>"
+    );
     line_icon!(CHEVRON_DOWN, "<path d=\"m6 9 6 6 6-6\"/>");
     line_icon!(CHEVRON_UP, "<path d=\"m6 15 6-6 6 6\"/>");
     line_icon!(

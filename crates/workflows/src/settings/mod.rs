@@ -103,6 +103,9 @@ pub struct Settings {
     pub workflows: Vec<Workflow>,
     /// Global hotkeys not tied to a workflow.
     pub hotkeys: Hotkeys,
+    /// Saved effect chains (watermarks, borders, ...) for the editor and `apply_effects`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub effect_presets: Vec<image_effects::EffectPreset>,
 }
 
 impl Default for Settings {
@@ -117,6 +120,7 @@ impl Default for Settings {
             post_file: PostFileSettings::default(),
             workflows: builtin_workflows(),
             hotkeys: Hotkeys::default(),
+            effect_presets: Vec::new(),
         }
     }
 }

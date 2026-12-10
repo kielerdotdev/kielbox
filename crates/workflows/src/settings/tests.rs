@@ -41,8 +41,9 @@ fn custom() -> Settings {
         name: "Custom".into(),
         trigger: Trigger { hotkey: Some("Ctrl+Alt+F9".into()), cli_name: Some("custom".into()) },
         input: InputKind::CaptureMonitor,
-        after_capture: vec![AfterCapture::OpenEditor, AfterCapture::Upload],
+        after_capture: vec![AfterCapture::ApplyEffects, AfterCapture::OpenEditor, AfterCapture::Upload],
         destination: DestinationOverride { image: Some("imgur".into()), ..Default::default() },
+        effect_preset: Some("Share".into()),
         after_upload: vec![
             AfterUpload::ShortenUrl,
             AfterUpload::CopyUrl,
@@ -53,6 +54,25 @@ fn custom() -> Settings {
             AfterUpload::RunCommand { program: "true".into(), args: vec![] },
         ],
     });
+    s.effect_presets = vec![image_effects::EffectPreset::new(
+        "Share",
+        vec![
+            image_effects::Effect::Border { width: 4, color: [10, 20, 30, 255] },
+            image_effects::Effect::Grayscale,
+            image_effects::Effect::TextWatermark(image_effects::TextWatermark {
+                text: "© Kielbox".into(),
+                background: Some([0, 0, 0, 128]),
+                ..Default::default()
+            }),
+            image_effects::Effect::ImageWatermark(image_effects::ImageWatermark {
+                path: "/data/logo.png".into(),
+                placement: image_effects::WatermarkPlacement {
+                    anchor: image_effects::Anchor::TopLeft,
+                    ..Default::default()
+                },
+            }),
+        ],
+    )];
     s
 }
 
