@@ -54,6 +54,17 @@ Known violations, excluded in the script and still reported on every run:
 | --- | --- | --- | --- |
 | `windows-capture`, `recording-tools` | `reqwest`, `hyper`, `tokio` | `telemetry` → `opentelemetry-otlp` (worker span propagation) | Move the OTLP exporter out of `telemetry` into a crate only the app links |
 
+## Desktop-session detection
+
+`crates/session` detects the session once (`SessionProfile`) and plans an ordered
+backend list per feature (`session::plan`). `platform` (capture) and `hotkeys` both use
+it; do not parse `XDG_*`, `WAYLAND_DISPLAY` or compositor variables anywhere else. To
+plan a new feature, add a `Feature` variant, its backend enum, a `Plan` field and a
+planner, then record the expected order in every fixture under
+`crates/session/tests/profiles/`. Overrides are `KIELBOX_BACKEND_<FEATURE>`. Export,
+redaction and adding a fixture are described in
+[setup diagnostics](SETUP_DIAGNOSTICS.md#desktop-session-profile).
+
 ## Source layout
 
 - `crates/desktop/src/main.rs` registers the Rune application and scene fixtures.

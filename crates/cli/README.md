@@ -55,7 +55,8 @@ encoders.
 | `SSX_OVERLAY` | path of the `screenshot-overlay` helper, or `none` |
 | `SSX_NO_DAEMON=1` | never hand work to a running daemon |
 | `SSX_CONFIG_DIR` | relocate settings and data |
-| `SSX_BACKEND` | force the capture backend |
+| `KIELBOX_BACKEND_CAPTURE` | force the capture backend (`SSX_BACKEND` is the deprecated alias) |
+| `KIELBOX_BACKEND_HOTKEYS` | force the hotkey strategy order |
 
 Standalone `ssx record` needs the `record` feature (default) and FFmpeg for MP4; GIF needs
 nothing. Pin-to-screen and OCR are still stubs in `toolkit-services`. `edit` / `--edit` need the
