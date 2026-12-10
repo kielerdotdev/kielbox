@@ -6,8 +6,8 @@ use screenshot::{CaptureError, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_HOME,
-    VK_NEXT,
+    GetAsyncKeyState, KEYEVENTF_KEYUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_CONTROL,
+    VK_ESCAPE, VK_HOME, VK_NEXT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GetAncestor, GetCursorPos, SB_LINEDOWN, SB_TOP, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
@@ -120,6 +120,33 @@ impl Drop for ScrollInput {
             // SAFETY: plain Win32 call.
             let _ = unsafe { SetCursorPos(p.x, p.y) };
         }
+    }
+}
+
+/// Notices Escape pressed anywhere (the scrolled application has the focus, not Kielbox),
+/// so a running scrolling capture can be cancelled from the keyboard.
+#[derive(Debug)]
+pub struct EscapeWatch(());
+
+impl EscapeWatch {
+    /// Starts watching; a press before this call is ignored.
+    pub fn new() -> Self {
+        // SAFETY: plain Win32 call; the first read clears the "pressed since" bit.
+        let _ = unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) };
+        Self(())
+    }
+
+    /// Escape is down, or was pressed since the previous call.
+    pub fn pressed(&self) -> bool {
+        // SAFETY: plain Win32 call.
+        let state = unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) }.cast_unsigned();
+        state & 0x8001 != 0
+    }
+}
+
+impl Default for EscapeWatch {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

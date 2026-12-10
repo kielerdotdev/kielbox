@@ -90,6 +90,9 @@ pub enum JobResult {
     /// The quick screencast target picker closed (`None`: cancelled).
     #[cfg(windows)]
     ScreencastTarget(Result<Option<crate::rune_capture::QuickTarget>, String>),
+    /// A scrolling capture finished, was cancelled or failed.
+    #[cfg(windows)]
+    ScrollingFinished(Result<crate::rune_scrolling::Outcome, String>),
     /// Work that reports elsewhere (the screenshot overlay).
     Quiet,
 }
@@ -232,6 +235,8 @@ pub struct State {
     region_save_dialog: bool,
     #[cfg(windows)]
     pub(crate) screenshot_pending: bool,
+    #[cfg(windows)]
+    pub(crate) scrolling: crate::rune_scrolling::Scrolling,
     pub handle: Option<AppHandle<State>>,
     pub wake: rune::Waker,
     pub headless: bool,
@@ -323,6 +328,8 @@ impl State {
             region_save_dialog: false,
             #[cfg(windows)]
             screenshot_pending: false,
+            #[cfg(windows)]
+            scrolling: Default::default(),
             handle: None,
             wake: std::sync::Arc::new(|| {}),
             headless,
@@ -936,6 +943,10 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
                     Err(error) => s.notify(NoticeKind::Error, error),
                 }
             }
+            #[cfg(windows)]
+            Ok(JobResult::ScrollingFinished(outcome)) => {
+                crate::rune_scrolling::finished(s, outcome);
+            }
             Ok(JobResult::Quiet) => {}
             Err(e) => s.notify(NoticeKind::Error, e),
         }
@@ -951,6 +962,11 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         s.region_delivery_error = Some(
             "Screenshot delivery stopped unexpectedly. Your selection is still available.".into(),
         );
+        changed = true;
+    }
+    #[cfg(windows)]
+    if s.jobs.is_empty() && crate::rune_scrolling::job_lost(s) {
+        s.notify(NoticeKind::Error, "Scrolling capture stopped unexpectedly.");
         changed = true;
     }
     #[cfg(windows)]

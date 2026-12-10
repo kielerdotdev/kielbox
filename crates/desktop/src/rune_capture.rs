@@ -1382,6 +1382,8 @@ pub fn view(s: &AppState) -> rune::El {
         .child(theme::hr())
         .child(screenshots)
         .child(theme::hr())
+        .child(crate::rune_scrolling::section(s))
+        .child(theme::hr())
         .child(quick);
     ui::scroll(
         row()

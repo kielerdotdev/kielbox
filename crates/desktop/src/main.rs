@@ -29,6 +29,8 @@ static PENDING_UPDATE: std::sync::Mutex<Option<(updates::PreparedUpdate, std::pa
     std::sync::Mutex::new(None);
 mod rune_palette;
 mod rune_screen_tools;
+#[cfg(windows)]
+mod rune_scrolling;
 mod rune_shot;
 mod rune_theme;
 mod rune_thumbs;

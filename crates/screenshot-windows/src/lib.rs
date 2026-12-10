@@ -74,4 +74,4 @@ pub use backend::WindowsCapture;
 #[cfg(windows)]
 pub use display::ensure_per_monitor_dpi_aware;
 #[cfg(windows)]
-pub use scroll_input::ScrollInput;
+pub use scroll_input::{EscapeWatch, ScrollInput};
