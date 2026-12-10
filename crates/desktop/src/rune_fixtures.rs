@@ -1,12 +1,12 @@
 //! Scripted fixtures over real media, for headless renders and input replays on any
 //! platform: `--scene library-fixture`, `--scene editor-fixture`, and `--shot-fixture` for the
 //! screenshot overlay. Media come from `KIELBOX_FIXTURES` (a folder of captures). They never
-//! read preferences, scan the capture folder, or touch the screen. The two Cloud scenes
-//! (`cloud-settings-fixture`, `cloud-fixture`) are synthetic and need no media.
+//! read preferences, scan the capture folder, or touch the screen. The two upload scenes
+//! (`uploads-settings-fixture`, `uploads-fixture`) are synthetic and need no media.
 use crate::{
-    cloud::{self, Known},
-    rune_cloud::{Activity, Test},
     rune_ui::{Page, State},
+    rune_uploads::{Activity, Check},
+    uploads::{self, Known},
 };
 use std::{
     path::PathBuf,
@@ -74,24 +74,33 @@ pub fn editor(s: &mut State) {
     }
 }
 
-const CLOUD_URL: &str = "https://cloud.example.com";
+/// A saved Immich destination; the key is a placeholder, fixtures never reach a keyring.
+fn immich(s: &mut State) {
+    s.preferences.uploads.destinations = vec![uploads::immich_destination(
+        uploads::DEFAULT_ID,
+        "https://photos.example.com",
+        &upload::immich::Credential::Key("fixture".into()),
+    )];
+}
 
-/// Settings, Cloud tab: address set, service token saved, connection tested.
-pub fn cloud_settings(s: &mut State) {
-    s.preferences.cloud_url = CLOUD_URL.into();
-    s.preferences.cloud_auto_upload = true;
-    s.cloud.url = rune::TextEdit::new(CLOUD_URL);
-    s.cloud.saved_in = Some("Windows Credential Manager".into());
-    s.cloud.test = Test::Connected("kielbox-desktop".into());
+/// Settings, Uploads tab: share link saved, connection checked, screenshots auto-uploaded.
+pub fn uploads_settings(s: &mut State) {
+    immich(s);
+    s.preferences.uploads.auto_upload_screenshots = true;
+    s.uploads.saved_in = Some("Windows Credential Manager".into());
+    s.uploads.album = Some("Screenshots".into());
+    s.uploads.check = Check::Connected(
+        "Immich v3.4.2: uploads go to album \"Screenshots\" (ALBUM link, no expiry).".into(),
+    );
     s.go(Page::Settings);
     s.settings_tab = 5;
 }
 
-/// The Library with a card in each cloud state: not uploaded, queued, uploading, uploaded,
-/// failed, and creating a share link. Synthetic captures, so it renders without media.
-pub fn cloud_cards(s: &mut State) {
+/// The Library with a card in each upload state: not uploaded, queued, uploading, uploaded,
+/// failed, and a format Immich refuses. Synthetic captures, so it renders without media.
+pub fn uploads_cards(s: &mut State) {
     s.go(Page::Library);
-    s.preferences.cloud_url = CLOUD_URL.into();
+    immich(s);
     let now = SystemTime::now();
     let names = [
         "Screenshot not uploaded.png",
@@ -99,7 +108,7 @@ pub fn cloud_cards(s: &mut State) {
         "Recording uploading.mkv",
         "Screenshot uploaded.png",
         "Replay upload failed.mkv",
-        "Recording sharing.mkv",
+        "Screenshot project.ssxe",
     ];
     for (i, name) in names.iter().enumerate() {
         let path = PathBuf::from(name);
@@ -108,24 +117,23 @@ pub fn cloud_cards(s: &mut State) {
         s.files.push(path);
     }
     let path = |i: usize| PathBuf::from(names[i]);
-    s.cloud.activity.insert(path(1), Activity::Queued);
-    s.cloud.activity.insert(
+    s.uploads.activity.insert(path(1), Activity::Queued);
+    s.uploads.activity.insert(
         path(2),
         Activity::Uploading {
             sent: 420,
             total: 1000,
         },
     );
-    s.cloud.known.insert(
+    s.uploads.known.insert(
         path(3),
         Known {
-            item_id: "01FIXTURE".into(),
+            asset_id: "fixture-asset".into(),
             size: 1000,
-            modified_ms: cloud::unix_ms(s.file_times[&path(3)]),
+            modified_ms: uploads::unix_ms(s.file_times[&path(3)]),
         },
     );
-    s.cloud
+    s.uploads
         .activity
-        .insert(path(4), Activity::Failed("Cloud: network error".into()));
-    s.cloud.activity.insert(path(5), Activity::Sharing);
+        .insert(path(4), Activity::Failed("Upload: network error.".into()));
 }

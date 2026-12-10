@@ -108,15 +108,44 @@ pub struct Preferences {
     pub close_to_tray: bool,
     #[serde(deserialize_with = "deserialize_hotkeys")]
     pub hotkeys: [String; 7],
-    /// Address of Kielbox Cloud; empty = off. The service token is never stored here: it lives
-    /// in the OS credential store.
-    pub cloud_url: String,
     /// Optional OTLP/HTTP collector; empty disables export. Applied on restart.
     pub otel_url: String,
-    /// Upload new captures automatically. Existing files are never uploaded in bulk.
-    pub cloud_auto_upload: bool,
-    /// Days a new share link stays valid; 0 = never expires.
-    pub cloud_share_days: u32,
+    /// Upload destinations and when to use them. Secrets are never stored here: settings hold
+    /// `keyring:<name>` references into the OS credential store.
+    pub uploads: Uploads,
+    /// The Kielbox Cloud address of a preview build, read only so startup can remove what
+    /// Cloud left behind (see `uploads::remove_legacy_cloud`). Never written back.
+    #[serde(rename = "cloud_url", skip_serializing)]
+    pub legacy_cloud_url: String,
+}
+
+/// One upload destination: `kind` and `settings` are the `type` and the keys of a CLI
+/// `[uploaders.<id>]` table.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Destination {
+    pub id: String,
+    pub kind: String,
+    pub settings: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Uploads {
+    /// The first one is used; the settings page offers a single Immich destination for now.
+    pub destinations: Vec<Destination>,
+    /// Upload new screenshots automatically. Existing files are never uploaded in bulk.
+    pub auto_upload_screenshots: bool,
+    /// Upload new recordings and saved replays automatically.
+    pub auto_upload_recordings: bool,
+    /// Put the link on the clipboard after an upload.
+    pub copy_link_after_upload: bool,
+}
+impl Uploads {
+    /// The destination uploads go to.
+    pub fn active(&self) -> Option<&Destination> {
+        self.destinations.first()
+    }
 }
 pub fn default_hotkeys() -> [String; 7] {
     [
@@ -167,10 +196,9 @@ impl Default for Preferences {
             list_view: false,
             close_to_tray: true,
             hotkeys: default_hotkeys(),
-            cloud_url: String::new(),
             otel_url: String::new(),
-            cloud_auto_upload: false,
-            cloud_share_days: 7,
+            uploads: Uploads::default(),
+            legacy_cloud_url: String::new(),
         }
     }
 }
@@ -389,30 +417,58 @@ where
 #[cfg(test)]
 mod tests {
     #[test]
-    fn cloud_settings_default_off_when_an_old_file_lacks_them() {
+    fn upload_settings_default_off_when_an_old_file_lacks_them() {
         let p: Preferences = serde_json::from_str(r#"{"height":1080,"fps":30}"#).unwrap();
         assert_eq!(p.height, 1080);
-        assert!(p.cloud_url.is_empty());
         assert!(p.otel_url.is_empty());
-        assert!(!p.cloud_auto_upload);
-        assert_eq!(p.cloud_share_days, 7);
+        assert_eq!(p.uploads, Uploads::default());
+        assert!(p.uploads.active().is_none());
+        assert!(p.legacy_cloud_url.is_empty());
     }
 
     #[test]
-    fn cloud_settings_round_trip_without_any_secret() {
+    fn a_preview_cloud_file_loads_and_saving_drops_the_cloud_settings() {
+        let p: Preferences = serde_json::from_str(
+            r#"{"cloud_url":"https://cloud.example.com","cloud_auto_upload":true,"cloud_share_days":0,"fps":30}"#,
+        )
+        .unwrap();
+        assert_eq!(p.fps, 30);
+        assert_eq!(p.legacy_cloud_url, "https://cloud.example.com");
+        assert!(!p.uploads.auto_upload_screenshots);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.json");
+        p.save_to(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("cloud"), "{text}");
+    }
+
+    #[test]
+    fn upload_settings_round_trip_without_any_secret() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("preferences.json");
         let mut p = Preferences::default();
-        p.cloud_url = "https://cloud.example.com".into();
         p.otel_url = "http://localhost:4318".into();
-        p.cloud_auto_upload = true;
-        p.cloud_share_days = 0;
+        p.uploads = Uploads {
+            destinations: vec![Destination {
+                id: "immich".into(),
+                kind: "immich".into(),
+                settings: [
+                    ("server".to_owned(), "https://photos.example.com".to_owned()),
+                    ("share_key".to_owned(), "keyring:kielbox-uploader-immich-share-key".to_owned()),
+                ]
+                .into(),
+            }],
+            auto_upload_screenshots: true,
+            auto_upload_recordings: false,
+            copy_link_after_upload: true,
+        };
         p.save_to(&path).unwrap();
         let loaded: Preferences = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(loaded.cloud_url, "https://cloud.example.com");
         assert_eq!(loaded.otel_url, "http://localhost:4318");
-        assert!(loaded.cloud_auto_upload);
-        assert_eq!(loaded.cloud_share_days, 0);
+        assert_eq!(loaded.uploads, p.uploads);
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(json["uploads"]["destinations"][0]["settings"]["server"], "https://photos.example.com");
+        assert_eq!(json["uploads"]["auto_upload_recordings"], false);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.to_lowercase().contains("secret"));
     }

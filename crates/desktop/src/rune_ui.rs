@@ -78,11 +78,11 @@ pub enum JobResult {
     Restored(Vec<(PathBuf, PathBuf)>, String),
     EditBackup(PathBuf, u64, u64),
     /// A screenshot saved straight to the library.
-    Saved(PathBuf, Option<crate::rune_cloud::CaptureConsent>),
+    Saved(PathBuf, Option<crate::rune_uploads::CaptureConsent>),
     #[cfg(windows)]
     WindowTargets(u64, Result<Vec<toolkit::types::WindowInfo>, String>),
     #[cfg(windows)]
-    RegionDelivered(Option<(PathBuf, Option<crate::rune_cloud::CaptureConsent>, bool)>),
+    RegionDelivered(Option<(PathBuf, Option<crate::rune_uploads::CaptureConsent>, bool)>),
     #[cfg(windows)]
     RegionDeliveryFailed(String),
     #[cfg(windows)]
@@ -92,11 +92,11 @@ pub enum JobResult {
 }
 #[cfg(windows)]
 pub(crate) enum ScreenshotResult {
-    Saved(PathBuf, Option<crate::rune_cloud::CaptureConsent>),
+    Saved(PathBuf, Option<crate::rune_uploads::CaptureConsent>),
     Region(
         toolkit::types::Frame,
         PathBuf,
-        Option<crate::rune_cloud::CaptureConsent>,
+        Option<crate::rune_uploads::CaptureConsent>,
     ),
     Cancelled,
     OverlayOpened,
@@ -203,7 +203,7 @@ pub struct State {
     notice_seen: String,
     notice_since: Option<std::time::Instant>,
     pub thumbs: crate::rune_thumbs::Thumbs,
-    pub cloud: crate::rune_cloud::State,
+    pub uploads: crate::rune_uploads::State,
     #[cfg(windows)]
     pub shot: Option<rune::OverlayHandle<crate::rune_shot::Shot>>,
     #[cfg(windows)]
@@ -216,7 +216,7 @@ pub struct State {
     pub(crate) selected_region: Option<(
         std::sync::Arc<toolkit::types::Frame>,
         PathBuf,
-        Option<crate::rune_cloud::CaptureConsent>,
+        Option<crate::rune_uploads::CaptureConsent>,
     )>,
     #[cfg(windows)]
     pub(crate) region_delivery_pending: bool,
@@ -258,7 +258,7 @@ impl State {
             recordings::set_root(preferences.folder.clone());
         }
         let shortcut_drafts = preferences.hotkeys.clone();
-        let cloud = crate::rune_cloud::State::new(&preferences, !headless);
+        let uploads = crate::rune_uploads::State::new(!headless);
         Self {
             page: Page::Library,
             section: Page::Library,
@@ -297,7 +297,7 @@ impl State {
             notice_seen: String::new(),
             notice_since: None,
             thumbs: Default::default(),
-            cloud,
+            uploads,
             #[cfg(windows)]
             shot: None,
             #[cfg(windows)]
@@ -368,19 +368,19 @@ impl State {
     pub(crate) fn finalized_capture(
         &mut self,
         path: PathBuf,
-        consent: Option<crate::rune_cloud::CaptureConsent>,
+        consent: Option<crate::rune_uploads::CaptureConsent>,
     ) {
         self.refresh();
         if let Some(consent) = consent
             && crate::preferences::lookup_key(&path)
                 .starts_with(crate::preferences::lookup_key(&self.preferences.folder))
         {
-            crate::rune_cloud::finalized(self, path, consent);
+            crate::rune_uploads::finalized(self, path, consent);
         }
     }
     #[cfg(windows)]
     pub(crate) fn toggle_capture(&mut self, mode: NativeMode) {
-        let consent = crate::rune_cloud::capture_consent(self);
+        let consent = crate::rune_uploads::capture_consent(self);
         self.capture.toggle(
             mode,
             &self.preferences,
@@ -391,13 +391,13 @@ impl State {
     }
     #[cfg(windows)]
     pub(crate) fn save_replay(&mut self) {
-        let consent = crate::rune_cloud::capture_consent(self);
+        let consent = crate::rune_uploads::capture_consent(self);
         self.capture
             .save_replay(&self.preferences, &mut self.notice, consent);
     }
     #[cfg(windows)]
     pub(crate) fn toggle_screencast(&mut self) {
-        let consent = crate::rune_cloud::capture_consent(self);
+        let consent = crate::rune_uploads::capture_consent(self);
         self.capture
             .quick(&self.preferences, &mut self.notice, consent);
     }
@@ -538,9 +538,9 @@ impl State {
             );
             return false;
         }
-        // An upload in flight never blocks quitting: stop it and let it discard the
-        // half-finished item, within the worker's grace period.
-        self.cloud.shutdown();
+        // An upload in flight never blocks quitting: cancel it and let the request wind
+        // down within the worker's grace period.
+        self.uploads.shutdown();
         true
     }
     pub fn shutdown_blocked(&self) -> bool {
@@ -746,10 +746,11 @@ pub fn setup(s: &mut State, wake: rune::Waker) {
         s.notice = "Welcome to Kielbox. Choose Use existing data to open an earlier workspace on your next launch, or keep the current data folder and start capturing.".into();
     }
     s.refresh();
-    s.cloud.start(s.wake.clone(), &s.preferences);
+    s.uploads.start(s.wake.clone(), &s.preferences);
     if let Some(notice) = crate::preferences::take_startup_notice() {
         s.notice = notice;
     }
+    crate::rune_uploads::remove_legacy_cloud(s);
     #[cfg(windows)]
     {
         let mut updates = crate::updates::Updates::new(std::time::Instant::now());
@@ -932,7 +933,7 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         s.window_picker = Some(Err("Could not list windows. Refresh to try again.".into()));
         changed = true;
     }
-    changed |= crate::rune_cloud::poll(s, tx);
+    changed |= crate::rune_uploads::poll(s, tx);
     changed |= s.editor.poll();
     if let Some((path, consent)) = s.editor.take_exported() {
         s.finalized_capture(path, consent);
@@ -1947,7 +1948,7 @@ fn clip_card(s: &State, i: usize, path: &std::path::Path, title: String, stamp: 
                 .color(theme::c(theme::T2))
                 .single_line(),
         );
-    if let Some(button) = crate::rune_cloud::card_button(s, i, path) {
+    if let Some(button) = crate::rune_uploads::card_button(s, i, path) {
         meta = meta.child(button);
     }
     if s.rename_path.as_deref() == Some(path) {
@@ -2094,7 +2095,7 @@ fn capture(s: &State) -> El {
     }
 }
 
-const SETTINGS_TABS: [&str; 7] = ["Capture", "Audio", "Shortcuts", "Storage", "App", "Cloud", "Diagnostics"];
+const SETTINGS_TABS: [&str; 7] = ["Capture", "Audio", "Shortcuts", "Storage", "App", "Uploads", "Diagnostics"];
 const SHORTCUTS: [&str; 7] = [
     "Turn replay on or off",
     "Save replay",
@@ -2145,7 +2146,7 @@ fn settings(s: &State) -> El {
         2 => settings_shortcuts(s),
         3 => settings_storage(s),
         4 => settings_app(s),
-        5 => crate::rune_cloud::settings(s),
+        5 => crate::rune_uploads::settings(s),
         6 => settings_diagnostics(s),
         _ => settings_capture(s),
     };

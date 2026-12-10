@@ -22,7 +22,7 @@ pub struct Annotation {
     active: a::Tool,
     save_path: Option<PathBuf>,
     export_dialog_open: bool,
-    export_consent: Option<crate::rune_cloud::CaptureConsent>,
+    export_consent: Option<crate::rune_uploads::CaptureConsent>,
     pub message: String,
     pub text: TextEdit,
     serial: u64,
@@ -433,7 +433,7 @@ impl Annotation {
     }
     pub fn take_save(
         &mut self,
-    ) -> Option<(PathBuf, Frame, Option<crate::rune_cloud::CaptureConsent>)> {
+    ) -> Option<(PathBuf, Frame, Option<crate::rune_uploads::CaptureConsent>)> {
         let frame = self.accepted.take()?;
         Some((self.save_path.take()?, frame, self.export_consent.take()))
     }
@@ -585,7 +585,7 @@ pub fn view(s: &AppState) -> El {
                 .primary()
                 .disabled(a.export_dialog_open || a.save_path.is_some())
                 .on(|s, tx| {
-                    let consent = crate::rune_cloud::capture_consent(s);
+                    let consent = crate::rune_uploads::capture_consent(s);
                     let Some(a) = &mut s.editor.annotation else {
                         return;
                     };

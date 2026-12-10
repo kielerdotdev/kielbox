@@ -1722,7 +1722,7 @@ pub(crate) fn screenshot_with_window(
     }
     let folder = s.preferences.folder.clone();
     let overlay = s.shot.clone();
-    let consent = crate::rune_cloud::capture_consent(s);
+    let consent = crate::rune_uploads::capture_consent(s);
     s.screenshot_pending = s.try_job(move || {
         let result = (|| {
             let capturer = toolkit::services::ScreenCapturer::detect(
