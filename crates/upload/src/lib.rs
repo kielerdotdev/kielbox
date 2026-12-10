@@ -9,10 +9,13 @@
 //!   [`local`]: built-in destinations.
 //! * `oauth` (feature): loopback + PKCE OAuth2 helper.
 //!
-//! SFTP/FTP are intentionally absent (see the README); implement [`Uploader`] to add them.
+//! * `sftp` (feature): SFTP over pure-Rust SSH with host-key pinning; `ftp` (feature): FTP and
+//!   FTPS (explicit or implicit TLS). Both share [`remote`] (paths, URL templates).
 #![forbid(unsafe_code)]
 
 pub mod body;
+#[cfg(feature = "ftp")]
+pub mod ftp;
 pub mod context;
 pub mod error;
 pub mod http;
@@ -25,10 +28,13 @@ pub mod nameparser;
 pub mod oauth;
 pub mod progress;
 pub mod proxy;
+pub mod remote;
 pub mod retry;
 #[cfg(feature = "s3")]
 pub mod s3;
 pub mod secrets;
+#[cfg(feature = "sftp")]
+pub mod sftp;
 pub mod shorten;
 #[cfg(feature = "s3")]
 pub mod sigv4;
