@@ -22,6 +22,38 @@ and the Rune scene renders (the six pages plus the two Cloud fixture scenes) thr
 physical input, capture, accessibility or game compatibility. See
 [validation scope](STATUS.md#validation-limits) and [Windows builds](WINDOWS_BUILDS.md).
 
+Linux CI (`.github/workflows/linux.yml`) builds every crate with
+`cargo check --workspace --all-targets`, runs the tests of the crates that pass on
+Linux, enforces the dependency rules below, and runs `cargo fmt --check` and
+`cargo clippy -D warnings` only for the crates that are already clean. Add a crate
+to those lists once it passes. These tests also fail on `main` and are left out
+until fixed: the `hotkeys`, `shell` and `cli` golden tests still expect
+pre-rename names, and the `recording-tools` integration tests assert real-time
+throughput and A/V timing that shared runners cannot guarantee (its unit tests do
+run in CI). Native Windows CI tests `desktop`, `toolkit`, `platform`, `ipc`,
+`workflows`, `disk` and `clean`.
+
+## Dependency rules
+
+Capture-path crates must stay usable from a headless daemon, a CLI or another UI,
+and must not put a runtime or network stack between a capture and its frames.
+`scripts/ci/check-dependency-rules.py` enforces the rules in CI. It follows normal
+dependency edges, not dev or build edges, transitively and separately for Windows,
+Linux and macOS. Keep the script's lists in step with this table.
+
+| Crates | Must not depend on |
+| --- | --- |
+| `image-types`, `screenshot`, `screenshot-windows`, `screenshot-x11`, `screenshot-wayland`, `screenshot-portal`, `hdr`, `platform` | `rune` (UI framework); `tokio`, `async-std`, `smol`, `actix-rt` (async runtimes); `reqwest`, `hyper`, `ureq`, `isahc`, `surf`, `attohttpc`, `curl` (HTTP) |
+
+`async-io` and `futures-lite` are allowed: `zbus` needs a reactor for the portal
+backends, which drive it without a runtime.
+
+Known violations, excluded in the script and still reported on every run:
+
+| Crate | Reaches | Through | Fix |
+| --- | --- | --- | --- |
+| `windows-capture`, `recording-tools` | `reqwest`, `hyper`, `tokio` | `telemetry` → `opentelemetry-otlp` (worker span propagation) | Move the OTLP exporter out of `telemetry` into a crate only the app links |
+
 ## Source layout
 
 - `crates/desktop/src/main.rs` registers the Rune application and scene fixtures.

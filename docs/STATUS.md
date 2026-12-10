@@ -27,6 +27,30 @@ session; Copy is clipboard-only. Image close/replacement/quit waits for an edita
 recovery checkpoint. Video saves, utility workers and delivery workers remain
 owned through shutdown. Native lifecycle acceptance is still required.
 
+## Platform support
+
+"Backend only" means a library or the legacy `screenshot-app` daemon/CLI has an
+implementation with Linux tests (Xvfb, headless sway or fixtures), but the Kielbox
+desktop app does not use it. Nothing has been built or run on macOS.
+
+| Feature | Windows | macOS | Linux X11 | Linux Wayland |
+| --- | --- | --- | --- | --- |
+| Desktop app (Rune shell, library, settings) | Preview | Not started | Builds; capture, tray and shortcuts are Windows-only | Same as X11 |
+| Game/desktop recording, instant replay | NVIDIA AV1 (NVENC) | Not started | Backend only (MIT-SHM source) | Backend only (wlroots and portal/PipeWire sources) |
+| Screencast | WGC + FFmpeg | Not started | Backend only | Backend only |
+| Screenshots (screen, window, region) | Yes | Not started | Backend only | Backend only (wlr-screencopy; portal fallback) |
+| Region overlay | Rune overlay | Not started | Backend only (`screenshot-overlay`) | Backend only (`screenshot-overlay`, wlroots compositors) |
+| Global shortcuts | Yes | Not started | Backend only (X11 grabs; GNOME/KDE bindings) | Backend only (GlobalShortcuts portal; GNOME/KDE bindings) |
+| Tray | Yes | Not started | Backend only (StatusNotifierItem) | Backend only (StatusNotifierItem) |
+| Image annotation editor | Rune | Not started | Not wired | Not wired |
+| Video editor and export | Yes (FFmpeg) | Not started | Not wired; editor-core tests pass | Not wired |
+| Disk usage | Directory and NTFS scanner | Not started | Directory scanner; not wired in a UI | Same as X11 |
+| Developer cleanup CLI (`clean`) | Yes | Not started | Builds and tests | Same as X11 |
+| Kielbox Cloud upload | Yes, unvalidated on Windows | Not started | Client library only | Client library only |
+| File-manager integration | Backend only (Send To, sparse package) | Code only, never built | Backend only (Nautilus, Dolphin, Nemo, Thunar) | Same as X11 |
+| Installer and updates | Inno installer, preview channel | Not started | Not started | Not started |
+| Local log file and panic record | Yes (`logs/kielbox.log`) | Not started | Daemon only (`logs/panic.log`) | Same as X11 |
+
 ## Remaining parity work
 
 - Custom-name editing, sort controls, grid/list layout,
