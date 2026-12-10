@@ -28,7 +28,8 @@
 //! The crate compiles on Linux, Windows and macOS. Capture backends are chosen by
 //! `platform` at run time.
 
-#![forbid(unsafe_code)]
+// `deny`, not `forbid`: the DPAPI call in `sharex::dpapi` (Windows only) is the one exception.
+#![deny(unsafe_code)]
 
 pub mod capture;
 pub mod clipboard;
@@ -43,6 +44,7 @@ pub mod production;
 pub mod record;
 pub mod runtime;
 pub mod secrets;
+pub mod sharex;
 pub mod stubs;
 pub mod upload;
 pub mod zipper;

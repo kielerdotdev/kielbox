@@ -1,0 +1,56 @@
+﻿{
+  "DefaultTaskSettings": {
+    "Description": "",
+    "Job": "None",
+    "UseDefaultAfterCaptureJob": true,
+    "AfterCaptureJob": "CopyImageToClipboard, SaveImageToFile, UploadImageToHost",
+    "UseDefaultAfterUploadJob": true,
+    "AfterUploadJob": "CopyURLToClipboard",
+    "UseDefaultDestinations": true,
+    "ImageDestination": "FileUploader",
+    "ImageFileDestination": "AmazonS3",
+    "TextDestination": "CustomTextUploader",
+    "TextFileDestination": "Dropbox",
+    "FileDestination": "AmazonS3",
+    "URLShortenerDestination": "ISGD",
+    "URLSharingServiceDestination": "Twitter",
+    "OverrideFTP": false,
+    "FTPIndex": 0,
+    "OverrideCustomUploader": false,
+    "CustomUploaderIndex": 0,
+    "OverrideScreenshotsFolder": false,
+    "ScreenshotsFolder": "",
+    "UseDefaultGeneralSettings": true,
+    "GeneralSettings": {
+      "PlaySoundAfterCapture": true,
+      "PopUpNotification": "Toast"
+    },
+    "UseDefaultImageSettings": true,
+    "ImageSettings": {
+      "ImageFormat": "PNG",
+      "ImagePNGBitDepth": "Default",
+      "ImageJPEGQuality": 90
+    },
+    "UseDefaultCaptureSettings": true,
+    "CaptureSettings": {
+      "ShowCursor": false,
+      "ScreenshotDelay": 0.5
+    },
+    "UseDefaultUploadSettings": true,
+    "UploadSettings": {
+      "NameFormatPattern": "%y-%mo-%d_%h-%mi-%s",
+      "NameFormatPatternActiveWindow": "%pn_%y-%mo-%d"
+    },
+    "UseDefaultActions": true,
+    "ExternalPrograms": [],
+    "UseDefaultToolsSettings": true,
+    "AdvancedSettings": {},
+  },
+  "UseCustomScreenshotsPath": false,
+  "CustomScreenshotsPath": "",
+  "SaveImageSubFolderPattern": "%y-%mo",
+  "Themes": [
+    { "Name": "Dark", "BackgroundColor": "39, 39, 39" },
+  ],
+  "ApplicationVersion": "15.0.0",
+}
