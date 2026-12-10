@@ -379,3 +379,11 @@ fn heavier_noise_on_a_taller_region_still_matches() {
     assert_eq!(result.frame.height(), 24 + 1500);
     assert!(result.offsets[..result.offsets.len() - 1].iter().all(|&o| o == 70), "{:?}", result.offsets);
 }
+
+#[test]
+fn scroll_method_keys_round_trip() {
+    for method in ScrollMethod::ALL {
+        assert_eq!(ScrollMethod::from_key(method.key()), Some(method));
+    }
+    assert_eq!(ScrollMethod::from_key("nope"), None);
+}

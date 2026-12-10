@@ -47,6 +47,44 @@ pub trait ScrollTarget {
     }
 }
 
+/// How a platform target scrolls the region by one step.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ScrollMethod {
+    /// Mouse wheel at the centre of the region. Works in most applications.
+    #[default]
+    MouseWheel,
+    /// Scroll-bar messages (`WM_VSCROLL` line down) to the control under the centre. For
+    /// classic controls that ignore the wheel; most browsers ignore these messages.
+    ScrollMessage,
+    /// The Page Down key in the window under the centre (focuses it first).
+    PageDown,
+}
+
+impl ScrollMethod {
+    pub const ALL: [Self; 3] = [Self::MouseWheel, Self::ScrollMessage, Self::PageDown];
+
+    /// Stable settings key.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::MouseWheel => "wheel",
+            Self::ScrollMessage => "message",
+            Self::PageDown => "page-down",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.key() == key)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MouseWheel => "Mouse wheel",
+            Self::ScrollMessage => "Scroll messages",
+            Self::PageDown => "Page Down key",
+        }
+    }
+}
+
 /// Limits and tuning for a scrolling capture.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StitchOptions {

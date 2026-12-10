@@ -10,6 +10,7 @@
 //! candidate that was tried was rejected, so "no backend" errors are actionable.
 
 mod detect;
+pub mod scroll;
 mod source;
 
 pub use detect::{Attempt, BackendKind, Detected, detect_backend};

@@ -58,6 +58,8 @@ mod display;
 #[cfg(windows)]
 mod gdi;
 #[cfg(windows)]
+mod scroll_input;
+#[cfg(windows)]
 mod sys;
 #[cfg(windows)]
 mod wgc;
@@ -71,3 +73,5 @@ mod backend;
 pub use backend::WindowsCapture;
 #[cfg(windows)]
 pub use display::ensure_per_monitor_dpi_aware;
+#[cfg(windows)]
+pub use scroll_input::ScrollInput;
