@@ -60,6 +60,9 @@ pub(crate) struct PlannedSxcu {
 pub(crate) struct PlannedSecret {
     pub key: String,
     pub value: String,
+    /// For an uploader imported earlier: written only if the store does not already have
+    /// it (an earlier import could not store it), and not counted as a change.
+    pub refresh: bool,
 }
 
 /// The result of mapping.
@@ -354,13 +357,14 @@ fn map_s3(cx: &mut Ctx<'_>) {
                     cx.secrets.push(PlannedSecret {
                         key,
                         value: v.to_owned(),
+                        refresh: false,
                     });
                 }
                 None => cx.report.push(
                     Area::Secrets,
                     Outcome::Skipped,
                     format!("S3 {field}"),
-                    format!("empty in ShareX; set it with `ssx uploaders secret set {key}`"),
+                    format!("not available from ShareX (empty, or could not be decrypted); set it with `ssx uploaders secret set {key}`"),
                 ),
             }
         }
@@ -371,6 +375,18 @@ fn map_s3(cx: &mut Ctx<'_>) {
             "Amazon S3",
             format!("already imported as [uploaders.{name}]"),
         );
+        for (field, value) in [
+            ("access_key_id", s3.access_key_id.as_deref()),
+            ("secret_access_key", s3.secret_access_key.as_deref()),
+        ] {
+            if let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) {
+                cx.secrets.push(PlannedSecret {
+                    key: secret_key(&name, field),
+                    value: v.to_owned(),
+                    refresh: true,
+                });
+            }
+        }
     }
     cx.s3 = Some(name);
 }

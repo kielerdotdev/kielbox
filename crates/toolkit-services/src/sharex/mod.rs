@@ -70,7 +70,7 @@ impl ImportPlan {
     pub fn has_changes(&self) -> bool {
         self.settings != self.base
             || !self.sxcu.is_empty()
-            || !self.secrets.is_empty()
+            || self.secrets.iter().any(|s| !s.refresh)
             || !self.history.is_empty()
     }
 
@@ -119,6 +119,43 @@ pub fn preview(
     }
 }
 
+/// Removes references to the uploader `name` (which could not be imported): global
+/// destinations go back to their value in `base`, workflow overrides are cleared. Returns how
+/// many references were removed.
+fn unlink_uploader(settings: &mut Settings, base: &Settings, name: &str) -> usize {
+    let mut n = 0;
+    let d = &mut settings.destinations;
+    let b = &base.destinations;
+    for (slot, old) in [
+        (&mut d.image, &b.image),
+        (&mut d.text, &b.text),
+        (&mut d.file, &b.file),
+        (&mut d.video, &b.video),
+        (&mut d.url_shortener, &b.url_shortener),
+    ] {
+        if slot.as_deref() == Some(name) {
+            slot.clone_from(old);
+            n += 1;
+        }
+    }
+    for w in &mut settings.workflows {
+        let o = &mut w.destination;
+        for slot in [
+            &mut o.image,
+            &mut o.text,
+            &mut o.file,
+            &mut o.video,
+            &mut o.url_shortener,
+        ] {
+            if slot.as_deref() == Some(name) {
+                *slot = None;
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
 /// Where [`apply`] writes.
 #[allow(missing_debug_implementations)]
 pub struct Target<'a> {
@@ -152,7 +189,7 @@ pub fn apply(plan: ImportPlan, target: &Target<'_>) -> Result<Report, ApplyError
     let ImportPlan {
         mut report,
         base,
-        settings,
+        mut settings,
         sxcu,
         secrets,
         history,
@@ -175,6 +212,19 @@ pub fn apply(plan: ImportPlan, target: &Target<'_>) -> Result<Report, ApplyError
         let store = (target.open_store)();
         let persistent = store.status().persistent;
         for s in &secrets {
+            if s.refresh {
+                // Earlier import: only fill in what is missing, never prompt about it.
+                let missing = persistent && matches!(store.get(&s.key), Ok(None));
+                if missing && store.set(&s.key, &s.value).is_ok() {
+                    report.push(
+                        Area::Secrets,
+                        Outcome::Mapped,
+                        s.key.clone(),
+                        "stored (it was missing)",
+                    );
+                }
+                continue;
+            }
             if !persistent {
                 report.push(
                     Area::Secrets,
@@ -222,14 +272,17 @@ pub fn apply(plan: ImportPlan, target: &Target<'_>) -> Result<Report, ApplyError
                     report.push(Area::Uploaders, Outcome::Warning, item.name.clone(), w);
                 }
             }
-            Err(e) => report.push(
-                Area::Uploaders,
-                Outcome::Skipped,
-                item.name.clone(),
-                format!(
-                    "could not be written ({e}); destinations that use it will report it as missing"
-                ),
-            ),
+            Err(e) => {
+                let unlinked = unlink_uploader(&mut settings, &base, &item.name);
+                report.push(
+                    Area::Uploaders,
+                    Outcome::Skipped,
+                    item.name.clone(),
+                    format!(
+                        "could not be written ({e}); {unlinked} destination(s) that would have used it were left as they were"
+                    ),
+                );
+            }
         }
     }
 

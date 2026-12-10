@@ -566,3 +566,65 @@ fn history_can_be_left_out() {
     assert_eq!(plan.history.len(), 0);
     assert_eq!(item(&plan.report, "history").outcome, Outcome::Skipped);
 }
+
+#[test]
+fn without_a_credential_store_nothing_points_at_missing_uploaders_and_secrets_are_retried() {
+    let env = Env::new();
+    let plan = env.preview(Options::default());
+    let locked = || LayeredSecretStore::without_backend("locked");
+    let report = apply(
+        plan,
+        &Target {
+            settings_file: env.settings_file.clone(),
+            config_dir: env.config.clone(),
+            history: Some(&env.history),
+            open_store: &locked,
+        },
+    )
+    .unwrap();
+    let paste = item(&report, "sharex-Example-Paste");
+    assert_eq!(paste.outcome, Outcome::Skipped);
+    assert!(
+        paste.detail.contains("1 destination(s)"),
+        "{}",
+        paste.detail
+    );
+    let saved = env.settings();
+    assert_eq!(saved.destinations.text, None, "back to the previous value");
+    assert_eq!(saved.destinations.image.as_deref(), Some("sharex-s3"));
+    assert!(
+        env.config
+            .join("uploaders/sharex-Example-Host.sxcu")
+            .is_file(),
+        "no credentials needed"
+    );
+    assert!(
+        item(&report, "sharex-s3-access-key-id")
+            .detail
+            .contains("no OS credential store")
+    );
+
+    // Later, with a working store: the missing uploader and the secrets are filled in.
+    let again = env.preview(Options::default());
+    assert!(again.has_changes(), "the paste uploader is still to import");
+    let report = env.apply(again).unwrap();
+    assert!(
+        env.config
+            .join("uploaders/sharex-Example-Paste.sxcu")
+            .is_file()
+    );
+    assert_eq!(
+        env.settings().destinations.text.as_deref(),
+        Some("sharex-Example-Paste")
+    );
+    let vault = env.vault.lock().unwrap().clone();
+    assert_eq!(
+        vault.get("sharex-s3-secret-access-key").map(String::as_str),
+        Some("synthetic-secret-key")
+    );
+    assert!(
+        item(&report, "sharex-s3-secret-access-key")
+            .detail
+            .contains("was missing")
+    );
+}

@@ -9,6 +9,7 @@ pub mod doctor;
 pub mod files;
 pub mod history;
 pub mod hotkeys;
+pub mod import;
 pub mod list;
 pub mod record;
 pub mod run;
@@ -40,6 +41,7 @@ pub fn dispatch(app: &App, command: Command) -> CliResult<()> {
         Command::History { cmd } => history::run(app, cmd),
         Command::Config { cmd } => config::run(app, cmd),
         Command::Hotkeys { cmd } => hotkeys::run(app, cmd),
+        Command::Import { cmd } => import::run(app, cmd),
         Command::Shell { cmd } => shell::run(app, cmd),
         Command::Doctor(a) => doctor::run(app, &a),
         Command::Completions { shell } => {
