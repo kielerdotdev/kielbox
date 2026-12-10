@@ -1,6 +1,6 @@
 # upload
 
-Async uploaders for ssx: ShareX `.sxcu` custom uploaders, Imgur, S3-compatible object
+Async uploaders for ssx: ShareX `.sxcu` custom uploaders, Immich shared links, Imgur, S3-compatible object
 stores, generic HTTP PUT/POST, URL shorteners, a local/no-op uploader, and an OAuth2 helper.
 Pure Rust TLS (rustls with the **ring** provider and the platform certificate verifier); no
 OpenSSL, no aws-lc, no system libraries.
@@ -13,6 +13,8 @@ pub trait Uploader: Send + Sync {
     fn name(&self) -> &str;
     fn supports(&self, kind: UploadKind) -> bool;
     async fn upload(&self, req: &UploadRequest, ctx: &UploadContext) -> Result<UploadResult, UploadError>;
+    /// Uploads nothing. `Ok(None)` (the default) means "no check, do a test upload instead".
+    async fn check(&self, ctx: &UploadContext) -> Result<Option<CheckReport>, UploadError> { Ok(None) }
 }
 #[async_trait]
 pub trait UrlShortener: Send + Sync {
@@ -26,7 +28,8 @@ pub trait UrlShortener: Send + Sync {
 | `UploadRequest { source: UploadSource, kind: UploadKind, filename }` | `UploadSource::Path(PathBuf)` is streamed from disk, `UploadSource::Bytes { data, filename, mime }` is in memory. `UploadKind` is `Image \| Text \| File \| Video \| Url`. Constructors: `from_path`, `from_bytes`, `text`, `url`. |
 | `UploadResult { url, thumbnail_url, deletion_url, raw_response, uploader_name, extra }` | `raw_response` is capped at `RAW_RESPONSE_LIMIT` (64 KiB). `extra` carries uploader specific data (Imgur `id`/`deletehash`, S3 `key`/`etag`, `original_url` after shortening). |
 | `UploadContext { progress, cancel, http, secrets }` | `ProgressSink` (bytes sent / total; the crate throttles callbacks to one per 50 ms and always delivers the final one), a `tokio_util` `CancellationToken`, a shared `reqwest::Client` (`build_http_client()`), and a `SecretStore`. |
-| `UploadError` | `Network`, `Http { status, message, body_snippet, retry_after }`, `RateLimited`, `Auth`, `Cancelled`, `InvalidResponse`, `Config`, `Unsupported`, `Io`; `is_retryable()` and `retry_after()`. |
+| `UploadError` | `Connect`, `Network`, `Http { status, message, body_snippet, retry_after }`, `RateLimited`, `Auth`, `Cancelled`, `InvalidResponse`, `Config`, `Unsupported`, `UnsupportedFormat { uploader, extension, accepted }`, `Io`; `is_retryable()` and `retry_after()`. |
+| `CheckReport { summary, server_version, link_type, album_id, album_name, expires_at, extra }` | What `Uploader::check` found. `RetryingUploader`, `ShorteningUploader` and `Arc<T>` forward `check` unchanged (no retries). |
 | `RetryingUploader::new(Arc<dyn Uploader>, RetryPolicy)` | Exponential backoff with jitter (`None`/`Full`/`Equal`), honours `Retry-After` (seconds or HTTP date, refuses to sleep longer than `max_retry_after`), retries only retryable errors and only when `UploadSource::is_replayable()`, sleeping is cancellable. |
 | `SecretStore` / `InMemorySecretStore` | `get`/`set`/`delete` by key. Uploader configs hold key *names*, never secrets. A keyring backed store lives elsewhere. |
 
@@ -45,6 +48,7 @@ Design notes:
 | Module | Feature | What |
 |---|---|---|
 | `sxcu` | `sxcu` (default) | `.sxcu` model, template language, JSONPath/XPath/regex, `SxcuUploader` (also a `UrlShortener`). |
+| `immich` | always | `ImmichUploader` (shared link with upload permission), `ShareLink::parse`, `accepts_extension`. See below. |
 | `imgur` | always | `ImgurUploader` (anonymous `Client-ID` or bearer token, image and video, deletehash to deletion URL). |
 | `s3`, `sigv4` | `s3` (default) | `S3Uploader` and the in-crate AWS Signature V4. |
 | `http_uploader` | always | Config-driven PUT/POST (raw or multipart), secret-backed auth, explicit result URL source. |
@@ -52,6 +56,38 @@ Design notes:
 | `local` | always | `LocalUploader`: no-op (`file://` / `local://` URLs) or copy into a folder, for tests and "shared folder" destinations. |
 | `oauth` | `oauth` (default) | Loopback + PKCE authorization-code flow, refresh, persistence. |
 | `nameparser` | always | ShareX `%y-%mo-%d`, `%rn{8}` codes. |
+
+### Immich notes
+
+Configured from a pasted shared link with upload permission. `ShareLink::parse` accepts
+`http(s)://host[:port]/share/<key>[/...]` and `/s/<slug>[/...]`, percent-decodes and trims the
+key or slug, ignores query and fragment, and rejects anything else (including sub-path
+deployments, which Immich does not support) without echoing the input. `ImmichConfig` holds the
+origin and the *name* of the secret-store entry with the key (`share_key`) or slug
+(`share_slug`).
+
+* Upload: streamed multipart `POST {origin}/api/assets` (Immich v1.106+) with `deviceAssetId`
+  (`kielbox-<filename>-<size>-<mtime ms>`), `deviceId` (`kielbox`), `fileCreatedAt` and
+  `fileModifiedAt` (RFC 3339 UTC from the file's mtime, or now for in-memory data), `filename`,
+  then `assetData`. Auth is the `x-immich-share-key` / `x-immich-share-slug` header (marked
+  sensitive), never a query parameter. No `x-immich-checksum`: with it, a duplicate is answered
+  before it is added to the link's album.
+* Result: `url` is the deep link `<origin>/share/<key>/photos/<assetId>` (or `/s/<slug>/...`),
+  which contains the secret; `extra` has `asset_id` and `status` (`created` / `duplicate`). No
+  deletion URL (a share key cannot delete).
+* Formats: images png jpg jpeg webp gif avif heic heif tiff bmp, videos mp4 m4v mov mkv webm
+  avi mts m2ts ts 3gp mpg mpeg wmv flv; anything else fails locally with `UnsupportedFormat`.
+* Errors: 401 "the share link is invalid, expired or was deleted" (or "this share link does not
+  allow uploads" for Immich's bare 401, "password-protected share links are not supported yet"
+  for "Password required"); 400 passes Immich's `message` through; 413 explains proxy limits
+  (`immich::TOO_LARGE`). Server text is redacted (`immich::redact`) before it reaches an error or
+  `raw_response`.
+* `check()`: public `GET /api/server/version` (falls back to `/api/server-info/version` to name
+  an old release; requires v1.106), then `GET /api/shared-links/me` with the share header.
+  Fails for invalid, expired, password-protected or upload-disabled links; reports album, link
+  type and expiry.
+* Retries: wrap with `RetryingUploader::with_idempotent_requests()`; Immich dedupes by checksum,
+  so a replay after a lost response is harmless.
 
 ### S3 notes
 

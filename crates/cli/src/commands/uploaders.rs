@@ -7,7 +7,7 @@ use std::{
 
 use serde::Serialize;
 use toolkit_services::{
-    LazySecrets, UploaderInfo,
+    LazySecrets, TestOutcome, UploaderInfo,
     upload::{ImportError, import_sxcu, remove_sxcu},
 };
 use upload::SecretStore as _;
@@ -168,7 +168,27 @@ fn remove(app: &App, name: &str) -> CliResult<()> {
 fn test(app: &App, name: &str, json: bool) -> CliResult<()> {
     let settings = app.load_settings()?;
     let services = app.services(&settings)?;
-    let out = services.uploads.test(name, &app.cancel)?;
+    let out = match services.uploads.test(name, &app.cancel)? {
+        TestOutcome::Checked(report) => {
+            if json {
+                out_line(&serde_json::to_string_pretty(&serde_json::json!({
+                    "name": name,
+                    "checked": true,
+                    "summary": report.summary,
+                    "server_version": report.server_version,
+                    "link_type": report.link_type,
+                    "album_id": report.album_id,
+                    "album_name": report.album_name,
+                    "expires_at": report.expires_at,
+                }))?);
+            } else {
+                out_line(&report.summary);
+                err_line("nothing was uploaded");
+            }
+            return Ok(());
+        }
+        TestOutcome::Uploaded(out) => out,
+    };
     if json {
         out_line(&serde_json::to_string_pretty(&serde_json::json!({
             "name": name,

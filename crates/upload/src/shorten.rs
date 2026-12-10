@@ -18,7 +18,7 @@ use reqwest::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use crate::context::UploadContext;
 use crate::error::UploadError;
 use crate::http;
-use crate::types::{UploadKind, UploadRequest, UploadResult, Uploader, UrlShortener};
+use crate::types::{CheckReport, UploadKind, UploadRequest, UploadResult, Uploader, UrlShortener};
 use crate::util::url_encode;
 
 /// Request method of a shortening endpoint.
@@ -252,5 +252,10 @@ impl Uploader for ShorteningUploader {
             }
             Err(e) => Err(e),
         }
+    }
+
+    async fn check(&self, ctx: &UploadContext) -> Result<Option<CheckReport>, UploadError> {
+        // A check reads, it does not upload: no retries, no shortening.
+        self.inner.check(ctx).await
     }
 }

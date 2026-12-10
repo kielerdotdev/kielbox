@@ -21,7 +21,7 @@ Exit code `0` normal, `2` could not start. Keyboard: `Ctrl+S` apply, `Ctrl+1`…
 | Capture & HDR | cursor, delay, presets Faithful / Preserve highlights / Custom, operator/peak/knee/exposure/dither, and a live preview of a procedural scRGB scene through `hdr::to_sdr8` (yours vs faithful vs clipped, with a readout proving UI white stays byte-identical at knee 1.0) |
 | Workflows | list/new/duplicate/delete/reorder (drag or Alt+Up/Down), name, hotkey, input kind, after-capture and after-upload steps with options, destination override incl. a separate video destination, templates, reset to defaults |
 | Hotkeys | key-capture widget producing an `hotkeys::Chord`, duplicate and desktop-config conflicts, strategy per session, generated sway/Hyprland/GNOME/KDE snippets (show/copy), explicit opt-in Apply |
-| Uploaders | built-ins, `[uploaders.*]` and imported `.sxcu`; per-type destinations; `.sxcu` import by dialog or drag and drop; Imgur/S3/HTTP forms; secrets go to the credential store and are never displayed; test upload with progress and cancel |
+| Uploaders | built-ins, `[uploaders.*]` and imported `.sxcu`; per-type destinations; `.sxcu` import by dialog or drag and drop; Immich/Imgur/S3/HTTP forms; secrets go to the credential store and are never displayed; test upload with progress and cancel |
 | History | searchable, filterable (kind/date/uploader) grid or list with paging, detail pane, copy/open link, open file/folder, upload again, delete (optionally the file), prune, missing-file markers, lazy thumbnails |
 | Integration | file-manager menu install/uninstall with a per-file-manager report, `ssx doctor` diagnostics with "Copy report" |
 | About | version, licence (GPL-3.0-or-later), where things are, third-party notices |

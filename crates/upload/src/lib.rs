@@ -5,6 +5,7 @@
 //!   the secret store.
 //! * [`RetryingUploader`]: backoff + jitter + `Retry-After` around any uploader.
 //! * `sxcu` (feature): ShareX `.sxcu` custom uploaders, template language included.
+//! * [`immich`]: Immich through a shared link with upload permission.
 //! * [`imgur`], `s3` (feature, with in-crate `sigv4`), [`http_uploader`], [`shorten`],
 //!   [`local`]: built-in destinations.
 //! * `oauth` (feature): loopback + PKCE OAuth2 helper.
@@ -18,6 +19,7 @@ pub mod error;
 pub mod http;
 pub mod http_uploader;
 pub mod imgur;
+pub mod immich;
 pub mod local;
 pub mod multipart;
 pub mod nameparser;
@@ -44,5 +46,5 @@ pub use retry::{Jitter, RetryPolicy, RetryingUploader};
 pub use secrets::{InMemorySecretStore, SecretError, SecretStore};
 pub use shorten::ShorteningUploader;
 pub use types::{
-    Delivery, UploadKind, UploadRequest, UploadResult, UploadSource, Uploader, UrlShortener,
+    CheckReport, Delivery, UploadKind, UploadRequest, UploadResult, UploadSource, Uploader, UrlShortener,
 };

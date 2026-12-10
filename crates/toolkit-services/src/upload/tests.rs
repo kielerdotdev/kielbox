@@ -389,6 +389,7 @@ fn the_local_builtin_needs_no_configuration() {
     let out = svc.upload(&image_req("local", &file), &|_| {}, &CancelToken::new()).unwrap();
     assert!(out.url.starts_with("file://") && out.url.ends_with("shot.png"), "{}", out.url);
     let t = svc.test("local", &CancelToken::new()).unwrap();
+    let TestOutcome::Uploaded(t) = t else { panic!("local has no check: {t:?}") };
     assert!(t.url.starts_with("local://"), "{}", t.url);
 }
 
@@ -440,4 +441,77 @@ fn network_errors_are_retryable_and_name_the_destination() {
     let e = svc.upload(&image_req("dead", &file), &|_| {}, &CancelToken::new()).unwrap_err();
     assert!(matches!(&e, ServiceError::Failed { retryable: true, .. }), "{e:?}");
     assert!(e.to_string().starts_with("dead:"), "{e}");
+}
+
+fn immich_settings(url: &str) -> String {
+    format!("[uploaders.photos]\ntype = \"immich\"\nserver = \"{url}\"\nshare_key = \"keyring:photos-key\"\n")
+}
+
+fn immich_secrets() -> Arc<InMemorySecretStore> {
+    let s = Arc::new(InMemorySecretStore::new());
+    s.set("photos-key", "k3y").unwrap();
+    s
+}
+
+#[test]
+fn immich_test_checks_the_link_and_uploads_nothing() {
+    let mock = TestServer::start();
+    mock.mount(Mock::given(method("GET")).and(path("/api/server/version")).respond_with(
+        ResponseTemplate::new(200).set_body_string(r#"{"major":1,"minor":130,"patch":0}"#),
+    ));
+    mock.mount(
+        Mock::given(method("GET"))
+            .and(path("/api/shared-links/me"))
+            .and(header("x-immich-share-key", "k3y"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"key":"k3y","type":"ALBUM","allowUpload":true,"expiresAt":null,
+                    "album":{"id":"a1","albumName":"Shots"}}"#,
+            )),
+    );
+    let cfg = tempfile::tempdir().unwrap();
+    let svc = service(&immich_settings(&mock.url()), cfg.path(), immich_secrets(), &no_retry());
+    assert_eq!(svc.list().iter().find(|i| i.name == "photos").unwrap().kind, "immich");
+    let TestOutcome::Checked(r) = svc.test("photos", &CancelToken::new()).unwrap() else {
+        panic!("immich has a check")
+    };
+    assert_eq!(r.album_name.as_deref(), Some("Shots"));
+    assert!(r.summary.contains("Shots"), "{}", r.summary);
+    assert!(mock.requests().iter().all(|r| r.method.as_str() == "GET"), "nothing uploaded");
+
+    // A failing check is reported, and there is no fallback upload.
+    let mock = TestServer::start();
+    mock.mount(Mock::given(method("GET")).and(path("/api/server/version")).respond_with(
+        ResponseTemplate::new(200).set_body_string(r#"{"major":1,"minor":130,"patch":0}"#),
+    ));
+    mock.mount(
+        Mock::given(path("/api/shared-links/me"))
+            .respond_with(ResponseTemplate::new(401).set_body_string(r#"{"message":"Invalid share key"}"#)),
+    );
+    let svc = service(&immich_settings(&mock.url()), cfg.path(), immich_secrets(), &no_retry());
+    let e = svc.test("photos", &CancelToken::new()).unwrap_err();
+    assert!(e.to_string().contains("invalid, expired or was deleted"), "{e}");
+    assert!(!e.to_string().contains("k3y"), "{e}");
+    assert!(mock.requests().iter().all(|r| r.method.as_str() == "GET"));
+}
+
+#[test]
+fn immich_uploads_are_replayed_after_a_server_error() {
+    let mock = TestServer::start();
+    mock.mount(
+        Mock::given(method("POST"))
+            .and(path("/api/assets"))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .with_priority(1),
+    );
+    mock.mount(Mock::given(method("POST")).and(path("/api/assets")).respond_with(
+        ResponseTemplate::new(201).set_body_string(r#"{"id":"as1","status":"created"}"#),
+    ));
+    let cfg = tempfile::tempdir().unwrap();
+    let svc = service(&immich_settings(&mock.url()), cfg.path(), immich_secrets(), &fast_retry());
+    let file = png_file(cfg.path(), 10);
+    let out = svc.upload(&image_req("photos", &file), &|_| {}, &CancelToken::new()).unwrap();
+    assert_eq!(out.url, format!("{}/share/k3y/photos/as1", mock.url()));
+    assert_eq!(mock.requests().len(), 2, "idempotent: the 500 was retried");
+    assert!(mock.requests().iter().all(|r| !r.url.as_str().contains("k3y")));
 }

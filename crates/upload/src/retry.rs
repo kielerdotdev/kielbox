@@ -14,7 +14,7 @@ use rand::Rng as _;
 
 use crate::context::UploadContext;
 use crate::error::UploadError;
-use crate::types::{UploadKind, UploadRequest, UploadResult, Uploader};
+use crate::types::{CheckReport, UploadKind, UploadRequest, UploadResult, Uploader};
 
 /// How randomness is mixed into the backoff delay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +159,11 @@ impl Uploader for RetryingUploader {
             }
             attempt += 1;
         }
+    }
+
+    async fn check(&self, ctx: &UploadContext) -> Result<Option<CheckReport>, UploadError> {
+        // A check reads, it does not upload: no retries, no shortening.
+        self.inner.check(ctx).await
     }
 }
 

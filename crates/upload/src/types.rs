@@ -227,6 +227,26 @@ pub struct UploadResult {
     pub extra: BTreeMap<String, String>,
 }
 
+/// Outcome of [`Uploader::check`]: what a destination reported about itself without
+/// uploading anything.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckReport {
+    /// One sentence for the user ("Immich v1.132.3: uploads go to album \"Trip\" ...").
+    pub summary: String,
+    /// Server version, when the service reports one.
+    pub server_version: Option<String>,
+    /// Kind of link or account (Immich: `ALBUM` or `INDIVIDUAL`).
+    pub link_type: Option<String>,
+    /// Album uploads are added to.
+    pub album_id: Option<String>,
+    /// Its name.
+    pub album_name: Option<String>,
+    /// When the credentials stop working (RFC 3339), if they expire.
+    pub expires_at: Option<String>,
+    /// Uploader specific details.
+    pub extra: BTreeMap<String, String>,
+}
+
 /// An upload destination.
 ///
 /// Implementations must be cheap to share (`Arc`), must honour `ctx.cancel` promptly, must
@@ -245,6 +265,15 @@ pub trait Uploader: Send + Sync {
         req: &UploadRequest,
         ctx: &UploadContext,
     ) -> Result<UploadResult, UploadError>;
+
+    /// Verify the configuration and credentials **without uploading anything**.
+    ///
+    /// `Ok(None)` means the destination has no such check; callers then fall back to what
+    /// they did before (a test upload). `Ok(Some(report))` means everything needed for an
+    /// upload is in place; an error says what is not.
+    async fn check(&self, _ctx: &UploadContext) -> Result<Option<CheckReport>, UploadError> {
+        Ok(None)
+    }
 }
 
 /// A URL shortening service, used for the "after upload: shorten URL" step.
@@ -273,6 +302,10 @@ impl<T: Uploader + ?Sized> Uploader for std::sync::Arc<T> {
         ctx: &UploadContext,
     ) -> Result<UploadResult, UploadError> {
         (**self).upload(req, ctx).await
+    }
+
+    async fn check(&self, ctx: &UploadContext) -> Result<Option<CheckReport>, UploadError> {
+        (**self).check(ctx).await
     }
 }
 

@@ -37,6 +37,7 @@ tests cover the numbers and a pixel-level test proves one stop halves/doubles li
 
 | `type` | Required keys |
 |---|---|
+| `immich` | `server` (origin only, no sub-path) and exactly one of `share_key` / `share_slug` = `"keyring:<name>"` (the key of a `/share/<key>` or the slug of a `/s/<slug>` shared link with upload permission); `api_key` is rejected as not supported yet |
 | `imgur` | `client_id`, or `access_token = "keyring:<name>"` |
 | `s3` | `bucket`, and for the default `preset = "custom"` an `endpoint`; presets `aws`, `r2`, `b2`, `wasabi`, `minio`; `access_key_id` / `secret_access_key` as `keyring:` references |
 | `http` | `url` (with `{filename}`); `method`, `body = "raw" \| "multipart"`, `auth`, `auth_secret = "keyring:..."`, `result` |
@@ -47,6 +48,13 @@ tests cover the numbers and a pixel-level test proves one stop halves/doubles li
 Built-in names that need no table: `local`, `is.gd`, `v.gd`, `tinyurl`. Unknown keys are rejected
 with the list of valid ones. A destination that fails to load stays in the registry as *broken*
 with the reason instead of failing the whole service.
+
+Every uploader is wrapped in `RetryingUploader` (`upload::wrap_retry`, public for embedders that
+call `config::build` themselves); Immich also opts into `with_idempotent_requests()` because the
+server deduplicates by checksum. `UploadService::test` runs the destination's own
+`Uploader::check` when it has one (Immich: server version and shared-link permissions, nothing
+uploaded) and returns `TestOutcome::Checked(report)`; otherwise it uploads a 1x1 PNG and returns
+`TestOutcome::Uploaded(outcome)`.
 
 ## Secrets
 

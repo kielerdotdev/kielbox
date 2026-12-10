@@ -5,6 +5,7 @@
 //!
 //! | `type` | What | Required keys |
 //! |---|---|---|
+//! | `immich` | Immich via a shared link with upload permission | `server` and exactly one of `share_key` / `share_slug` (`"keyring:<name>"`) |
 //! | `imgur` | Imgur API v3 | `client_id` (anonymous) **or** `access_token = "keyring:<name>"` |
 //! | `s3` | S3-compatible object store | `bucket`; for `preset = "custom"` (default) also `endpoint` |
 //! | `http` | generic PUT/POST upload | `url` |
@@ -27,6 +28,7 @@ use upload::{
         HttpAuth, HttpBody, HttpUploader, HttpUploaderConfig, ResultUrl, UploadMethod,
     },
     imgur::{ImgurConfig, ImgurUploader, ThumbnailSize},
+    immich::{ImmichConfig, ImmichUploader},
     local::LocalUploader,
     s3::{Addressing, PayloadSigning, S3Config, S3Credentials, S3Uploader},
     shorten::{HttpShortener, HttpShortenerConfig, ShortenMethod, ShortenResponse},
@@ -38,7 +40,7 @@ pub const KEYRING_PREFIX: &str = workflows::settings::KEYRING_PREFIX;
 
 /// A successfully built entry.
 pub struct Built {
-    /// Human-readable kind (`"imgur"`, `"s3"`, ...).
+    /// Human-readable kind (`"immich"`, `"imgur"`, `"s3"`, ...).
     pub kind: &'static str,
     /// The uploader, if this entry uploads.
     pub uploader: Option<Arc<dyn Uploader>>,
@@ -59,12 +61,26 @@ impl std::fmt::Debug for Built {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum Table {
+    Immich(ImmichToml),
     Imgur(ImgurToml),
     S3(S3Toml),
     Http(HttpToml),
     Local(LocalToml),
     Sxcu(SxcuToml),
     Shortener(ShortenerToml),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImmichToml {
+    /// Origin of the server, e.g. `https://photos.example.com`.
+    server: String,
+    /// `keyring:<name>` holding the key of a `/share/<key>` link.
+    share_key: Option<String>,
+    /// `keyring:<name>` holding the slug of a `/s/<slug>` link.
+    share_slug: Option<String>,
+    /// Accepted only to reject it with a clear message (API-key mode comes later).
+    api_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -214,7 +230,7 @@ pub fn build(
 ) -> Result<Built, String> {
     if !table.get("type").is_some_and(toml::Value::is_str) {
         return Err(format!(
-            "[uploaders.{name}] has no `type`; add one of: imgur, s3, http, local, sxcu, shortener"
+            "[uploaders.{name}] has no `type`; add one of: immich, imgur, s3, http, local, sxcu, shortener"
         ));
     }
     let parsed: Table = table
@@ -223,6 +239,7 @@ pub fn build(
         .map_err(|e: toml::de::Error| format!("[uploaders.{name}]: {}", e.message()))?;
     let wrap = |e: String| format!("[uploaders.{name}]: {e}");
     match parsed {
+        Table::Immich(t) => build_immich(name, t).map_err(wrap),
         Table::Imgur(t) => build_imgur(t).map_err(wrap),
         Table::S3(t) => build_s3(name, t).map_err(wrap),
         Table::Http(t) => build_http(name, t).map_err(wrap),
@@ -230,6 +247,29 @@ pub fn build(
         Table::Sxcu(t) => build_sxcu(t, config_dir).map_err(wrap),
         Table::Shortener(t) => build_shortener(name, t).map_err(wrap),
     }
+}
+
+fn build_immich(name: &str, t: ImmichToml) -> Result<Built, String> {
+    if t.api_key.is_some() {
+        return Err("`api_key` is not supported yet; paste a shared link with upload permission \
+                    and reference its key with `share_key` (or its slug with `share_slug`)"
+            .to_owned());
+    }
+    let mut cfg = match (&t.share_key, &t.share_slug) {
+        (Some(key), None) => ImmichConfig::share_key(&t.server, secret_ref("share_key", key)?),
+        (None, Some(slug)) => ImmichConfig::share_slug(&t.server, secret_ref("share_slug", slug)?),
+        (Some(_), Some(_)) => {
+            return Err("set only one of `share_key` and `share_slug`".to_owned());
+        }
+        (None, None) => {
+            return Err("needs `share_key = \"keyring:<name>\"` (a /share/<key> link) or \
+                        `share_slug = \"keyring:<name>\"` (a /s/<slug> link)"
+                .to_owned());
+        }
+    };
+    name.clone_into(&mut cfg.name);
+    let up = ImmichUploader::new(cfg).map_err(upload_err)?;
+    Ok(Built { kind: "immich", uploader: Some(Arc::new(up)), shortener: None })
 }
 
 fn build_imgur(t: ImgurToml) -> Result<Built, String> {
@@ -563,6 +603,42 @@ mod tests {
         assert!(
             built("type = \"imgur\"\nclient_id = \"a\"\nthumbnail_size = \"gigantic\"").is_err()
         );
+    }
+
+    #[test]
+    fn immich_share_key_or_slug() {
+        let b = built(
+            "type = \"immich\"\nserver = \"https://photos.example.com\"\nshare_key = \"keyring:p-key\"",
+        )
+        .unwrap();
+        assert_eq!(b.kind, "immich");
+        let up = b.uploader.unwrap();
+        assert_eq!(up.name(), "t");
+        assert!(up.supports(UploadKind::Image) && up.supports(UploadKind::Video));
+        assert!(!up.supports(UploadKind::Text) && b.shortener.is_none());
+        assert!(
+            built("type = \"immich\"\nserver = \"http://10.0.0.2:2283/\"\nshare_slug = \"keyring:s\"")
+                .is_ok()
+        );
+        let base = "type = \"immich\"\nserver = \"https://p.example.com\"\n";
+        let e = built(base).unwrap_err();
+        assert!(e.contains("share_key") && e.contains("share_slug"), "{e}");
+        let e = built(&format!("{base}share_key = \"keyring:a\"\nshare_slug = \"keyring:b\""))
+            .unwrap_err();
+        assert!(e.contains("only one"), "{e}");
+        let e = built(&format!("{base}share_key = \"abc123plain\"")).unwrap_err();
+        assert!(e.contains("keyring reference") && !e.contains("abc123plain"), "{e}");
+        let e = built(&format!("{base}api_key = \"keyring:k\"")).unwrap_err();
+        assert!(e.contains("not supported yet"), "{e}");
+        let e = built("type = \"immich\"\nshare_key = \"keyring:a\"").unwrap_err();
+        assert!(e.contains("server"), "{e}");
+        let e = built(
+            "type = \"immich\"\nserver = \"https://p.example.com/immich\"\nshare_key = \"keyring:a\"",
+        )
+        .unwrap_err();
+        assert!(e.contains("sub-path"), "{e}");
+        let e = built(&format!("{base}share_key = \"keyring:a\"\nalbum = \"x\"")).unwrap_err();
+        assert!(e.contains("album") && e.contains("share_slug"), "lists the valid keys: {e}");
     }
 
     #[test]

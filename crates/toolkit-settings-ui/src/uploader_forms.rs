@@ -18,6 +18,8 @@ use toml::{Table, Value};
 /// The kinds of destination the window can create and edit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UploaderKind {
+    /// Immich, through a shared link with upload permission.
+    Immich,
     /// Imgur API v3.
     Imgur,
     /// S3-compatible object storage.
@@ -32,7 +34,8 @@ pub enum UploaderKind {
 
 impl UploaderKind {
     /// The kinds a new destination can be.
-    pub const ALL: [UploaderKind; 5] = [
+    pub const ALL: [UploaderKind; 6] = [
+        UploaderKind::Immich,
         UploaderKind::Imgur,
         UploaderKind::S3,
         UploaderKind::Http,
@@ -43,6 +46,7 @@ impl UploaderKind {
     /// The `type` value in the table.
     pub const fn type_name(self) -> &'static str {
         match self {
+            UploaderKind::Immich => "immich",
             UploaderKind::Imgur => "imgur",
             UploaderKind::S3 => "s3",
             UploaderKind::Http => "http",
@@ -54,6 +58,7 @@ impl UploaderKind {
     /// The name shown in menus.
     pub const fn label(self) -> &'static str {
         match self {
+            UploaderKind::Immich => "Immich",
             UploaderKind::Imgur => "Imgur",
             UploaderKind::S3 => "S3-compatible storage",
             UploaderKind::Http => "HTTP endpoint",
@@ -65,6 +70,9 @@ impl UploaderKind {
     /// One line about it.
     pub const fn blurb(self) -> &'static str {
         match self {
+            UploaderKind::Immich => {
+                "Images and videos into a shared album on your own Immich server."
+            }
             UploaderKind::Imgur => "Anonymous or account uploads to imgur.com.",
             UploaderKind::S3 => "AWS S3, Cloudflare R2, Backblaze B2, Wasabi, MinIO and others.",
             UploaderKind::Http => "PUT or POST the file to any URL, with optional authentication.",
@@ -134,6 +142,22 @@ const fn adv(mut s: FieldSpec) -> FieldSpec {
 }
 
 use FieldKind::{Choice, Folder, Map, Secret, Text};
+
+const IMMICH: &[FieldSpec] = &[
+    req(f(
+        "server",
+        "Server",
+        "The address of the server, e.g. https://photos.example.com (no path).",
+        Text,
+    )),
+    req(f(
+        "share_key",
+        "Share key",
+        "The part after /share/ in a shared link with upload permission. Stored in the \
+         keyring; anyone with the link can see the whole shared album.",
+        Secret,
+    )),
+];
 
 const IMGUR: &[FieldSpec] = &[
     f(
@@ -275,6 +299,7 @@ const SHORTENER: &[FieldSpec] = &[
 /// The fields of `kind`.
 pub const fn fields(kind: UploaderKind) -> &'static [FieldSpec] {
     match kind {
+        UploaderKind::Immich => IMMICH,
         UploaderKind::Imgur => IMGUR,
         UploaderKind::S3 => S3,
         UploaderKind::Http => HTTP,
@@ -294,6 +319,9 @@ pub fn new_table(kind: UploaderKind) -> Table {
         }
         UploaderKind::Http => {
             t.insert("url".into(), Value::String(String::new()));
+        }
+        UploaderKind::Immich => {
+            t.insert("server".into(), Value::String(String::new()));
         }
         UploaderKind::Shortener => {
             t.insert("service".into(), Value::String("is.gd".into()));
@@ -443,6 +471,7 @@ mod tests {
                 Text => Value::String(match (kind, spec.key) {
                     (UploaderKind::S3, "endpoint") => "https://s3.example.com".to_owned(),
                     (UploaderKind::Http, "url") => "https://example.com/up".to_owned(),
+                    (UploaderKind::Immich, "server") => "https://photos.example.com".to_owned(),
                     (UploaderKind::Shortener, "endpoint") => "https://s.example.com/api".to_owned(),
                     (_, "result") => "body".to_owned(),
                     (_, "response") => "text".to_owned(),
@@ -538,7 +567,7 @@ mod tests {
                                     );
                                 }
                             }
-                            UploaderKind::Local => {}
+                            UploaderKind::Local | UploaderKind::Immich => {}
                         }
                         if let Err(e) = check("c", &t, &dir()) {
                             panic!("{kind:?}.{} = {o}: {e}", spec.key);

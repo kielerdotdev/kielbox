@@ -76,6 +76,8 @@ const SECRET_KEY_HINTS: &[&str] = &[
     "private_key",
     "auth_key",
     "credential",
+    "share_key",
+    "share_slug",
 ];
 /// Key suffixes that mark a *reference or a non-secret* even if the name has a hint.
 const NON_SECRET_SUFFIXES: &[&str] = &["_url", "_uri", "_endpoint", "_keyring", "_name", "_header"];
@@ -614,6 +616,8 @@ mod tests {
             token_url = "https://x.example/token"
             client_secret = "keyring:x-secret"
             access_token_keyring = "x-token"
+            share_key = "immich-key-in-plain-text"
+            share_slug = "keyring:immich-slug"
             [nested]
             password = "pw"
             headers = [ { auth_token = "abc" } ]
@@ -626,6 +630,8 @@ mod tests {
         assert!(paths.contains(&"uploaders.x.api_key"), "{paths:?}");
         assert!(paths.contains(&"uploaders.x.nested.password"), "{paths:?}");
         assert!(paths.contains(&"uploaders.x.nested.headers[0].auth_token"), "{paths:?}");
+        assert!(paths.contains(&"uploaders.x.share_key"), "{paths:?}");
+        assert!(!paths.contains(&"uploaders.x.share_slug"), "keyring reference is fine");
         assert!(!paths.contains(&"uploaders.x.client_secret"), "keyring reference is fine");
         assert!(!paths.contains(&"uploaders.x.token_url"));
         assert!(!paths.contains(&"uploaders.x.access_token_keyring"));
