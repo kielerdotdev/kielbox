@@ -102,9 +102,9 @@ pub fn apply_coverage_rgba8(
     }
     for y in 0..h {
         let row = &mut data[y * stride..y * stride + w * 4];
-        for (px, m) in row.chunks_exact_mut(4).zip(&mask[y * w..(y + 1) * w]) {
+        for (px, m) in row.as_chunks_mut::<4>().0.iter_mut().zip(&mask[y * w..(y + 1) * w]) {
             if *m == 0 {
-                px.copy_from_slice(&fill);
+                *px = fill;
             }
         }
     }
