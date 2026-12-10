@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "comment": "Linux over ssh or a text console: no graphical session",
+  "profile": {
+    "os": "linux",
+    "session_type": "unknown",
+    "desktop": "unknown",
+    "sandbox": "none",
+    "env": {
+      "XDG_SESSION_TYPE": "tty"
+    },
+    "capabilities": {}
+  },
+  "plan": {
+    "capture": {
+      "backends": [],
+      "error": "no graphical session found: neither WAYLAND_DISPLAY nor DISPLAY is set"
+    },
+    "hotkeys": {
+      "backends": [
+        "cli-only"
+      ]
+    }
+  }
+}

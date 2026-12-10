@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "comment": "KDE Plasma on X11 (representative)",
+  "profile": {
+    "os": "linux",
+    "session_type": "x11",
+    "desktop": "kde",
+    "sandbox": "none",
+    "env": {
+      "XDG_CURRENT_DESKTOP": "KDE",
+      "XDG_SESSION_TYPE": "x11",
+      "DISPLAY": "<redacted>"
+    },
+    "capabilities": {}
+  },
+  "plan": {
+    "capture": {
+      "backends": [
+        "x11"
+      ]
+    },
+    "hotkeys": {
+      "backends": [
+        "global-hotkey",
+        "kde-shortcuts"
+      ]
+    }
+  }
+}

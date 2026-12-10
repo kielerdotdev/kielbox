@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "comment": "river, a wlroots compositor without its own detection (representative)",
+  "profile": {
+    "os": "linux",
+    "session_type": "wayland",
+    "desktop": "wlroots",
+    "sandbox": "none",
+    "env": {
+      "XDG_CURRENT_DESKTOP": "river",
+      "XDG_SESSION_TYPE": "wayland",
+      "WAYLAND_DISPLAY": "<redacted>"
+    },
+    "capabilities": {}
+  },
+  "plan": {
+    "capture": {
+      "backends": [
+        "wayland",
+        "portal"
+      ]
+    },
+    "hotkeys": {
+      "backends": [
+        "portal",
+        "cli-only"
+      ]
+    }
+  }
+}

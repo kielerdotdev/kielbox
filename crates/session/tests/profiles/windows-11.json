@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "comment": "Windows 11 desktop",
+  "profile": {
+    "os": "windows",
+    "session_type": "unknown",
+    "desktop": "unknown",
+    "sandbox": "none",
+    "env": {},
+    "capabilities": {}
+  },
+  "plan": {
+    "capture": {
+      "backends": [
+        "windows"
+      ]
+    },
+    "hotkeys": {
+      "backends": [
+        "global-hotkey"
+      ]
+    }
+  }
+}
