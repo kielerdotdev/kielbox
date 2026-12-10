@@ -5243,6 +5243,7 @@ dependencies = [
 name = "ocr"
 version = "0.1.0"
 dependencies = [
+ "image",
  "ort",
  "thiserror 2.0.21",
  "tracing",
