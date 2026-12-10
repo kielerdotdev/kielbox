@@ -1,0 +1,28 @@
+[package]
+name = "ocr"
+description = "Offline OCR with PaddleOCR (PP-OCR) ONNX models: detection, recognition and reading order."
+version.workspace = true
+edition = "2024"
+rust-version.workspace = true
+license = "GPL-3.0-or-later"
+repository.workspace = true
+publish = false
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+# ONNX Runtime bindings. `load-dynamic` opens the runtime library at run time from an
+# absolute path, so Kielbox builds, starts and works without it; no binaries are
+# downloaded or linked at build time.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"], optional = true }
+
+[lints]
+workspace = true
+
+[features]
+default = ["onnx"]
+# The ONNX Runtime engine.
+onnx = ["dep:ort"]
+
+[dev-dependencies]
+image = { workspace = true }

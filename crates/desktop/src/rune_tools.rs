@@ -147,6 +147,7 @@ impl State {
             image: output.image.clone(),
             preview: None,
             files: output.files.clone(),
+            ocr: None,
         };
         // Keep the generated result available for retry if publication fails.
         self.save_failed = false;
@@ -222,6 +223,10 @@ impl State {
         self.result_changed = self.result.is_some();
         self.job_error = None;
         self.save_failed = false;
+    }
+    #[cfg(test)]
+    pub(crate) fn set_result_for_test(&mut self, output: util::Output) {
+        self.result = Some(output);
     }
     pub(crate) fn busy(&self) -> bool {
         self.job.is_some() || !self.retired_workers.is_empty()
@@ -1200,6 +1205,9 @@ fn tool_page(s: &AppState) -> El {
                 .selectable(true),
         );
     }
+    if let Some(ocr) = t.result.as_ref().and_then(|o| o.ocr.as_ref()) {
+        output_box = output_box.child(ocr_lines(ocr));
+    }
     if let Some(output) = &t.result
         && output.image.is_some()
     {
@@ -1344,6 +1352,60 @@ fn tool_page(s: &AppState) -> El {
 
 /// Treemap colours from the design, cycled over the largest entries.
 const TINTS: [u32; 5] = [0x3987e5, 0x9085e9, 0x199e70, 0xd95926, 0xd55181];
+
+/// Most lines listed under an OCR result; the full text stays above.
+const OCR_LINES_SHOWN: usize = 200;
+
+/// The engine, why the offline engine was not used, and one row per recognised line
+/// with its confidence and position in the source image.
+fn ocr_lines(ocr: &util::Recognized) -> El {
+    let mut list = col().key("ocr-lines").w_full().gap(4.0);
+    let mut head = format!("{} · {} lines", ocr.engine.label(), ocr.lines.len());
+    if ocr.lines.len() > OCR_LINES_SHOWN {
+        head.push_str(&format!(" (first {OCR_LINES_SHOWN} listed)"));
+    }
+    list = list.child(theme::small(head));
+    if let Some(reason) = &ocr.fallback_reason {
+        list = list.child(theme::small(reason.clone()).wrap());
+    }
+    for (i, line) in ocr.lines.iter().take(OCR_LINES_SHOWN).enumerate() {
+        let (x0, y0, x1, y1) = line.bbox.bounds();
+        let confidence = line
+            .confidence
+            .map_or_else(|| "  –".to_owned(), |c| format!("{:>3.0}%", c * 100.));
+        list = list.child(
+            row()
+                .key(format!("ocr-line-{i}"))
+                .w_full()
+                .gap(10.0)
+                .child(
+                    rune::text(confidence)
+                        .font(theme::MONO)
+                        .color(c(theme::T2)),
+                )
+                .child(
+                    rune::text(line.text.clone())
+                        .font(theme::MONO)
+                        .color(c(theme::T1))
+                        .wrap()
+                        .selectable(true)
+                        .grow(1.0),
+                )
+                .child(
+                    rune::text(format!(
+                        "{:.0},{:.0} {:.0}×{:.0}",
+                        x0,
+                        y0,
+                        x1 - x0,
+                        y1 - y0
+                    ))
+                    .font(theme::MONO)
+                    .color(c(theme::T2)),
+                ),
+        );
+    }
+    list
+}
 
 pub fn disk_view(s: &AppState) -> El {
     let d = &s.disk;
@@ -1994,6 +2056,7 @@ mod utility_form_tests {
             image: None,
             preview: None,
             files: vec![],
+            ocr: None,
         });
         let (tx, rx) = mpsc::sync_channel(1);
         tx.send(Err("destination exists".into())).unwrap();

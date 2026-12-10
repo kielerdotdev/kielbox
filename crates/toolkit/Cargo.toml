@@ -26,6 +26,7 @@ md-5 = "0.10"
 crc32fast = "1"
 image = { version = "0.25", default-features = false }
 rqrr = "0.10"
+ocr = { path = "../ocr" }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = ["Media_Ocr", "Graphics_Imaging", "Storage_Streams", "Globalization"] }

@@ -59,6 +59,9 @@ FORBIDDEN = {
     "surf": "HTTP",
     "attohttpc": "HTTP",
     "curl": "HTTP",
+    # OCR and its ONNX Runtime bindings belong to the utilities (toolkit), not capture.
+    "ocr": "OCR",
+    "ort": "ONNX Runtime",
 }
 
 

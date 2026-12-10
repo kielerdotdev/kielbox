@@ -3130,6 +3130,35 @@ mod rune_tests {
         assert!(rt.state.tools.open_tool().is_none());
     }
     #[test]
+    fn ocr_result_lists_lines_with_confidence() {
+        use toolkit::utilities::{OcrEngine, OcrLine, OcrQuad, Output, Recognized};
+        let mut rt = runtime();
+        click(&mut rt, "nav-tools");
+        click(&mut rt, "tools-Ocr");
+        let line = |text: &str, row| OcrLine {
+            text: text.into(),
+            bbox: OcrQuad::from_rect(10., 20. + row as f32 * 30., 120., 24.),
+            confidence: Some(0.97),
+            row,
+        };
+        rt.state.tools.set_result_for_test(Output {
+            text: "Hello\nWorld".into(),
+            image: None,
+            preview: None,
+            files: vec![],
+            ocr: Some(Recognized {
+                engine: OcrEngine::Offline,
+                lines: vec![line("Hello", 0), line("World", 1)],
+                fallback_reason: None,
+            }),
+        });
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(rt.find("ocr-lines").is_some(), "OCR results list their lines");
+        assert!(rt.find("ocr-line-1").is_some());
+        assert!(rt.find("ocr-line-2").is_none());
+    }
+    #[test]
     fn search_palette_runs_page_commands() {
         let mut rt = runtime();
         click(&mut rt, "search");
