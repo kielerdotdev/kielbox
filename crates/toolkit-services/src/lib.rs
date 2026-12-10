@@ -50,6 +50,12 @@ pub mod zipper;
 #[cfg(feature = "save-dialog")]
 pub mod dialog;
 
+/// Scrolling capture: the pure stitcher and the platform scroll target.
+pub mod scrolling {
+    pub use platform::scroll::{RegionScroller, ScrollSettings, supported};
+    pub use screenshot::scrolling::*;
+}
+
 pub use capture::{
     BackendReport, ExplicitTarget, LastRegionStore, PickRequest, Picked, RegionSelector,
     ScreenCapturer, map_capture_error,

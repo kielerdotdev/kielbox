@@ -126,6 +126,41 @@ pub struct Preferences {
     /// Proxy for Kielbox Cloud and update checks. A password is only a `keyring:<name>`
     /// reference into the OS credential store.
     pub proxy: upload::ProxyConfig,
+    /// Scrolling capture limits and scroll input.
+    pub scrolling: ScrollingPreferences,
+}
+
+/// Scrolling capture settings (Capture page).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScrollingPreferences {
+    /// Captures taken at most, including the first.
+    pub max_frames: u32,
+    /// Wait after each scroll before capturing, in milliseconds.
+    pub settle_ms: u32,
+    /// `wheel`, `message` or `page-down` (see `ScrollMethod::key`). Unknown keys mean wheel.
+    pub method: String,
+    /// Scroll the region to the top before the first capture.
+    pub scroll_to_top: bool,
+    /// Open the stitched image in the editor after saving it.
+    pub open_editor: bool,
+}
+
+impl ScrollingPreferences {
+    pub const FRAME_CHOICES: [u32; 4] = [10, 20, 40, 80];
+    pub const SETTLE_CHOICES: [u32; 4] = [100, 250, 500, 1000];
+}
+
+impl Default for ScrollingPreferences {
+    fn default() -> Self {
+        Self {
+            max_frames: 40,
+            settle_ms: 250,
+            method: "wheel".into(),
+            scroll_to_top: false,
+            open_editor: true,
+        }
+    }
 }
 pub fn default_hotkeys() -> [String; 7] {
     [
@@ -184,6 +219,7 @@ impl Default for Preferences {
             annotation_auto_expand: true,
             effect_presets: Vec::new(),
             proxy: upload::ProxyConfig::default(),
+            scrolling: ScrollingPreferences::default(),
         }
     }
 }
@@ -734,5 +770,19 @@ mod tests {
         let saved = Preferences { screencast_countdown: 10, ..Preferences::default() };
         let loaded: Preferences = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
         assert_eq!(loaded.screencast_countdown, 10);
+    }
+    #[test]
+    fn scrolling_settings_default_for_older_settings_and_round_trip() {
+        let older: Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(older.scrolling, ScrollingPreferences::default());
+        let partial: Preferences = serde_json::from_str(r#"{"scrolling":{"settle_ms":500}}"#).unwrap();
+        assert_eq!(partial.scrolling.settle_ms, 500);
+        assert_eq!(partial.scrolling.max_frames, 40);
+        let saved = Preferences {
+            scrolling: ScrollingPreferences { method: "page-down".into(), scroll_to_top: true, ..Default::default() },
+            ..Preferences::default()
+        };
+        let loaded: Preferences = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert_eq!(loaded.scrolling, saved.scrolling);
     }
 }

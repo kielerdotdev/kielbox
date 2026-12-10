@@ -9,6 +9,7 @@
 
 mod composite;
 mod error;
+pub mod scrolling;
 
 pub use composite::{CompositeError, MAX_CAPTURE_BYTES, MAX_CAPTURE_SIDE, blit, composite, validate_capture_layout};
 pub use error::{CaptureError, Result};

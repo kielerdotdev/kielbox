@@ -1910,7 +1910,7 @@ pub(crate) fn last_region_frame(
 
 #[tracing::instrument(skip_all, name = "desktop.save_screenshot") ]
 
-fn save_screenshot(
+pub(crate) fn save_screenshot(
     folder: &std::path::Path,
     frame: &toolkit::types::Frame,
 ) -> Result<std::path::PathBuf, String> {

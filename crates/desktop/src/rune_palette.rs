@@ -27,6 +27,7 @@ enum Target {
     Tool(Tool),
     Ruler,
     PickColor,
+    ScrollingCapture,
     Clip(PathBuf),
 }
 
@@ -106,6 +107,13 @@ fn items(s: &State) -> Vec<Item> {
             title: "Screenshot last region".into(),
             hint: String::new(),
             target: Target::Screenshot(CaptureTarget::LastRegion),
+        },
+        Item {
+            group: "Actions",
+            icon: &icons::REGION,
+            title: "Scrolling capture".into(),
+            hint: String::new(),
+            target: Target::ScrollingCapture,
         },
         Item {
             group: "Actions",
@@ -242,6 +250,12 @@ fn run(s: &mut State, tx: &mut Tx, target: Target) {
         }
         #[cfg(windows)]
         Target::Screenshot(target) => crate::rune_tools::screenshot(s, target),
+        #[cfg(windows)]
+        Target::ScrollingCapture => crate::rune_scrolling::start(s),
+        #[cfg(not(windows))]
+        Target::ScrollingCapture => {
+            s.notice = "Scrolling capture is not supported yet on this platform.".into();
+        }
         #[cfg(not(windows))]
         Target::SaveReplay
         | Target::ToggleReplay
