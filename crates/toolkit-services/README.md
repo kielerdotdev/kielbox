@@ -43,6 +43,32 @@ tests cover the numbers and a pixel-level test proves one stop halves/doubles li
 | `local` | none (`dir` copies, `base_url` rewrites the URL) |
 | `sxcu` | `file` (relative to the config directory) |
 | `shortener` | `service = "is.gd" \| "v.gd" \| "tinyurl"`, or `endpoint` |
+| `sftp` | `host`, `username`, and `password = "keyring:..."` and/or `key_file` (+ `key_password = "keyring:..."`); `port`, `host_key = "SHA256:..."` |
+| `ftp` | `host`; `username` (empty: anonymous), `password = "keyring:..."`, `tls = "explicit" \| "implicit" \| "none"` (default `explicit`), `passive` (default `true`), `port` |
+
+`sftp` and `ftp` also take `remote_dir` (name-pattern codes allowed: `/var/www/shots/%y-%mo`),
+`create_dirs` (default `true`) and `public_url_template`
+(`https://example.com/shots/{filename}`; `{dir}`, `{path}` and `%` codes work too; without it
+the result is an `sftp://` / `ftp://` URL). An existing remote file of the same name is
+replaced, so these two kinds are retried even after a connection drops mid-transfer.
+
+SFTP host keys are pinned: with no `host_key` every upload fails with the server's SHA256
+fingerprint in the message (`upload::remote::untrusted_host_key` extracts it; the settings
+window offers *Trust this host key*), and a key that differs from `host_key` is refused as a
+possible interception and never offered for trust. Example:
+
+```toml
+[uploaders.my-server]
+type = "sftp"
+host = "files.example.com"
+username = "me"
+key_file = "~/.ssh/id_ed25519"
+host_key = "SHA256:nThbg6kXUpJWGl7E1IGOCspRomTxdCARLviKw6E5SY8"
+remote_dir = "/var/www/shots/%y"
+public_url_template = "https://example.com/shots/%y/{filename}"
+```
+
+The network proxy setting does not apply to SFTP or FTP (it is an HTTP proxy).
 
 Built-in names that need no table: `local`, `is.gd`, `v.gd`, `tinyurl`. Unknown keys are rejected
 with the list of valid ones. A destination that fails to load stays in the registry as *broken*

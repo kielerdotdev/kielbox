@@ -1,6 +1,6 @@
 [package]
 name = "upload"
-description = "Uploaders for ssx: ShareX .sxcu custom uploaders, Imgur, S3-compatible, HTTP, URL shorteners, OAuth2."
+description = "Uploaders for ssx: ShareX .sxcu custom uploaders, Imgur, S3-compatible, HTTP, SFTP, FTP/FTPS, URL shorteners, OAuth2."
 version.workspace = true
 edition = "2024"
 rust-version.workspace = true
