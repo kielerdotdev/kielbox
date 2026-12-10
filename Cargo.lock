@@ -3301,6 +3301,7 @@ dependencies = [
  "global-hotkey",
  "proptest",
  "serde",
+ "session",
  "thiserror 2.0.21",
  "tracing",
  "zbus",

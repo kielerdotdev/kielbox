@@ -9,6 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+session.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
