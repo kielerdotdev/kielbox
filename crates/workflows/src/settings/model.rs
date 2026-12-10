@@ -254,6 +254,44 @@ impl Default for HistorySettings {
     }
 }
 
+/// How HTTP clients find their proxy (see `upload::proxy`, which this mirrors so that this
+/// crate stays free of networking code).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyMode {
+    /// Environment variables (`HTTPS_PROXY`, `NO_PROXY`, ...) and the OS proxy settings.
+    #[default]
+    System,
+    /// Always connect directly.
+    None,
+    /// Use [`ProxySettings::url`].
+    Manual,
+}
+
+/// Proxy for uploads, URL shortening and every other request ssx makes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxySettings {
+    /// Which proxy to use.
+    pub mode: ProxyMode,
+    /// Manual proxy: `http://`, `https://`, `socks5://` or `socks5h://` with host and port.
+    pub url: String,
+    /// Basic authentication user name; empty for none.
+    pub username: String,
+    /// `keyring:<name>` reference to the password; never the password itself.
+    pub password: String,
+    /// Hosts that skip the manual proxy, `NO_PROXY` syntax (`localhost,.corp.example`).
+    pub bypass: String,
+}
+
+/// Network behaviour.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkSettings {
+    /// Proxy settings.
+    pub proxy: ProxySettings,
+}
+
 /// Global hotkeys that are not tied to a workflow. Workflows carry their own hotkey in
 /// [`Trigger`](super::Trigger).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

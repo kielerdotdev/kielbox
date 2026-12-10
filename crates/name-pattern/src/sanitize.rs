@@ -148,7 +148,13 @@ pub(super) fn remove_illegal(s: &str) -> String {
 pub fn sanitize_file_name(name: &str, opts: &SanitizeOptions) -> String {
     let max = opts.max_bytes.clamp(8, MAX_FILE_NAME_BYTES);
     let cleaned = strip_illegal(name, &opts.replacement);
-    let mut s = cleaned.trim_matches([' ', '\u{a0}', '\t']).trim_end_matches(['.', ' ']).to_owned();
+    // Trim again after removing illegal characters: `"*\u{2000}A"` only exposes its leading
+    // space once the `*` is gone. Trailing dots and any whitespace go together, so the result
+    // is stable under a second pass.
+    let mut s = cleaned
+        .trim_start_matches(char::is_whitespace)
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_owned();
     if s.trim_start_matches('.').is_empty() {
         return fallback(opts, max);
     }
@@ -323,6 +329,13 @@ mod tests {
         assert_eq!(sanitize_relative_path("con/nul", &o), PathBuf::from("_con/_nul"));
         assert_eq!(sanitize_relative_path("", &o), PathBuf::new());
         assert_eq!(sanitize_relative_path("..", &o), PathBuf::new());
+    }
+
+    #[test]
+    fn whitespace_exposed_by_removed_characters_is_trimmed() {
+        assert_eq!(s("*\u{2000}A"), "A");
+        assert_eq!(s("a .\u{2000}."), "a");
+        assert_eq!(s(&s("a .\u{2000}.")), "a");
     }
 
     proptest! {

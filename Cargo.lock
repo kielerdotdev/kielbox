@@ -4449,6 +4449,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "name-pattern"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "fs4 0.13.1",
+ "proptest",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "ndk"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8733,6 +8746,7 @@ dependencies = [
  "httpdate",
  "indexmap",
  "mime_guess",
+ "name-pattern",
  "percent-encoding",
  "proptest",
  "rand 0.9.5",
@@ -10225,11 +10239,11 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "directories",
- "fs4 0.13.1",
  "image",
  "image-editor",
  "image-effects",
  "image-types",
+ "name-pattern",
  "proptest",
  "qrcode",
  "rusqlite",
@@ -10240,7 +10254,6 @@ dependencies = [
  "thiserror 2.0.21",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
- "unicode-segmentation",
  "winapi-util",
 ]
 

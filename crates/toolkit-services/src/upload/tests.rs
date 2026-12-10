@@ -188,6 +188,51 @@ fn bytes_uploads_use_the_given_name_and_mime() {
 }
 
 #[test]
+fn uploads_go_through_the_configured_proxy_with_its_keyring_password() {
+    // The mock plays the proxy; the uploader's host does not exist.
+    let proxy = TestServer::start();
+    proxy.mount(
+        Mock::given(method("PUT"))
+            .and(path("/up/note.txt"))
+            // base64("me:pw")
+            .and(header("proxy-authorization", "Basic bWU6cHc="))
+            .respond_with(ResponseTemplate::new(201)),
+    );
+    let cfg = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(InMemorySecretStore::new());
+    secrets.set("proxy", "pw").unwrap();
+    let toml_text = format!(
+        "[uploaders.web]\ntype = \"http\"\nurl = \"http://target.invalid/up/{{filename}}\"\n\
+         [network.proxy]\nmode = \"manual\"\nurl = \"{}\"\nusername = \"me\"\npassword = \"keyring:proxy\"\n",
+        proxy.url()
+    );
+    let svc = service(&toml_text, cfg.path(), secrets.clone(), &no_retry());
+    let req = UploadRequest {
+        destination: "web",
+        kind: DestinationType::Text,
+        file_name: "note.txt",
+        mime: "text/plain",
+        source: UploadSource::Bytes(b"hello"),
+    };
+    svc.upload(&req, &|_| {}, &CancelToken::new()).unwrap();
+    assert_eq!(proxy.requests().len(), 1);
+
+    // A refresh with other proxy settings drops the old transport.
+    let mut direct = settings(&toml_text);
+    direct.network.proxy.mode = workflows::settings::ProxyMode::None;
+    let refreshed = svc.refreshed(&direct, cfg.path());
+    assert!(refreshed.upload(&req, &|_| {}, &CancelToken::new()).is_err(), "no proxy, no host");
+    assert_eq!(proxy.requests().len(), 1);
+
+    // A missing password fails the upload with a clear message instead of going out
+    // unauthenticated.
+    secrets.delete("proxy").unwrap();
+    let svc = service(&toml_text, cfg.path(), secrets, &no_retry());
+    let e = svc.upload(&req, &|_| {}, &CancelToken::new()).unwrap_err();
+    assert!(e.to_string().contains("not in the credential store"), "{e}");
+}
+
+#[test]
 fn secrets_are_resolved_from_the_store_at_upload_time() {
     let mock = TestServer::start();
     mock.mount(

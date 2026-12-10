@@ -65,16 +65,15 @@ impl fmt::Debug for CloudClient {
     }
 }
 
-fn build_clients(no_proxy: bool) -> Result<(reqwest::Client, reqwest::Client), CloudError> {
+fn build_clients(
+    proxy: &upload::ResolvedProxy,
+) -> Result<(reqwest::Client, reqwest::Client), CloudError> {
     let build = |api| {
-        let mut b = upload::http::client_builder()
+        let mut b = upload::http::client_builder_with(proxy)
             .map_err(|e| CloudError::config(e.to_string()))?
             .redirect(reqwest::redirect::Policy::none());
         if api {
             b = b.timeout(API_TIMEOUT);
-        }
-        if no_proxy {
-            b = b.no_proxy();
         }
         b.build()
             .map_err(|e| CloudError::config(format!("could not build HTTP client: {e}")))
@@ -134,7 +133,7 @@ impl CloudClient {
             let p = format!("{}/", base.path());
             base.set_path(&p);
         }
-        let (api, storage) = build_clients(false)?;
+        let (api, storage) = build_clients(&upload::ResolvedProxy::system())?;
         Ok(Self {
             api,
             storage,
@@ -381,7 +380,17 @@ impl CloudClient {
     /// Ignore `HTTP(S)_PROXY` (loopback test servers).
     #[doc(hidden)]
     pub fn without_proxy(mut self) -> Result<Self, CloudError> {
-        (self.api, self.storage) = build_clients(true)?;
+        (self.api, self.storage) = build_clients(&upload::ResolvedProxy::direct())?;
+        Ok(self)
+    }
+
+    /// Use the user's proxy settings for both the API and the storage connections.
+    /// [`ProxyMode::System`](upload::ProxyMode::System) is what [`new`](Self::new) already
+    /// does, so it keeps the clients as they are.
+    pub fn with_proxy(mut self, proxy: &upload::ResolvedProxy) -> Result<Self, CloudError> {
+        if proxy.mode() != upload::ProxyMode::System {
+            (self.api, self.storage) = build_clients(proxy)?;
+        }
         Ok(self)
     }
 }

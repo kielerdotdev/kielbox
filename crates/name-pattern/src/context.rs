@@ -326,6 +326,30 @@ pub enum PatternKind {
     FilePath,
     /// Free text: no sanitising, `%n` is a newline.
     Text,
+    /// Free text where `%n` is not special (it is treated like an unknown token): URLs,
+    /// object keys and other single-line values.
+    PlainText,
+}
+
+/// What `%t` / `%pn` produce when the window title / process name is not known.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum MissingInputs {
+    /// Nothing (file names should not contain a placeholder).
+    #[default]
+    Empty,
+    /// The token as typed, like ShareX custom uploaders when those values are unset.
+    Keep,
+}
+
+/// What `%rf{path}` does when the file cannot be read or has no non-empty line.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum RandomFileErrors {
+    /// Fail the render ([`PatternError::RandomFile`](super::PatternError::RandomFile) /
+    /// [`PatternError::EmptyRandomFile`](super::PatternError::EmptyRandomFile)).
+    #[default]
+    Fail,
+    /// Insert nothing, like ShareX.
+    Empty,
 }
 
 /// Rendering knobs.
@@ -338,11 +362,21 @@ pub struct RenderOptions {
     pub max_name_len: Option<usize>,
     /// Truncate `%t` to this many grapheme clusters (ShareX `MaxTitleLength`).
     pub max_title_len: Option<usize>,
+    /// `%t` / `%pn` without a value.
+    pub missing_inputs: MissingInputs,
+    /// `%rf{path}` failures.
+    pub random_file_errors: RandomFileErrors,
 }
 
 impl Default for RenderOptions {
     fn default() -> Self {
-        Self { unknown: UnknownTokens::Keep, max_name_len: None, max_title_len: Some(50) }
+        Self {
+            unknown: UnknownTokens::Keep,
+            max_name_len: None,
+            max_title_len: Some(50),
+            missing_inputs: MissingInputs::Empty,
+            random_file_errors: RandomFileErrors::Fail,
+        }
     }
 }
 

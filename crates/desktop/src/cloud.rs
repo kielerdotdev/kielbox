@@ -306,6 +306,8 @@ pub enum Command {
     Configure {
         url: String,
         share_days: u32,
+        /// Proxy for both the API and storage connections.
+        proxy: upload::ProxyConfig,
     },
     /// Call `/api/me`. With `credentials`, those are tried first and saved if they work;
     /// without, the saved ones are used.
@@ -575,6 +577,7 @@ struct Worker {
     queued_spans: std::collections::HashMap<PathBuf, tracing::Span>,
     settings: Settings,
     pending_settings: Option<Settings>,
+    proxy: upload::ProxyConfig,
     test_cancel: Option<CancellationToken>,
     client: Option<Arc<CloudClient>>,
     cancel: Option<CancellationToken>,
@@ -611,6 +614,7 @@ async fn run(
             share_days: 7,
         },
         pending_settings: None,
+        proxy: upload::ProxyConfig::default(),
         test_cancel: None,
         client: None,
         cancel: None,
@@ -682,7 +686,13 @@ impl Worker {
 
     fn command(&mut self, command: Command) {
         match command {
-            Command::Configure { url, share_days } => {
+            Command::Configure { url, share_days, proxy } => {
+                if proxy != self.proxy {
+                    // The next request builds a client with the new proxy; a running upload
+                    // keeps the client it started with.
+                    self.proxy = proxy;
+                    self.client = None;
+                }
                 let url = normalize_url(&url).unwrap_or_default();
                 if self.pending_settings.is_none() && self.settings.url == url {
                     self.settings.share_days = share_days;
@@ -747,7 +757,13 @@ impl Worker {
             return Ok(client.clone());
         }
         let creds = self.saved_credentials(&self.settings.url)?;
-        let client = Arc::new(build_client(&self.make_client, &self.settings.url, creds)?);
+        let client = Arc::new(build_client(
+            &self.make_client,
+            &self.settings.url,
+            creds,
+            &self.proxy,
+            &*self.secrets.store,
+        )?);
         self.client = Some(client.clone());
         Ok(client)
     }
@@ -836,6 +852,7 @@ impl Worker {
             }
         };
         let make = self.make_client.clone();
+        let proxy = self.proxy.clone();
         let secrets = self.secrets.clone();
         let done = self.done.clone();
         let cancel = CancellationToken::new();
@@ -843,7 +860,8 @@ impl Worker {
         self.tasks.spawn(
             async move {
                 let checked = async {
-                    let client = build_client(&make, &url, credentials.clone())?;
+                    let client =
+                        build_client(&make, &url, credentials.clone(), &proxy, &*secrets.store)?;
                     client.me().await.map_err(|e| e.to_string())
                 };
                 let result = tokio::select! {
@@ -1206,17 +1224,21 @@ fn build_client(
     make: &ClientFactory,
     url: &str,
     credentials: Credentials,
+    proxy: &upload::ProxyConfig,
+    secrets: &dyn upload::SecretStore,
 ) -> Result<CloudClient, String> {
     if url.trim().is_empty() {
         return Err("Add the cloud address in Settings, Cloud.".into());
     }
     let base_url = url::Url::parse(url.trim())
         .map_err(|_| "The cloud address is not a valid URL.".to_owned())?;
+    let proxy = proxy.resolve(Some(secrets)).map_err(|e| e.to_string())?;
     make(CloudConfig {
         base_url,
         client_id: credentials.client_id,
         client_secret: credentials.client_secret,
     })
+    .and_then(|client| client.with_proxy(&proxy))
     .map_err(|e| e.to_string())
 }
 

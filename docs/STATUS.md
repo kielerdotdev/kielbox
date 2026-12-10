@@ -18,7 +18,7 @@ recording, project, settings and installation formats.
 | Images | Existing annotation actor, all tool choices, drag input, text labels, crop, rotate, undo/redo, image/project save. Curved lines/arrows (drag the middle handle), smart eraser, canvas growth past the edges (switchable), smart padding and saved effect presets with text/logo watermarks |
 | Disk | Existing cancellable directory/NTFS scanner, progress, directory navigation and size bars |
 | Utilities | 17 task-specific forms, capture handoff, result-bound copy/save/reveal and format selection |
-| Settings | Capture folder, resolution/FPS, audio flags, replay microphone cleanup, tray behavior, shortcuts and updates |
+| Settings | Capture folder, resolution/FPS, audio flags, replay microphone cleanup, tray behavior, shortcuts, updates and network proxy (Cloud and update checks) |
 | Cloud | Background uploads, Cloud settings, library share links and optional auto-upload to a self-hosted Cloudflare library. See [setup](CLOUD.md); Windows and live deployment validation are pending |
 | Packaging | Application-owned DPI manifest, Rune/font licenses, embedded shader metadata; no separate FXC build step |
 

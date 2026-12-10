@@ -1,4 +1,4 @@
-//! Argument templates for `run_command`.
+//! Argument templates for `run_command` and the text of `copy_text`.
 //!
 //! Each argument is expanded **on its own**: `{name}` is replaced by the variable's value and
 //! the result stays *one* argument no matter what it contains (spaces, quotes, `;`, `$(…)`).
@@ -94,6 +94,52 @@ pub fn expand(arg: &str, vars: &TemplateVars) -> Result<String, TemplateError> {
     Ok(out)
 }
 
+/// Variables that only have a value after a successful upload.
+pub const UPLOAD_VARIABLES: &[&str] = &["url", "short_url", "thumbnail_url", "deletion_url"];
+
+/// Ready-made `copy_text` templates, as `(label, template)`. Values are inserted verbatim
+/// (no HTML/BBCode escaping): the result goes to the clipboard, not into a page.
+pub const COPY_TEXT_PRESETS: &[(&str, &str)] = &[
+    ("Markdown image", "![{file_name}]({url})"),
+    ("Markdown link", "[{file_name}]({url})"),
+    ("HTML image", "<img src=\"{url}\" alt=\"{file_name}\">"),
+    ("HTML link", "<a href=\"{url}\">{file_name}</a>"),
+    ("BBCode image", "[img]{url}[/img]"),
+    ("BBCode link", "[url={url}]{file_name}[/url]"),
+    ("URL and deletion link", "{url} (delete: {deletion_url})"),
+];
+
+/// The variable names `template` refers to, in order of appearance (duplicates kept).
+/// Fails like [`expand`] for unknown variables or unbalanced braces, so settings validation
+/// can report a broken template before it runs.
+pub fn variables(template: &str) -> Result<Vec<String>, TemplateError> {
+    let probe = TemplateVars {
+        path: Some(String::new()),
+        dir: Some(String::new()),
+        file_name: Some(String::new()),
+        url: Some(String::new()),
+        short_url: Some(String::new()),
+        thumbnail_url: Some(String::new()),
+        deletion_url: Some(String::new()),
+    };
+    expand(template, &probe)?;
+    let mut names = Vec::new();
+    let mut chars = template.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' if chars.peek() == Some(&'{') => {
+                chars.next();
+            }
+            '}' if chars.peek() == Some(&'}') => {
+                chars.next();
+            }
+            '{' => names.push(chars.by_ref().take_while(|n| *n != '}').collect()),
+            _ => {}
+        }
+    }
+    Ok(names)
+}
+
 /// Expands every argument, failing on the first error.
 pub fn expand_all(args: &[String], vars: &TemplateVars) -> Result<Vec<String>, TemplateError> {
     args.iter().map(|a| expand(a, vars)).collect()
@@ -160,6 +206,24 @@ mod tests {
         assert!(expand_all(&args, &vars()).is_err());
         let args = vec!["a".to_owned(), "{url}".to_owned()];
         assert_eq!(expand_all(&args, &vars()).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn variables_are_listed_and_checked() {
+        assert_eq!(variables("[{file_name}]({url}) {{url}}").unwrap(), ["file_name", "url"]);
+        assert_eq!(variables("plain").unwrap(), Vec::<String>::new());
+        assert!(matches!(variables("{nope}"), Err(TemplateError::UnknownVariable(..))));
+        assert!(matches!(variables("{url"), Err(TemplateError::Unbalanced(_))));
+    }
+
+    #[test]
+    fn presets_are_valid_and_use_the_url() {
+        for (label, t) in COPY_TEXT_PRESETS {
+            let names = variables(t).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert!(names.iter().any(|n| n == "url"), "{label}");
+        }
+        let md = COPY_TEXT_PRESETS.iter().find(|(l, _)| *l == "Markdown image").unwrap().1;
+        assert_eq!(expand(md, &vars()).unwrap(), "![my shot.png](https://x.example/a?b=1&c=2)");
     }
 
     #[test]

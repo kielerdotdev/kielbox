@@ -24,6 +24,7 @@ pub mod nameparser;
 #[cfg(feature = "oauth")]
 pub mod oauth;
 pub mod progress;
+pub mod proxy;
 pub mod retry;
 #[cfg(feature = "s3")]
 pub mod s3;
@@ -38,7 +39,8 @@ pub mod util;
 
 pub use context::UploadContext;
 pub use error::UploadError;
-pub use http::{RAW_RESPONSE_LIMIT, build_http_client};
+pub use http::{RAW_RESPONSE_LIMIT, build_http_client, build_http_client_with};
+pub use proxy::{ProxyConfig, ProxyMode, ResolvedProxy};
 pub use progress::{NullProgress, ProgressSink, ThrottledProgress};
 pub use retry::{Jitter, RetryPolicy, RetryingUploader};
 pub use secrets::{InMemorySecretStore, SecretError, SecretStore};

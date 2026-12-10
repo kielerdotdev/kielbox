@@ -9,13 +9,14 @@
 //! * **Strict save.** [`Settings::save`] refuses to write settings that
 //!   [`validate`](Settings::validate) reports errors for (notably plain-text secrets), and
 //!   writes atomically (temp file + `fsync` + rename), so a crash never leaves a truncated
-//!   file.
+//!   file. The replaced file is kept as `.bak` (and a weekly copy); see [`backup`].
 //! * **Versioned.** The file has a `version`; older files are migrated on load (with a
 //!   `.vN.bak` copy of the original), newer files are refused untouched. See [`migrate`].
 //! * **Opaque uploader config.** `[uploaders.<name>]` tables are kept as raw TOML so the
 //!   upload crate owns their schema. Secrets are referenced as `keyring:<name>`, never
 //!   stored.
 
+pub mod backup;
 mod destinations;
 mod hotkey;
 mod io;
@@ -40,11 +41,13 @@ pub(crate) use io::atomic_write_with;
 pub use migrate::{CURRENT_VERSION, MigrateError};
 pub use model::{
     CaptureSettings, FolderPolicy, General, HdrConfig, HistorySettings, Hotkeys, ImageFormatKind,
-    PostFileSettings, TonemapOperator, TypeSubfolders,
+    NetworkSettings, PostFileSettings, ProxyMode, ProxySettings, TonemapOperator, TypeSubfolders,
 };
 pub use paths::{CONFIG_DIR_ENV, Paths, PathsError};
 pub use validate::{KEYRING_PREFIX, Severity, ValidationIssue};
-pub use workflow::{AfterCapture, AfterUpload, InputKind, Trigger, Workflow, builtin_workflows};
+pub use workflow::{
+    AfterCapture, AfterUpload, InputKind, Trigger, Workflow, WorkflowOverrides, builtin_workflows,
+};
 
 /// Everything that can go wrong loading or saving settings.
 #[derive(Debug, thiserror::Error)]
@@ -106,6 +109,13 @@ pub struct Settings {
     /// Saved effect chains (watermarks, borders, ...) for the editor and `apply_effects`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub effect_presets: Vec<image_effects::EffectPreset>,
+    /// Proxy and other network behaviour. Omitted from the file while it is the default.
+    #[serde(skip_serializing_if = "is_default_network")]
+    pub network: NetworkSettings,
+}
+
+fn is_default_network(n: &NetworkSettings) -> bool {
+    *n == NetworkSettings::default()
 }
 
 impl Default for Settings {
@@ -121,6 +131,7 @@ impl Default for Settings {
             workflows: builtin_workflows(),
             hotkeys: Hotkeys::default(),
             effect_presets: Vec::new(),
+            network: NetworkSettings::default(),
         }
     }
 }
@@ -251,37 +262,54 @@ impl Settings {
         Ok(loaded)
     }
 
-    /// Like [`load`](Self::load), but a file that cannot be *parsed* is moved aside to
-    /// `<file>.corrupt-<unix time>` and defaults are returned with a warning, so a broken
-    /// hand edit never stops the app from starting. Files from a *newer* ssx and I/O errors
-    /// are still reported as errors (those must not be clobbered).
+    /// Like [`load`](Self::load), but a file that cannot be *parsed* never stops the app from
+    /// starting: it is moved aside to `<file>.corrupt-<unix time>` (kept, never deleted), and
+    /// the newest readable backup (`.bak`, then the weekly copy; see [`backup`]) is restored
+    /// in its place. Only if no backup is readable are defaults returned. Either way a warning
+    /// says what happened and is also logged. Files from a *newer* ssx and I/O errors are
+    /// still reported as errors (those must not be clobbered).
     pub fn load_or_recover(path: &Path) -> Result<Loaded, SettingsError> {
-        match Self::load(path) {
-            Err(SettingsError::Parse { message, .. }) => {
-                let stamp = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs());
-                let aside = path.with_file_name(format!(
-                    "{}.corrupt-{stamp}",
-                    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-                ));
-                std::fs::rename(path, &aside)
-                    .map_err(|source| SettingsError::Io { path: path.to_path_buf(), source })?;
-                Ok(Loaded {
-                    settings: Settings::default(),
-                    warnings: vec![format!(
-                        "settings file was unreadable ({message}); it was moved to {} and defaults are in use",
-                        aside.display()
-                    )],
-                    migrated_from: None,
-                    existed: true,
-                })
+        let message = match Self::load(path) {
+            Err(SettingsError::Parse { message, .. }) => message,
+            other => return other,
+        };
+        let aside = backup::move_aside(path, std::time::SystemTime::now())
+            .map_err(|source| SettingsError::Io { path: path.to_path_buf(), source })?;
+        let unreadable = format!(
+            "settings file was unreadable ({message}); it was moved to {}",
+            aside.display()
+        );
+        for candidate in backup::candidates(path) {
+            let Ok(text) = std::fs::read_to_string(&candidate) else { continue };
+            if Self::from_toml_str(&text).is_err() {
+                tracing::warn!(backup = %candidate.display(), "settings backup is unreadable too");
+                continue;
             }
-            other => other,
+            if let Err(e) = atomic_write(path, text.as_bytes()) {
+                tracing::warn!(backup = %candidate.display(), error = %e, "cannot restore settings backup");
+                continue;
+            }
+            // `load` migrates an older backup in place, like any other file.
+            if let Ok(mut loaded) = Self::load(path) {
+                let warning =
+                    format!("{unreadable} and the backup {} was restored", candidate.display());
+                tracing::warn!("{warning}");
+                loaded.warnings.insert(0, warning);
+                return Ok(loaded);
+            }
         }
+        let warning = format!("{unreadable}; no readable backup was found, so defaults are in use");
+        tracing::warn!("{warning}");
+        Ok(Loaded {
+            settings: Settings::default(),
+            warnings: vec![warning],
+            migrated_from: None,
+            existed: true,
+        })
     }
 
-    /// Validates and atomically writes to `path`. Warnings do not block saving.
+    /// Validates and atomically writes to `path`, keeping the replaced file as a backup (see
+    /// [`backup`]). Warnings do not block saving.
     pub fn save(&self, path: &Path) -> Result<(), SettingsError> {
         let issues: Vec<_> =
             self.validate().into_iter().filter(|i| i.severity == Severity::Error).collect();
@@ -289,6 +317,9 @@ impl Settings {
             return Err(SettingsError::Invalid { issues });
         }
         let text = self.to_toml_string()?;
+        for problem in backup::rotate_before_save(path, &text, std::time::SystemTime::now()) {
+            tracing::warn!("settings backup: {problem}");
+        }
         atomic_write(path, text.as_bytes())
             .map_err(|source| SettingsError::Io { path: path.to_path_buf(), source })
     }

@@ -313,7 +313,9 @@ fn poll(st: &mut State, cx: &mut Cx<'_>, ctx: &egui::Context) {
             }
             SecretMsg::Stored { uploader, field, name, result } => match result {
                 Ok(()) => {
-                    if let Some(table) = cx.settings.uploaders.get_mut(&uploader) {
+                    if uploader == PROXY_OWNER {
+                        cx.settings.network.proxy.password = reference_for(&name);
+                    } else if let Some(table) = cx.settings.uploaders.get_mut(&uploader) {
                         set_text(table, &field, &reference_for(&name));
                     }
                     st.presence.insert(name, Ok(true));
@@ -329,7 +331,9 @@ fn poll(st: &mut State, cx: &mut Cx<'_>, ctx: &egui::Context) {
             },
             SecretMsg::Deleted { uploader, field, name, result } => match result {
                 Ok(()) => {
-                    if let Some(table) = cx.settings.uploaders.get_mut(&uploader) {
+                    if uploader == PROXY_OWNER {
+                        cx.settings.network.proxy.password.clear();
+                    } else if let Some(table) = cx.settings.uploaders.get_mut(&uploader) {
                         set_text(table, &field, "");
                     }
                     st.presence.remove(&name);
@@ -808,8 +812,13 @@ fn secret_field(
             });
             let can = !input.is_empty() && !st.secret_slot.running();
             if ui_kit::button_if(ui, "Store secret", can, "Type the value first").clicked() {
-                let name =
-                    secret_name.clone().unwrap_or_else(|| default_secret_name(uploader, spec.key));
+                let name = secret_name.clone().unwrap_or_else(|| {
+                    if uploader == PROXY_OWNER {
+                        PROXY_SECRET_NAME.to_owned()
+                    } else {
+                        default_secret_name(uploader, spec.key)
+                    }
+                });
                 let (v, value) = (vault.clone(), std::mem::take(input));
                 let (u, f) = (uploader.to_owned(), spec.key.to_owned());
                 st.secret_slot.start(cx.wake, move || {
@@ -1019,6 +1028,67 @@ fn defaults(ui: &mut Ui, st: &mut State, cx: &mut Cx<'_>) {
                     cx.settings.post_file.max_parallel_uploads = n;
                 }
             });
+    });
+    proxy_card(ui, st, cx, &issues);
+}
+
+/// Owner of the proxy password in secret messages; not a valid uploader name, so it never
+/// collides with one.
+const PROXY_OWNER: &str = "<network.proxy>";
+/// Credential-store name for a newly stored proxy password.
+const PROXY_SECRET_NAME: &str = "network-proxy-password";
+
+fn proxy_card(ui: &mut Ui, st: &mut State, cx: &mut Cx<'_>, issues: &crate::validation::Issues) {
+    use workflows::settings::ProxyMode;
+    ui_kit::card(ui, Some("Proxy"), |ui| {
+        ui_kit::hint(
+            ui,
+            "Used for uploads and URL shortening. System follows the operating system and the HTTPS_PROXY / NO_PROXY environment variables. NTLM and Kerberos proxies are not supported.",
+        );
+        ui.add_space(6.0);
+        let p = &mut cx.settings.network.proxy;
+        Field::new("Proxy").issues(issues, "network.proxy.mode").show(ui, |ui| {
+            let opts =
+                [(ProxyMode::System, "System"), (ProxyMode::None, "None"), (ProxyMode::Manual, "Manual")];
+            if let Some(m) = ui_kit::segmented_row(ui, p.mode, &opts) {
+                p.mode = m;
+            }
+        });
+        if p.mode != ProxyMode::Manual {
+            return;
+        }
+        ui.add_space(3.0);
+        Field::new("Address")
+            .issues(issues, "network.proxy.url")
+            .help("http://, https://, socks5:// or socks5h:// (the proxy resolves host names) with host and port.")
+            .show(ui, |ui| {
+                ui_kit::text_input(ui, "Proxy address", &mut p.url, "http://proxy.example:3128", 320.0);
+            });
+        ui.add_space(3.0);
+        Field::new("Bypass")
+            .issues(issues, "network.proxy.bypass")
+            .help("Hosts reached directly, separated by commas, for example localhost,.corp.example")
+            .show(ui, |ui| {
+                ui_kit::text_input(ui, "Proxy bypass list", &mut p.bypass, "localhost", 320.0);
+            });
+        ui.add_space(3.0);
+        Field::new("User name").issues(issues, "network.proxy.username").show(ui, |ui| {
+            ui_kit::text_input(ui, "Proxy user name", &mut p.username, "optional", 220.0);
+        });
+        ui.add_space(3.0);
+        let mut table = toml::Table::new();
+        table.insert("password".into(), toml::Value::String(p.password.clone()));
+        let spec = FieldSpec {
+            key: "password",
+            label: "Proxy password",
+            help: "",
+            kind: FieldKind::Secret,
+            required: false,
+            advanced: false,
+        };
+        Field::new("Password").issues(issues, "network.proxy.password").show(ui, |ui| {
+            secret_field(ui, st, cx, PROXY_OWNER, &spec, &mut table);
+        });
     });
 }
 

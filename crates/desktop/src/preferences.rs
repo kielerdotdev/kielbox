@@ -123,6 +123,9 @@ pub struct Preferences {
     pub annotation_auto_expand: bool,
     /// Image editor: saved effect chains (borders, watermarks, ...), applied in order.
     pub effect_presets: Vec<toolkit::effects::EffectPreset>,
+    /// Proxy for Kielbox Cloud and update checks. A password is only a `keyring:<name>`
+    /// reference into the OS credential store.
+    pub proxy: upload::ProxyConfig,
 }
 pub fn default_hotkeys() -> [String; 7] {
     [
@@ -180,6 +183,7 @@ impl Default for Preferences {
             screencast_countdown: crate::screencast_layout::DEFAULT_COUNTDOWN_SECONDS,
             annotation_auto_expand: true,
             effect_presets: Vec::new(),
+            proxy: upload::ProxyConfig::default(),
         }
     }
 }
@@ -416,12 +420,18 @@ mod tests {
         p.otel_url = "http://localhost:4318".into();
         p.cloud_auto_upload = true;
         p.cloud_share_days = 0;
+        p.proxy = upload::ProxyConfig {
+            mode: upload::ProxyMode::Manual,
+            url: "http://proxy.example:3128".into(),
+            ..Default::default()
+        };
         p.save_to(&path).unwrap();
         let loaded: Preferences = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(loaded.cloud_url, "https://cloud.example.com");
         assert_eq!(loaded.otel_url, "http://localhost:4318");
         assert!(loaded.cloud_auto_upload);
         assert_eq!(loaded.cloud_share_days, 0);
+        assert_eq!(loaded.proxy, p.proxy);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.to_lowercase().contains("secret"));
     }

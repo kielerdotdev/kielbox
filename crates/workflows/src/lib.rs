@@ -24,6 +24,8 @@
 pub mod history;
 pub mod ipc;
 
-pub mod pattern;
+/// Filename and folder patterns; the engine lives in the `name-pattern` crate, which the
+/// uploaders share.
+pub use name_pattern as pattern;
 pub mod settings;
 pub mod workflow;

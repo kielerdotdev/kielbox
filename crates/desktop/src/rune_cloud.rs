@@ -393,6 +393,7 @@ fn configure(preferences: &Preferences) -> Command {
     Command::Configure {
         url: preferences.cloud_url.clone(),
         share_days: preferences.cloud_share_days,
+        proxy: preferences.proxy.clone(),
     }
 }
 

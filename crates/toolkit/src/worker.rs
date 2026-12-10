@@ -452,7 +452,11 @@ struct State {
 impl State {
     fn new(paths: Paths, save_dir: PathBuf, events: mpsc::Sender<Event>) -> Result<Self> {
         paths.ensure()?;
-        let loaded = Settings::load(&paths.settings_file())?;
+        // An unreadable file is kept aside and the newest readable backup restored.
+        let loaded = Settings::load_or_recover(&paths.settings_file())?;
+        for warning in &loaded.warnings {
+            tracing::warn!("{warning}");
+        }
         let mut settings = loaded.settings;
         if !loaded.existed {
             settings.general.save_dir = Some(save_dir);

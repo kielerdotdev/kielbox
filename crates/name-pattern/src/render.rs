@@ -6,7 +6,7 @@ use chrono::{Datelike, Timelike};
 
 use super::{
     PatternError,
-    context::{PatternContext, PatternKind, UnknownTokens},
+    context::{MissingInputs, PatternContext, PatternKind, RandomFileErrors, UnknownTokens},
     parse::{Node, Pattern, Token},
     sanitize::{
         SanitizeOptions, remove_illegal, sanitize_file_name, sanitize_relative_path,
@@ -51,7 +51,7 @@ impl Pattern {
         let raw = self.render_raw(ctx, kind)?;
         let opts = SanitizeOptions::default();
         Ok(match kind {
-            PatternKind::Text => raw,
+            PatternKind::Text | PatternKind::PlainText => raw,
             PatternKind::FileName => {
                 let mut name = sanitize_file_name(&raw, &opts);
                 if let Some(max) = ctx.options.max_name_len.filter(|m| *m > 0) {
@@ -139,12 +139,19 @@ impl Pattern {
                     }
                     Token::WeekOfYear => out.push_str(&now.iso_week().week().to_string()),
                     Token::Unix => out.push_str(&now.timestamp().to_string()),
-                    Token::WindowTitle => {
-                        let max = ctx.options.max_title_len.filter(|m| *m > 0);
-                        out.push_str(&window_text(ctx.inputs.window_title.as_deref(), max, kind));
-                    }
-                    Token::ProcessName => {
-                        out.push_str(&window_text(ctx.inputs.process_name.as_deref(), None, kind));
+                    Token::WindowTitle | Token::ProcessName => {
+                        let (value, max, raw) = if *tok == Token::WindowTitle {
+                            let max = ctx.options.max_title_len.filter(|m| *m > 0);
+                            (ctx.inputs.window_title.as_deref(), max, "%t")
+                        } else {
+                            (ctx.inputs.process_name.as_deref(), None, "%pn")
+                        };
+                        match value {
+                            None if ctx.options.missing_inputs == MissingInputs::Keep => {
+                                out.push_str(raw);
+                            }
+                            _ => out.push_str(&window_text(value, max, kind)),
+                        }
                     }
                     Token::UserName => out.push_str(&ctx.env.user_name()),
                     Token::UserDomain => out.push_str(&ctx.env.user_domain()),
@@ -194,19 +201,11 @@ impl Pattern {
                     }
                     Token::Adjective => out.push_str(&title_case(pick(ADJECTIVES, ctx))),
                     Token::Animal => out.push_str(&title_case(pick(ANIMALS, ctx))),
-                    Token::RandomFile(path) => {
-                        let lines =
-                            ctx.env.read_lines(std::path::Path::new(path)).map_err(|source| {
-                                PatternError::RandomFile { path: path.clone(), source }
-                            })?;
-                        let lines: Vec<&str> =
-                            lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
-                        if lines.is_empty() {
-                            return Err(PatternError::EmptyRandomFile(path.clone()));
-                        }
-                        let i = ctx.rng.below(lines.len() as u64) as usize;
-                        out.push_str(lines.get(i).copied().unwrap_or_default());
-                    }
+                    Token::RandomFile(path) => match random_line(path, ctx) {
+                        Ok(line) => out.push_str(&line),
+                        Err(_) if ctx.options.random_file_errors == RandomFileErrors::Empty => {}
+                        Err(e) => return Err(e),
+                    },
                     Token::Guid { upper } => {
                         let g = guid(ctx.rng.next_u64(), ctx.rng.next_u64());
                         out.push_str(&if *upper { g.to_uppercase() } else { g });
@@ -216,6 +215,19 @@ impl Pattern {
         }
         Ok(out)
     }
+}
+
+fn random_line(path: &str, ctx: &PatternContext<'_>) -> Result<String, PatternError> {
+    let lines = ctx
+        .env
+        .read_lines(std::path::Path::new(path))
+        .map_err(|source| PatternError::RandomFile { path: path.to_owned(), source })?;
+    let lines: Vec<&str> = lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+    if lines.is_empty() {
+        return Err(PatternError::EmptyRandomFile(path.to_owned()));
+    }
+    let i = ctx.rng.below(lines.len() as u64) as usize;
+    Ok(lines.get(i).copied().unwrap_or_default().to_owned())
 }
 
 fn pick<'a>(list: &'a [&'a str], ctx: &PatternContext<'_>) -> &'a str {
@@ -237,7 +249,7 @@ fn window_text(text: Option<&str>, max_graphemes: Option<usize>, kind: PatternKi
     let Some(text) = text else { return String::new() };
     let mut s: String =
         text.trim().chars().map(|c| if c.is_whitespace() { '_' } else { c }).collect();
-    if kind != PatternKind::Text {
+    if !matches!(kind, PatternKind::Text | PatternKind::PlainText) {
         s = remove_illegal(&s);
     }
     match max_graphemes {

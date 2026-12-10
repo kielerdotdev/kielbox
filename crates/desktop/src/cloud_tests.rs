@@ -270,6 +270,7 @@ fn rig_at(api: &MockServer, with_token: bool, grace: Duration, state_path: Optio
     assert!(handle.send(Command::Configure {
         url: api.uri(),
         share_days: 7,
+        proxy: Default::default(),
     }));
     Rig {
         handle,
@@ -844,6 +845,7 @@ async fn uploads_fail_clearly_without_an_address_or_a_token() {
     rig.handle.send(Command::Configure {
         url: String::new(),
         share_days: 7,
+        proxy: Default::default(),
     });
     rig.wait("disconnected", |e| {
         matches!(e, Event::Credentials { saved_in: None })
