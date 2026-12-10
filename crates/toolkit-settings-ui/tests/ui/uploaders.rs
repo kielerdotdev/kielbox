@@ -467,3 +467,30 @@ fn file_upload_options_edit_the_settings() {
     click(&mut h, "Open the editor for image files");
     assert_ne!(working(&h).post_file.images_through_editor, before.images_through_editor);
 }
+
+#[test]
+fn the_proxy_is_chosen_on_the_defaults_tab_and_its_password_goes_to_the_vault() {
+    let vault = Arc::new(MemoryVault::keyring());
+    let v = vault.clone();
+    let (app, fx) = app_custom(Page::Uploaders, Settings::default(), move |host, _| host.vault = v);
+    let mut h = window(app, vec2(1120.0, 2400.0));
+    click(&mut h, "Defaults");
+    assert!(!has_exact(&h, "Proxy address"), "System needs no address");
+    click(&mut h, "Manual");
+    assert!(has(&h, "a manual proxy needs an address"));
+    set_text(&mut h, "Proxy address", "socks5h://127.0.0.1:1080");
+    set_text(&mut h, "Proxy user name", "me");
+    set_text(&mut h, "Proxy password (new value)", "proxy-pass-123");
+    click(&mut h, "Store secret");
+    wait_busy(&mut h, 10);
+    assert_eq!(vault.store().get("network-proxy-password").unwrap().as_deref(), Some("proxy-pass-123"));
+    let p = working(&h).network.proxy;
+    assert_eq!(p.mode, workflows::settings::ProxyMode::Manual);
+    assert_eq!(p.url, "socks5h://127.0.0.1:1080");
+    assert_eq!(p.password, "keyring:network-proxy-password");
+    assert!(!h.state().model.current_issues().blocks_save());
+    click(&mut h, "Apply");
+    let on_disk = std::fs::read_to_string(fx.settings_file()).unwrap();
+    assert!(on_disk.contains("[network.proxy]") && !on_disk.contains("proxy-pass-123"), "{on_disk}");
+    assert!(working(&h).uploaders.is_empty(), "the secret did not land in an uploader table");
+}
