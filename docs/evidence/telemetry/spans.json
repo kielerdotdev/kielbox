@@ -159,12 +159,5 @@
     "n": 4,
     "errors": 0,
     "max_ms": 0.144944
-  },
-  {
-    "ServiceName": "kielbox-cloud",
-    "SpanName": "cloud.request",
-    "n": 1,
-    "errors": 0,
-    "max_ms": 3
   }
 ]

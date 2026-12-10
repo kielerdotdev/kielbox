@@ -37,26 +37,6 @@
 .landing-34{display: block; width: 100%; aspect-ratio: 1333 / 798; overflow: hidden; border-radius: 8px; border: 1px solid rgba(255,255,255,0.08)}
 .landing-35{font-size: 15px; line-height: 22px; color: #a8a8a8; text-wrap: pretty}
 .landing-36{color: #f2f2f2; font-weight: 500}
-.landing-37{box-sizing: border-box; max-width: 1184px; margin: 0 auto; padding: 96px clamp(16px, 3vw, 32px); display: flex; flex-wrap: wrap; align-items: center; gap: 48px 64px}
-.landing-38{flex: 1 1 380px; min-width: 0; display: flex; flex-direction: column; gap: 20px}
-.landing-39{display: flex; flex-direction: column; gap: 12px}
-.landing-40{margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 12px; font-size: 15px; line-height: 22px}
-.landing-41{display: flex; gap: 10px}
-.landing-42{flex: none; margin-top: 3px}
-.landing-43{flex: 1 1 380px; min-width: 0; display: flex; flex-direction: column; border-radius: 12px; background: #1d1d1d; border: 1px solid rgba(255,255,255,0.08)}
-.landing-44{display: flex; flex-direction: column; gap: 12px; padding: 20px}
-.landing-45{font-size: 15px; line-height: 20px; font-weight: 600}
-.landing-46{padding: 12px; border-radius: 8px; background: #141414; border: 1px solid rgba(255,255,255,0.08); font-family: 'Geist Mono', ui-monospace, monospace; font-size: 12.5px; line-height: 18px; word-break: break-all}
-.landing-47{display: flex; align-items: center; gap: 12px; padding: 14px 20px; border-top: 1px solid rgba(255,255,255,0.08)}
-.landing-48{flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px}
-.landing-49{display: flex; align-items: center; gap: 8px}
-.landing-50{font-size: 13px; line-height: 16px; font-weight: 500}
-.landing-51{padding: 1px 7px; border-radius: 999px; background: rgba(73,201,112,0.14); color: #5bd27e; font-size: 12px; line-height: 16px; font-weight: 500}
-.landing-52{font-size: 12.5px; line-height: 18px; color: #a8a8a8}
-.landing-53{font-size: 13px; line-height: 16px; font-weight: 500; color: #f29b96}
-.landing-54{font-size: 13px; line-height: 16px; font-weight: 500; color: #a8a8a8}
-.landing-55{padding: 1px 7px; border-radius: 999px; background: #2f2f2f; color: #c4c4c4; font-size: 12px; line-height: 16px; font-weight: 500}
-.landing-56{font-size: 12.5px; line-height: 18px; color: #8f8f8f}
 .landing-57{box-sizing: border-box; max-width: 1184px; margin: 0 auto; padding: 96px clamp(16px, 3vw, 32px); display: flex; flex-direction: column; align-items: center; gap: 24px; text-align: center}
 .landing-58{max-width: 600px; display: flex; flex-direction: column; gap: 12px}
 .landing-59{box-sizing: border-box; max-width: 1184px; margin: 0 auto; padding: 24px clamp(16px, 3vw, 32px) 32px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 24px; font-size: 13px; line-height: 20px; color: #8f8f8f}

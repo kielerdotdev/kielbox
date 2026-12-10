@@ -25,13 +25,10 @@ Verified through the native UI:
   `OTEL_EXPORTER_OTLP_ENDPOINT` remained set as adversarial environment inputs.
   Maple's trace count remained **207 before and 207 after** this disabled run.
 
-Also ran the real Cloudflare Worker dispatcher in its Worker test runtime,
-with an explicitly configured local Maple endpoint. `/api/me` returned 200 and
-Maple stored a `kielbox-cloud` server span with route and response status.
-The separate Rust client integration test verifies outgoing W3C parentage.
-
 The queries in `spans.json` and `signals.json` are direct results from Maple's
-embedded store. The PNGs show the corrected native settings section and Maple's
+embedded store. This run also exercised a self-hosted server companion that has
+since been removed from the repository; its server spans were deleted from both
+files on 2026-12-10, and nothing else in them was changed. The PNGs show the corrected native settings section and Maple's
 Errors page. Older spans from the initial implementation are retained in this
 isolated verification store, including earlier export failures that lacked status.
 
@@ -52,7 +49,7 @@ Findings fixed during this run:
    remain available.
 
 Limits: this Linux host has no NVIDIA GPU or Windows runtime. Successful NVENC
-encoding, Windows screen capture/replay and a native Windows cloud-upload flow
+encoding, Windows screen capture/replay and native Windows uploads
 were not certified by this run. Traces and correlated span events were verified;
 this feature does not currently export separate OTLP metrics or log streams.
 
@@ -68,8 +65,6 @@ Run the automated checks:
 ```sh
 scripts/ci/check-telemetry.sh
 cargo test -p desktop --bin desktop tracing_settings
-KIELBOX_MAPLE_ENDPOINT=http://127.0.0.1:14318 npm --prefix cloud test -- test/telemetry.test.ts
 ```
 
-The live Maple test is skipped unless `KIELBOX_MAPLE_ENDPOINT` is supplied.
 Stop the application and Maple normally to flush pending spans, then stop Xvfb.
