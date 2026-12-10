@@ -122,7 +122,8 @@ impl ToolId {
             Tool::Image => ToolId::Image,
             Tool::Sticker => ToolId::Sticker,
             Tool::Cursor => ToolId::Cursor,
-            Tool::Eraser => ToolId::Eraser,
+            // The egui toolbar has no smart-eraser button yet; it groups with the eraser.
+            Tool::Eraser | Tool::SmartEraser => ToolId::Eraser,
             Tool::Blur => ToolId::Blur,
             Tool::Pixelate => ToolId::Pixelate,
             Tool::Grid => ToolId::Grid,
