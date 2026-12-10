@@ -67,6 +67,30 @@ async fn me_parses_identity_and_limits() {
 }
 
 #[tokio::test]
+async fn a_manual_proxy_carries_the_api_calls() {
+    let proxy = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "identity":"via-proxy","kind":"service",
+            "limits":{"max_upload_bytes":100,"multipart_threshold":64,"part_size":32}})))
+        .expect(1)
+        .mount(&proxy)
+        .await;
+    let config = upload::ProxyConfig {
+        mode: upload::ProxyMode::Manual,
+        url: proxy.uri(),
+        ..upload::ProxyConfig::default()
+    };
+    // Nothing listens on the deployment's own port: only the proxy can answer.
+    let c = CloudClient::new(cfg("http://localhost:9"))
+        .unwrap()
+        .with_proxy(&config.resolve(None).unwrap())
+        .unwrap();
+    assert_eq!(c.me().await.unwrap().identity, "via-proxy");
+}
+
+#[tokio::test]
 async fn access_login_redirect_maps_to_auth() {
     let api = MockServer::start().await;
     Mock::given(method("GET"))

@@ -18,6 +18,7 @@ use reqwest::{RequestBuilder, StatusCode};
 
 use crate::context::UploadContext;
 use crate::error::UploadError;
+use crate::proxy::ResolvedProxy;
 
 /// Largest response body we buffer (8 MiB).
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -29,12 +30,24 @@ pub const RAW_RESPONSE_LIMIT: usize = 64 * 1024;
 const SNIPPET_CHARS: usize = 300;
 
 /// Build the default shared HTTP client: rustls (ring) + platform verifier, system proxy
-/// settings, a 20 s connect timeout and no overall timeout (uploads may legitimately take
+/// settings (see [`build_http_client_with`] for the configurable proxy), a 20 s connect timeout and no overall timeout (uploads may legitimately take
 /// hours; cancellation is the caller's tool).
 pub fn build_http_client() -> Result<reqwest::Client, UploadError> {
     client_builder()?
         .build()
         .map_err(|e| UploadError::config(format!("could not build HTTP client: {e}")))
+}
+
+/// [`build_http_client`] with the user's proxy settings instead of the system proxy.
+pub fn build_http_client_with(proxy: &ResolvedProxy) -> Result<reqwest::Client, UploadError> {
+    client_builder_with(proxy)?
+        .build()
+        .map_err(|e| UploadError::config(format!("could not build HTTP client: {e}")))
+}
+
+/// [`client_builder`] with `proxy` applied.
+pub fn client_builder_with(proxy: &ResolvedProxy) -> Result<reqwest::ClientBuilder, UploadError> {
+    proxy.apply(client_builder()?)
 }
 
 /// Like [`build_http_client`] but returns the builder for further customisation (tests use

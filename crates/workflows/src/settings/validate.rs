@@ -11,7 +11,8 @@ use std::{collections::BTreeMap, fmt};
 use toml::Value;
 
 use super::{
-    AfterCapture, AfterUpload, Hotkey, InputKind, Settings, Workflow, destinations::DestinationType,
+    AfterCapture, AfterUpload, Hotkey, InputKind, ProxyMode, Settings, Workflow,
+    destinations::DestinationType,
 };
 use crate::{
     pattern::{Pattern, SanitizeOptions, sanitize_file_name, suspicious_tokens},
@@ -94,7 +95,55 @@ pub fn validate(s: &Settings) -> Vec<ValidationIssue> {
     validate_destinations(s, &mut out);
     validate_uploaders(s, &mut out);
     validate_workflows_and_hotkeys(s, &mut out);
+    validate_network(s, &mut out);
     out.0
+}
+
+/// Schemes `upload::proxy` accepts.
+const PROXY_SCHEMES: &[&str] = &["http", "https", "socks5", "socks5h"];
+
+fn validate_network(s: &Settings, out: &mut Sink) {
+    let p = &s.network.proxy;
+    // Checked in every mode: a plain password must never be written, even if unused.
+    if !p.password.is_empty() && !p.password.starts_with(KEYRING_PREFIX) {
+        out.error(
+            "network.proxy.password",
+            format!("looks like a plain-text secret. ssx never stores secrets in the settings file: save it in the OS keyring and put \"{KEYRING_PREFIX}<name>\" here instead"),
+        );
+    }
+    if p.mode != ProxyMode::Manual {
+        return;
+    }
+    let url = p.url.trim();
+    let scheme = url.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
+    let rest = url.split_once("://").map_or("", |(_, r)| r);
+    match scheme {
+        _ if url.is_empty() => out.error(
+            "network.proxy.url",
+            "a manual proxy needs an address, for example http://proxy.example:3128",
+        ),
+        Some(s) if PROXY_SCHEMES.contains(&s.as_str()) => {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            if authority.contains('@') {
+                out.error(
+                    "network.proxy.url",
+                    "do not put credentials in the proxy URL; use network.proxy.username and network.proxy.password",
+                );
+            } else if authority.is_empty() || authority.starts_with(':') {
+                out.error("network.proxy.url", "the proxy URL has no host");
+            }
+        }
+        _ => out.error(
+            "network.proxy.url",
+            format!(
+                "{url:?} is not supported; write scheme://host:port with one of the schemes {}",
+                PROXY_SCHEMES.join(", ")
+            ),
+        ),
+    }
+    if p.password.starts_with(KEYRING_PREFIX) && p.username.trim().is_empty() {
+        out.error("network.proxy.username", "a proxy password needs a user name");
+    }
 }
 
 fn check_pattern(out: &mut Sink, path: &str, src: &str) {
@@ -881,6 +930,34 @@ mod tests {
         s.workflows = vec![w];
         assert!(find(&errors(&s), "workflows[0].destination.video").is_some());
         let _ = Trigger::default();
+    }
+
+    #[test]
+    fn proxy_checks() {
+        let mut s = Settings::default();
+        s.network.proxy.password = "hunter2".into();
+        assert!(find(&errors(&s), "network.proxy.password").is_some(), "even when unused");
+        s.network.proxy.password = "keyring:proxy".into();
+        s.network.proxy.username = "me".into();
+        assert!(errors(&s).is_empty());
+
+        s.network.proxy.mode = ProxyMode::Manual;
+        for (url, ok) in [
+            ("", false),
+            ("http://proxy:3128", true),
+            ("HTTPS://proxy", true),
+            ("socks5h://127.0.0.1:1080", true),
+            ("proxy:3128", false),
+            ("ftp://proxy", false),
+            ("http://me:pw@proxy:1", false),
+            ("http://:3128", false),
+        ] {
+            s.network.proxy.url = url.into();
+            assert_eq!(find(&errors(&s), "network.proxy.url").is_none(), ok, "{url}");
+        }
+        s.network.proxy.url = "http://proxy:3128".into();
+        s.network.proxy.username.clear();
+        assert!(find(&errors(&s), "network.proxy.username").is_some());
     }
 
     #[test]

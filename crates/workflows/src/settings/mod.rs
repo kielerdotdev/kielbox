@@ -41,7 +41,7 @@ pub(crate) use io::atomic_write_with;
 pub use migrate::{CURRENT_VERSION, MigrateError};
 pub use model::{
     CaptureSettings, FolderPolicy, General, HdrConfig, HistorySettings, Hotkeys, ImageFormatKind,
-    PostFileSettings, TonemapOperator, TypeSubfolders,
+    NetworkSettings, PostFileSettings, ProxyMode, ProxySettings, TonemapOperator, TypeSubfolders,
 };
 pub use paths::{CONFIG_DIR_ENV, Paths, PathsError};
 pub use validate::{KEYRING_PREFIX, Severity, ValidationIssue};
@@ -106,6 +106,13 @@ pub struct Settings {
     pub workflows: Vec<Workflow>,
     /// Global hotkeys not tied to a workflow.
     pub hotkeys: Hotkeys,
+    /// Proxy and other network behaviour. Omitted from the file while it is the default.
+    #[serde(skip_serializing_if = "is_default_network")]
+    pub network: NetworkSettings,
+}
+
+fn is_default_network(n: &NetworkSettings) -> bool {
+    *n == NetworkSettings::default()
 }
 
 impl Default for Settings {
@@ -120,6 +127,7 @@ impl Default for Settings {
             post_file: PostFileSettings::default(),
             workflows: builtin_workflows(),
             hotkeys: Hotkeys::default(),
+            network: NetworkSettings::default(),
         }
     }
 }

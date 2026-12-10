@@ -534,3 +534,21 @@ fn an_older_version_backup_is_migrated_when_restored() {
     assert_eq!(l.settings.general.image_quality, 33);
     assert_eq!(l.migrated_from, Some(0));
 }
+
+#[test]
+fn proxy_settings_round_trip_and_stay_out_of_default_files() {
+    assert!(!Settings::default().to_toml_string().unwrap().contains("network"));
+    let mut s = Settings::default();
+    s.network.proxy = ProxySettings {
+        mode: ProxyMode::Manual,
+        url: "socks5h://127.0.0.1:1080".into(),
+        username: "me".into(),
+        password: "keyring:proxy".into(),
+        bypass: "localhost".into(),
+    };
+    let text = s.to_toml_string().unwrap();
+    assert!(text.contains("[network.proxy]"), "{text}");
+    let back = Settings::from_toml_str(&text).unwrap();
+    assert!(back.warnings.is_empty(), "{:?}", back.warnings);
+    assert_eq!(back.settings.network, s.network);
+}
