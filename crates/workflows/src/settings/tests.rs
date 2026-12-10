@@ -378,3 +378,159 @@ fn hdr_default_is_faithful_and_presets_validate() {
     }
     assert!(HdrConfig::preserve_highlights().knee < 1.0);
 }
+
+// ---- backups ---------------------------------------------------------------------------
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut v: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+fn with_quality(q: u8) -> Settings {
+    let mut s = Settings::default();
+    s.general.image_quality = q;
+    s
+}
+
+fn set_age(path: &Path, age: std::time::Duration) {
+    let f = std::fs::File::options().write(true).open(path).unwrap();
+    f.set_modified(std::time::SystemTime::now() - age).unwrap();
+}
+
+#[test]
+fn first_save_makes_no_backup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("settings.toml");
+    with_quality(10).save(&p).unwrap();
+    assert_eq!(names_in(tmp.path()), ["settings.toml"]);
+}
+
+#[test]
+fn save_keeps_the_previous_file_as_bak() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("settings.toml");
+    with_quality(10).save(&p).unwrap();
+    with_quality(20).save(&p).unwrap();
+    with_quality(30).save(&p).unwrap();
+    let bak = Settings::load(&backup::bak_path(&p)).unwrap().settings;
+    assert_eq!(bak.general.image_quality, 20, ".bak is the version just replaced");
+    assert_eq!(Settings::load(&p).unwrap().settings.general.image_quality, 30);
+    // Saving the same content again does not throw the older version away.
+    with_quality(30).save(&p).unwrap();
+    assert_eq!(Settings::load(&backup::bak_path(&p)).unwrap().settings.general.image_quality, 20);
+    assert_eq!(names_in(tmp.path()), ["settings.toml", "settings.toml.bak", "settings.toml.weekly"]);
+}
+
+#[test]
+fn weekly_copy_is_only_replaced_when_older_than_a_week() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("settings.toml");
+    let weekly = backup::weekly_path(&p);
+    let quality = |path: &Path| Settings::load(path).unwrap().settings.general.image_quality;
+    with_quality(10).save(&p).unwrap();
+    with_quality(20).save(&p).unwrap();
+    assert_eq!(quality(&weekly), 10, "created on the first save that replaces a file");
+    with_quality(30).save(&p).unwrap();
+    assert_eq!(quality(&weekly), 10, "a fresh weekly copy is kept");
+    set_age(&weekly, std::time::Duration::from_secs(6 * 24 * 3600));
+    with_quality(40).save(&p).unwrap();
+    assert_eq!(quality(&weekly), 10, "six days old is still fresh");
+    set_age(&weekly, backup::WEEKLY_MAX_AGE + std::time::Duration::from_secs(60));
+    with_quality(50).save(&p).unwrap();
+    assert_eq!(quality(&weekly), 40, "replaced with the version just overwritten");
+}
+
+#[test]
+fn a_broken_file_never_overwrites_a_backup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("settings.toml");
+    with_quality(10).save(&p).unwrap();
+    with_quality(20).save(&p).unwrap();
+    std::fs::write(&p, "= broken").unwrap();
+    with_quality(30).save(&p).unwrap();
+    assert_eq!(Settings::load(&backup::bak_path(&p)).unwrap().settings.general.image_quality, 10);
+    assert_eq!(Settings::load(&p).unwrap().settings.general.image_quality, 30);
+}
+
+#[test]
+fn backup_failure_does_not_block_saving() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("settings.toml");
+    with_quality(10).save(&p).unwrap();
+    // A non-empty directory where the backup goes: writing it must fail.
+    std::fs::create_dir(backup::bak_path(&p)).unwrap();
+    std::fs::write(backup::bak_path(&p).join("x"), "").unwrap();
+    with_quality(20).save(&p).unwrap();
+    assert_eq!(Settings::load(&p).unwrap().settings.general.image_quality, 20);
+}
+
+#[test]
+fn unreadable_file_is_kept_aside_and_bak_is_restored() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("settings.toml");
+    with_quality(10).save(&p).unwrap();
+    with_quality(20).save(&p).unwrap();
+    std::fs::write(&p, "this is = = not toml").unwrap();
+    let l = Settings::load_or_recover(&p).unwrap();
+    assert_eq!(l.settings.general.image_quality, 10);
+    assert!(l.warnings[0].contains("moved to") && l.warnings[0].contains(".bak"), "{:?}", l.warnings);
+    assert_eq!(Settings::load(&p).unwrap().settings.general.image_quality, 10, "restored on disk");
+    let corrupt: Vec<_> =
+        names_in(tmp.path()).into_iter().filter(|n| n.contains(".corrupt-")).collect();
+    assert_eq!(corrupt.len(), 1);
+    assert_eq!(std::fs::read_to_string(tmp.path().join(&corrupt[0])).unwrap(), "this is = = not toml");
+}
+
+#[test]
+fn weekly_copy_is_used_when_bak_is_unreadable_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("settings.toml");
+    with_quality(10).save(&p).unwrap();
+    with_quality(20).save(&p).unwrap();
+    std::fs::write(&p, "[general\n").unwrap();
+    std::fs::write(backup::bak_path(&p), "[general]\nimage_quality = \"loud\"").unwrap();
+    let l = Settings::load_or_recover(&p).unwrap();
+    assert_eq!(l.settings.general.image_quality, 10);
+    assert!(l.warnings[0].contains(".weekly"), "{:?}", l.warnings);
+    assert!(backup::bak_path(&p).exists(), "an unreadable backup is left alone");
+}
+
+#[test]
+fn defaults_when_no_backup_is_readable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("settings.toml");
+    std::fs::write(&p, "[[[").unwrap();
+    std::fs::write(backup::bak_path(&p), "[[[").unwrap();
+    let l = Settings::load_or_recover(&p).unwrap();
+    assert_eq!(l.settings, Settings::default());
+    assert!(l.warnings[0].contains("no readable backup"), "{:?}", l.warnings);
+    assert!(!p.exists(), "nothing is written until the next save");
+}
+
+#[test]
+fn repeated_corruption_never_overwrites_an_earlier_aside_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("settings.toml");
+    for i in 0..3 {
+        std::fs::write(&p, format!("broken {i} = =")).unwrap();
+        Settings::load_or_recover(&p).unwrap();
+    }
+    let corrupt: Vec<_> =
+        names_in(tmp.path()).into_iter().filter(|n| n.contains(".corrupt-")).collect();
+    assert_eq!(corrupt.len(), 3, "{corrupt:?}");
+}
+
+#[test]
+fn an_older_version_backup_is_migrated_when_restored() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("settings.toml");
+    std::fs::write(&p, "not = = toml").unwrap();
+    std::fs::write(backup::bak_path(&p), "[general]\njpg_quality = 33\n").unwrap();
+    let l = Settings::load_or_recover(&p).unwrap();
+    assert_eq!(l.settings.general.image_quality, 33);
+    assert_eq!(l.migrated_from, Some(0));
+}
