@@ -9,7 +9,8 @@ use crate::{
     doc::{DocError, Padding},
     geom::{Color, RectF},
     history::Command,
-    object::{ObjectId, ObjectKind},
+    geom::PointF,
+    object::{ArrowHeads, HeadStyle, Object, ObjectId, ObjectKind},
     preset::EditorResources,
     style::Fill,
 };
@@ -60,6 +61,44 @@ pub fn expanded_padding(
     (next != cur).then_some(next)
 }
 
+/// What an object visibly paints, tighter than [`Object::render_bounds`] (which is a
+/// conservative repaint area): the geometry plus half the stroke, arrow heads only at the
+/// ends that have one, and the shadow where it actually falls.
+pub fn ink_bounds(o: &Object) -> RectF {
+    let st = &o.style;
+    let half = if st.has_stroke() { st.stroke_width / 2.0 } else { 0.0 };
+    let mut r = match &o.kind {
+        // Region effects and text boxes paint inside their rectangle.
+        ObjectKind::Blur(_) | ObjectKind::Pixelate(_) | ObjectKind::SmartErase(_) => o.bounds(),
+        ObjectKind::Text(_) | ObjectKind::Balloon(_) => o.render_bounds(),
+        ObjectKind::Highlight(h) if !h.points.is_empty() => o.bounds().inflate(st.stroke_width / 2.0),
+        _ => o.bounds().inflate(half),
+    };
+    let heads = |r: RectF, h: &ArrowHeads, a: PointF, b: PointF| {
+        let reach = h.length(st.stroke_width) * 0.6;
+        let mut r = r;
+        for (style, at) in [(h.start, a), (h.end, b)] {
+            if style != HeadStyle::None {
+                r = r.union(&RectF::from_center_size(at, reach * 2.0, reach * 2.0));
+            }
+        }
+        r
+    };
+    match &o.kind {
+        ObjectKind::Arrow(a) => r = heads(r, &a.heads, a.a, a.b),
+        ObjectKind::Freehand(f) => {
+            if let (Some(h), Some(first), Some(last)) = (&f.arrow, f.points.first(), f.points.last()) {
+                r = heads(r, h, *first, *last);
+            }
+        }
+        _ => {}
+    }
+    if let Some(sh) = &st.shadow {
+        r = r.union(&r.translate(sh.dx, sh.dy).inflate(sh.blur * 2.0));
+    }
+    r
+}
+
 fn abs_pad(beyond_image: f32, margin: f32) -> u32 {
     (beyond_image + margin).ceil().clamp(0.0, AUTO_EXPAND_MAX_PAD as f32) as u32
 }
@@ -86,7 +125,7 @@ impl EditorSession {
             .iter()
             .filter_map(|id| self.doc.object(*id))
             .filter(|o| o.visible && !matches!(o.kind, ObjectKind::Spotlight(_) | ObjectKind::Unknown(_)))
-            .map(crate::object::Object::render_bounds)
+            .map(ink_bounds)
             .filter(RectF::is_finite)
             .reduce(|a, b| a.union(&b));
         let Some(needed) = needed else { return };
