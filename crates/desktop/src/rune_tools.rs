@@ -730,11 +730,11 @@ fn capture_utility(s: &mut AppState) {
                 s.page = ui::Page::Tools;
                 Ok(())
             };
+            let windows = snap_targets(&capturer);
             if crate::rune_shot::supports_inline_capture(&frame, &monitors) {
-                crate::rune_shot::begin_for_utility(&overlay, frame, folder, monitors, complete);
+                crate::rune_shot::begin_for_utility(&overlay, frame, folder, monitors, windows, complete);
             } else {
                 let app = app.ok_or("The utility window is unavailable.")?;
-                let windows = snap_targets(&capturer);
                 let Some(frame) = select_frozen_region(frame, monitors, windows)? else {
                     return Ok(JobResult::Notice("Capture cancelled.".into()));
                 };
@@ -1809,7 +1809,8 @@ pub(crate) fn screenshot_with_window(
                 if let Some(overlay) = overlay
                     && crate::rune_shot::supports_inline_capture(&frame, &monitors)
                 {
-                    crate::rune_shot::begin(&overlay, frame, folder, monitors, consent);
+                    let windows = snap_targets(&capturer);
+                    crate::rune_shot::begin(&overlay, frame, folder, monitors, windows, consent);
                     return Ok(ScreenshotResult::OverlayOpened);
                 }
                 return match select_frozen_region(frame, monitors, snap_targets(&capturer))? {
@@ -1871,6 +1872,30 @@ fn snap_targets(
     capturer.with(|source| source.snap_targets()).unwrap_or_default()
 }
 
+/// Crops the frozen desktop to a selection from the multi-display overlay. A multi-region
+/// selection keeps only its regions; the rest of the bounding box becomes transparent.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn masked_selection(
+    frame: &toolkit::types::Frame,
+    selection: &screenshot_overlay::Selection,
+) -> Result<toolkit::types::Frame, String> {
+    use screenshot_overlay::{SelectionShape, model::regions};
+    let mut crop = frame.crop_desktop(selection.rect).map_err(|e| e.to_string())?;
+    let SelectionShape::Regions(parts) = &selection.shape else {
+        return Ok(crop);
+    };
+    if !matches!(crop.format(), toolkit::types::PixelFormat::Rgba8 | toolkit::types::PixelFormat::Bgra8) {
+        crop = crop.into_rgba8().map_err(|e| e.to_string())?;
+    }
+    let (w, h, stride) = (crop.width(), crop.height(), crop.stride());
+    let mask = regions::coverage_mask(parts, selection.rect, (w, h));
+    if regions::apply_coverage_rgba8(crop.data_mut(), w, h, stride, &mask, regions::REGION_FILL) {
+        Ok(crop)
+    } else {
+        Err("Could not combine the selected regions; try selecting them again.".into())
+    }
+}
+
 #[cfg(windows)]
 fn select_frozen_region(
     frame: toolkit::types::Frame,
@@ -1888,10 +1913,9 @@ fn select_frozen_region(
         },
     };
     match screenshot_overlay::select(input).map_err(|e| e.to_string())? {
-        screenshot_overlay::OverlayOutcome::Selected(selection) => frame
-            .crop_desktop(selection.rect)
-            .map(Some)
-            .map_err(|e| e.to_string()),
+        screenshot_overlay::OverlayOutcome::Selected(selection) => {
+            masked_selection(&frame, &selection).map(Some)
+        }
         _ => Ok(None),
     }
 }
@@ -1929,6 +1953,26 @@ fn save_screenshot(
 #[cfg(test)]
 mod utility_form_tests {
     use super::*;
+    #[test]
+    fn multi_display_multi_region_selection_is_masked_transparent() {
+        use screenshot_overlay::{Selection, SelectionShape};
+        use toolkit::types::{Frame, Point, Rect};
+        let mut desktop = Frame::from_rgba8(40, 30, vec![200; 40 * 30 * 4]).unwrap();
+        desktop.origin = Point::new(-20, -10);
+        let parts = vec![Rect::new(-20, -10, 2, 2), Rect::new(-16, -8, 2, 2)];
+        let selection = Selection {
+            rect: Rect::new(-20, -10, 6, 4),
+            shape: SelectionShape::Regions(parts),
+            snapped_window: None,
+        };
+        let frame = masked_selection(&desktop, &selection).unwrap();
+        assert_eq!((frame.width(), frame.height()), (6, 4));
+        let alpha = |x: usize, y: usize| frame.data()[(y * 6 + x) * 4 + 3];
+        assert_eq!((alpha(0, 0), alpha(1, 1), alpha(4, 2), alpha(5, 3)), (200, 200, 200, 200));
+        assert_eq!((alpha(3, 0), alpha(0, 3), alpha(2, 2)), (0, 0, 0), "gaps are transparent");
+        let plain = Selection { shape: SelectionShape::Rect, ..selection };
+        assert!(masked_selection(&desktop, &plain).unwrap().data().iter().all(|v| *v == 200));
+    }
     #[test]
     fn last_region_is_cut_from_the_desktop_in_desktop_pixels() {
         use toolkit::types::{Frame, Point, Rect};
