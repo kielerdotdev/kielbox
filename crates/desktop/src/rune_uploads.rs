@@ -340,7 +340,11 @@ impl State {
                 );
                 out.push(Outcome::Uploaded { link });
             }
-            Event::Link { url, .. } => out.push(Outcome::Copy(url)),
+            // Only for a file the UI still shows as uploaded.
+            Event::Link { path, url } if self.known.contains_key(&path) => {
+                out.push(Outcome::Copy(url));
+            }
+            Event::Link { .. } => {}
             Event::Cancelled { path } => {
                 self.activity.remove(&path);
             }
