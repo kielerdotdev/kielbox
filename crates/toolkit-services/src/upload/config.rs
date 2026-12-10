@@ -11,6 +11,15 @@
 //! | `local` | copy into a folder / no-op | none |
 //! | `sxcu` | a `ShareX` `.sxcu` file | `file` (relative to the config directory) |
 //! | `shortener` | URL shortener | `service = "is.gd" \| "v.gd" \| "tinyurl"` or `endpoint` |
+//! | `sftp` | SFTP server | `host`, `username`, and `password = "keyring:<name>"` and/or `key_file` |
+//! | `ftp` | FTP or FTPS server | `host` (`tls = "explicit"` by default; `"implicit"` or `"none"`) |
+//!
+//! `sftp` and `ftp` share `remote_dir` (`%` name-pattern codes allowed, e.g.
+//! `/var/www/shots/%y-%mo`), `create_dirs` (default `true`) and `public_url_template`
+//! (`https://example.com/shots/{filename}`; also `{dir}`, `{path}` and `%` codes). An `sftp`
+//! table also takes `host_key = "SHA256:..."`: without it every upload is refused with the
+//! server's fingerprint in the message (see `upload::remote::untrusted_host_key`), so the key
+//! is trusted explicitly, once.
 //!
 //! Anything that looks like a credential must be a `keyring:<name>` reference (the core
 //! validator enforces this on save); the referenced value is resolved through the
@@ -31,6 +40,10 @@ use upload::{
     s3::{Addressing, PayloadSigning, S3Config, S3Credentials, S3Uploader},
     shorten::{HttpShortener, HttpShortenerConfig, ShortenMethod, ShortenResponse},
     sxcu::{CustomUploader, SxcuUploader},
+};
+use upload::{
+    ftp::{FtpConfig, FtpTls, FtpUploader},
+    sftp::{SftpConfig, SftpUploader},
 };
 
 /// Prefix of a secret reference (same constant `workflows` validates against).
@@ -65,6 +78,8 @@ enum Table {
     Local(LocalToml),
     Sxcu(SxcuToml),
     Shortener(ShortenerToml),
+    Sftp(SftpToml),
+    Ftp(FtpToml),
 }
 
 #[derive(Debug, Deserialize)]
@@ -167,6 +182,43 @@ struct ShortenerToml {
     headers: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SftpToml {
+    host: String,
+    port: Option<u16>,
+    username: String,
+    /// `keyring:<name>`.
+    password: Option<String>,
+    /// Private key file (OpenSSH or PuTTY); relative paths are under the config directory.
+    key_file: Option<PathBuf>,
+    /// `keyring:<name>` holding the key's passphrase.
+    key_password: Option<String>,
+    /// `SHA256:...` fingerprint of the trusted host key.
+    host_key: Option<String>,
+    remote_dir: Option<String>,
+    create_dirs: Option<bool>,
+    public_url_template: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FtpToml {
+    host: String,
+    port: Option<u16>,
+    /// Empty or missing: `anonymous`.
+    username: Option<String>,
+    /// `keyring:<name>`.
+    password: Option<String>,
+    /// `explicit` (default), `implicit` or `none`.
+    tls: Option<String>,
+    /// Passive data connections (default `true`).
+    passive: Option<bool>,
+    remote_dir: Option<String>,
+    create_dirs: Option<bool>,
+    public_url_template: Option<String>,
+}
+
 /// Reads a `keyring:<name>` reference and returns the secret's name.
 fn secret_ref(key: &str, value: &str) -> Result<String, String> {
     match value.strip_prefix(KEYRING_PREFIX) {
@@ -214,7 +266,7 @@ pub fn build(
 ) -> Result<Built, String> {
     if !table.get("type").is_some_and(toml::Value::is_str) {
         return Err(format!(
-            "[uploaders.{name}] has no `type`; add one of: imgur, s3, http, local, sxcu, shortener"
+            "[uploaders.{name}] has no `type`; add one of: imgur, s3, http, local, sxcu, shortener, sftp, ftp"
         ));
     }
     let parsed: Table = table
@@ -229,8 +281,72 @@ pub fn build(
         Table::Local(t) => Ok(build_local(t)),
         Table::Sxcu(t) => build_sxcu(t, config_dir).map_err(wrap),
         Table::Shortener(t) => build_shortener(name, t).map_err(wrap),
+        Table::Sftp(t) => build_sftp(name, t, config_dir).map_err(wrap),
+        Table::Ftp(t) => build_ftp(name, t).map_err(wrap),
     }
 }
+
+/// `~/` is the home directory; other relative paths are under the config directory.
+fn resolve_key_file(path: &std::path::Path, config_dir: &std::path::Path) -> PathBuf {
+    if let Ok(rest) = path.strip_prefix("~")
+        && let Some(home) = std::env::home_dir()
+    {
+        return home.join(rest);
+    }
+    if path.is_absolute() { path.to_path_buf() } else { config_dir.join(path) }
+}
+
+fn not_empty(v: Option<String>) -> Option<String> {
+    v.filter(|s| !s.trim().is_empty())
+}
+
+fn build_sftp(name: &str, t: SftpToml, config_dir: &std::path::Path) -> Result<Built, String> {
+    let mut cfg = SftpConfig::new(name, t.host.trim(), t.username.trim());
+    if let Some(p) = t.port {
+        cfg.port = p;
+    }
+    cfg.password_key =
+        not_empty(t.password).map(|v| secret_ref("password", &v)).transpose()?;
+    cfg.key_file = t
+        .key_file
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| resolve_key_file(&p, config_dir));
+    cfg.key_password_key =
+        not_empty(t.key_password).map(|v| secret_ref("key_password", &v)).transpose()?;
+    cfg.host_key = not_empty(t.host_key).map(|v| v.trim().to_owned());
+    cfg.remote_dir = t.remote_dir.unwrap_or_default();
+    cfg.create_dirs = t.create_dirs.unwrap_or(true);
+    cfg.public_url_template = not_empty(t.public_url_template);
+    let up = SftpUploader::new(cfg).map_err(|e| match e {
+        upload::UploadError::Config { message } => message,
+        other => other.to_string(),
+    })?;
+    Ok(Built { kind: "sftp", uploader: Some(Arc::new(up)), shortener: None })
+}
+
+fn build_ftp(name: &str, t: FtpToml) -> Result<Built, String> {
+    let mut cfg = FtpConfig::new(name, t.host.trim(), t.username.unwrap_or_default().trim());
+    cfg.port = t.port;
+    cfg.password_key =
+        not_empty(t.password).map(|v| secret_ref("password", &v)).transpose()?;
+    if let Some(tls) = pick(
+        "tls",
+        t.tls.as_deref(),
+        &[("explicit", FtpTls::Explicit), ("implicit", FtpTls::Implicit), ("none", FtpTls::None)],
+    )? {
+        cfg.tls = tls;
+    }
+    cfg.passive = t.passive.unwrap_or(true);
+    cfg.remote_dir = t.remote_dir.unwrap_or_default();
+    cfg.create_dirs = t.create_dirs.unwrap_or(true);
+    cfg.public_url_template = not_empty(t.public_url_template);
+    let up = FtpUploader::new(cfg).map_err(|e| match e {
+        upload::UploadError::Config { message } => message,
+        other => other.to_string(),
+    })?;
+    Ok(Built { kind: "ftp", uploader: Some(Arc::new(up)), shortener: None })
+}
+
 
 fn build_imgur(t: ImgurToml) -> Result<Built, String> {
     let mut cfg = match (&t.access_token, &t.client_id) {
@@ -649,13 +765,103 @@ result = "template:https://cdn.example.com/{filename}""#,
     }
 
     #[test]
+    fn sftp_tables() {
+        let b = built(
+            r#"type = "sftp"
+host = "files.example.com"
+port = 2222
+username = "me"
+password = "keyring:sftp-me"
+host_key = "SHA256:nThbg6kXUpJWGl7E1IGOCspRomTxdCARLviKw6E5SY8"
+remote_dir = "/var/www/shots/%y"
+create_dirs = false
+public_url_template = "https://example.com/shots/%y/{filename}""#,
+        )
+        .unwrap();
+        assert_eq!(b.kind, "sftp");
+        let up = b.uploader.unwrap();
+        assert!(up.supports(UploadKind::Image) && up.supports(UploadKind::Text));
+        assert!(!up.supports(UploadKind::Url));
+        // a key file alone is enough; relative paths resolve against the config directory
+        let t = table(
+            "type = \"sftp\"\nhost = \"h\"\nusername = \"me\"\nkey_file = \"keys/id\"\nkey_password = \"keyring:kp\"",
+        );
+        assert!(build("t", &t, std::path::Path::new("/cfg")).is_ok());
+        assert_eq!(
+            resolve_key_file(std::path::Path::new("keys/id"), std::path::Path::new("/cfg")),
+            std::path::Path::new("/cfg/keys/id")
+        );
+        assert_eq!(
+            resolve_key_file(std::path::Path::new("/abs/id"), std::path::Path::new("/cfg")),
+            std::path::Path::new("/abs/id")
+        );
+        // no host key is valid: the first upload reports the fingerprint to trust
+        assert!(built("type = \"sftp\"\nhost = \"h\"\nusername = \"me\"\npassword = \"keyring:p\"").is_ok());
+        for (bad, why) in [
+            ("type = \"sftp\"\nhost = \"h\"\nusername = \"me\"", "password or a private key"),
+            ("type = \"sftp\"\nhost = \"h\"\nusername = \"me\"\npassword = \"hunter2\"", "keyring reference"),
+            ("type = \"sftp\"\nhost = \"h\"\nusername = \"me\"\npassword = \"keyring:p\"\nhost_key = \"MD5:aa\"", "SHA256"),
+            ("type = \"sftp\"\nhost = \"sftp://h\"\nusername = \"me\"\npassword = \"keyring:p\"", "not a URL"),
+            ("type = \"sftp\"\nhost = \"h\"\nusername = \"me\"\npassword = \"keyring:p\"\nremote_dir = \"a/../b\"", ".."),
+            ("type = \"sftp\"\nhost = \"h\"\npassword = \"keyring:p\"", "username"),
+            ("type = \"sftp\"\nhost = \"h\"\nusername = \"me\"\npassword = \"keyring:p\"\nport = 70000", "70000"),
+            ("type = \"sftp\"\nhost = \"h\"\nusername = \"me\"\npassword = \"keyring:p\"\npasive = true", "pasive"),
+        ] {
+            let e = built(bad).err().unwrap_or_else(|| panic!("accepted: {bad}"));
+            assert!(e.contains(why) && e.contains("[uploaders.t]"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn ftp_tables() {
+        let b = built(
+            r#"type = "ftp"
+host = "ftp.example.com"
+username = "me"
+password = "keyring:ftp-me"
+tls = "implicit"
+passive = false
+remote_dir = "public_html/shots"
+public_url_template = "https://example.com/shots/{filename}""#,
+        )
+        .unwrap();
+        assert_eq!(b.kind, "ftp");
+        assert!(b.uploader.unwrap().supports(UploadKind::Video));
+        assert!(built("type = \"ftp\"\nhost = \"h\"").is_ok(), "anonymous, explicit TLS");
+        for (bad, why) in [
+            ("type = \"ftp\"\nhost = \"h\"\ntls = \"ssl\"", "explicit, implicit, none"),
+            ("type = \"ftp\"\nhost = \"h\"\npassword = \"plain\"", "keyring reference"),
+            ("type = \"ftp\"\nhost = \"\"", "host"),
+            ("type = \"ftp\"\nhost = \"h\"\nport = 0", "port"),
+            ("type = \"ftp\"\nhost = \"h\"\nhost_key = \"x\"", "host_key"),
+        ] {
+            let e = built(bad).err().unwrap_or_else(|| panic!("accepted: {bad}"));
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn plain_text_passwords_are_refused_by_the_core_validator_too() {
+        for kind in ["sftp", "ftp"] {
+            let mut s = workflows::settings::Settings::default();
+            s.uploaders.insert(
+                "u".into(),
+                table(&format!("type = \"{kind}\"\nhost = \"h\"\nusername = \"me\"\npassword = \"p\"\nkey_password = \"k\"")),
+            );
+            let paths: Vec<String> = s.validate().into_iter().map(|i| i.path).collect();
+            assert!(paths.contains(&"uploaders.u.password".to_owned()), "{kind}: {paths:?}");
+            assert!(paths.contains(&"uploaders.u.key_password".to_owned()), "{kind}: {paths:?}");
+        }
+    }
+
+    #[test]
     fn unknown_keys_and_types_are_reported_helpfully() {
         let e = built("type = \"s3\"\nbukcet = \"typo\"").unwrap_err();
         assert!(e.contains("bukcet") && e.contains("bucket"), "lists the valid keys: {e}");
         let e = built("client_id = \"x\"").unwrap_err();
         assert!(e.contains("`type`"), "{e}");
-        let e = built("type = \"ftp\"").unwrap_err();
-        assert!(e.contains("ftp"), "{e}");
+        let e = built("type = \"gopher\"").unwrap_err();
+        assert!(e.contains("gopher") && e.contains("sftp"), "lists the valid types: {e}");
         let e = built("type = 5").unwrap_err();
         assert!(e.contains("`type`"), "{e}");
     }
