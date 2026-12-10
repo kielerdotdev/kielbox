@@ -19,6 +19,7 @@ screenshot-windows = { path = "crates/screenshot-windows" }
 screenshot-x11 = { path = "crates/screenshot-x11" }
 cli = { path = "crates/cli" }
 workflows = { path = "crates/workflows" }
+name-pattern = { path = "crates/name-pattern" }
 image-editor = { path = "crates/image-editor" }
 image-editor-ui = { path = "crates/image-editor-ui" }
 image-gpu = { path = "crates/image-gpu" }
