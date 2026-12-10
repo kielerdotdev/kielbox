@@ -42,19 +42,24 @@ pub struct OcrResult {
 impl OcrResult {
     /// Plain text: boxes of a row joined by a space, rows by a newline.
     pub fn text(&self) -> String {
-        let mut out = String::new();
-        let mut row = None;
-        for line in &self.lines {
-            match row {
-                Some(r) if r == line.row => out.push(' '),
-                Some(_) => out.push('\n'),
-                None => {}
-            }
-            row = Some(line.row);
-            out.push_str(&line.text);
-        }
-        out
+        join_lines(&self.lines)
     }
+}
+
+/// Joins lines in reading order: boxes of a row with a space, rows with a newline.
+pub fn join_lines(lines: &[OcrLine]) -> String {
+    let mut out = String::new();
+    let mut row = None;
+    for line in lines {
+        match row {
+            Some(r) if r == line.row => out.push(' '),
+            Some(_) => out.push('\n'),
+            None => {}
+        }
+        row = Some(line.row);
+        out.push_str(&line.text);
+    }
+    out
 }
 
 #[derive(Debug, thiserror::Error)]

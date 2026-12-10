@@ -8408,6 +8408,7 @@ dependencies = [
  "image-effects",
  "image-types",
  "md-5",
+ "ocr",
  "rayon",
  "rqrr",
  "serde",
