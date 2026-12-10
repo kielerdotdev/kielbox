@@ -216,6 +216,52 @@ pub fn traceparent() -> Option<String> {
     })
 }
 
+/// Both local JSON and exported span events identify the same trace and span.
+struct CorrelatedJson;
+impl<S, N> tracing_subscriber::fmt::FormatEvent<S, N> for CorrelatedJson
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    N: for<'a> tracing_subscriber::fmt::FormatFields<'a> + 'static,
+{
+    fn format_event(
+        &self,
+        ctx: &tracing_subscriber::fmt::FmtContext<'_, S, N>,
+        mut writer: tracing_subscriber::fmt::format::Writer<'_>,
+        event: &tracing::Event<'_>,
+    ) -> std::fmt::Result {
+        use opentelemetry::trace::TraceContextExt;
+        struct Fields(serde_json::Map<String, serde_json::Value>);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if self.0.len() < 64 {
+                    let value: String = format!("{value:?}").chars().take(4096).collect();
+                    self.0.insert(field.name().into(), value.into());
+                }
+            }
+        }
+        let mut fields = Fields(Default::default());
+        event.record(&mut fields);
+        let context = Span::current().context();
+        let span = context.span();
+        let sc = span.span_context();
+        let scopes: Vec<_> = ctx
+            .event_scope()
+            .into_iter()
+            .flat_map(|scope| scope.from_root())
+            .map(|span| span.metadata().name())
+            .collect();
+        let json = serde_json::json!({
+            "time_unix_ms": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(),
+            "level": event.metadata().level().as_str(), "target": event.metadata().target(),
+            "trace_id": sc.is_valid().then(|| sc.trace_id().to_string()),
+            "span_id": sc.is_valid().then(|| sc.span_id().to_string()),
+            "local_span_id": Span::current().id().map(|id| id.into_u64()),
+            "spans": scopes, "fields": fields.0,
+        });
+        writeln!(writer, "{json}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,51 +332,5 @@ mod tests {
                     .unwrap();
             assert_eq!(expected, found);
         });
-    }
-}
-
-/// Both local JSON and exported span events identify the same trace and span.
-struct CorrelatedJson;
-impl<S, N> tracing_subscriber::fmt::FormatEvent<S, N> for CorrelatedJson
-where
-    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
-    N: for<'a> tracing_subscriber::fmt::FormatFields<'a> + 'static,
-{
-    fn format_event(
-        &self,
-        ctx: &tracing_subscriber::fmt::FmtContext<'_, S, N>,
-        mut writer: tracing_subscriber::fmt::format::Writer<'_>,
-        event: &tracing::Event<'_>,
-    ) -> std::fmt::Result {
-        use opentelemetry::trace::TraceContextExt;
-        struct Fields(serde_json::Map<String, serde_json::Value>);
-        impl tracing::field::Visit for Fields {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                if self.0.len() < 64 {
-                    let value: String = format!("{value:?}").chars().take(4096).collect();
-                    self.0.insert(field.name().into(), value.into());
-                }
-            }
-        }
-        let mut fields = Fields(Default::default());
-        event.record(&mut fields);
-        let context = Span::current().context();
-        let span = context.span();
-        let sc = span.span_context();
-        let scopes: Vec<_> = ctx
-            .event_scope()
-            .into_iter()
-            .flat_map(|scope| scope.from_root())
-            .map(|span| span.metadata().name())
-            .collect();
-        let json = serde_json::json!({
-            "time_unix_ms": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis(),
-            "level": event.metadata().level().as_str(), "target": event.metadata().target(),
-            "trace_id": sc.is_valid().then(|| sc.trace_id().to_string()),
-            "span_id": sc.is_valid().then(|| sc.span_id().to_string()),
-            "local_span_id": Span::current().id().map(|id| id.into_u64()),
-            "spans": scopes, "fields": fields.0,
-        });
-        writeln!(writer, "{json}")
     }
 }

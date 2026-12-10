@@ -152,8 +152,7 @@ fn main() {
     let endpoint = if headless { String::new() } else { preferences::Preferences::load().otel_url };
     // The workspace is the current directory by now. Headless verification runs from
     // arbitrary folders and keeps its logs on stderr.
-    let log_dir = (!headless).then(|| std::path::PathBuf::from("logs"))
-        .and_then(|dir| std::path::absolute(dir).ok());
+    let log_dir = (!headless).then(|| std::path::absolute("logs").ok()).flatten();
     let (telemetry_guard, telemetry_failed) =
         match telemetry::init_with_log_dir(&endpoint, log_dir.as_deref()) {
             Ok(guard) => (guard, false),
