@@ -39,6 +39,7 @@ fn kind_of(ac: AfterCapture) -> StepKind {
         AfterCapture::Ocr => StepKind::Ocr,
         AfterCapture::Upload => StepKind::Upload,
         AfterCapture::DeleteLocalFile => StepKind::DeleteLocalFile,
+        AfterCapture::ApplyEffects => StepKind::ApplyEffects,
     }
 }
 
@@ -187,6 +188,7 @@ impl Run<'_> {
                 AfterCapture::Ocr => self.ocr(&mut item),
                 AfterCapture::Upload => self.upload(&mut item),
                 AfterCapture::DeleteLocalFile => self.delete_local(&mut item),
+                AfterCapture::ApplyEffects => self.apply_effects(&mut item),
             };
             item.push(report);
         }
@@ -298,6 +300,36 @@ impl Run<'_> {
                 }
                 EditResult::Cancelled => Err(StepEnd::Cancelled),
             }
+        })
+    }
+
+    fn apply_effects(&self, item: &mut Item) -> StepReport {
+        let idx = Some(item.index);
+        if !item.is_image() {
+            return self.skipped(idx, StepKind::ApplyEffects, na("not an image"));
+        }
+        let Some(name) = self.wf.effect_preset.as_deref().filter(|n| !n.trim().is_empty()) else {
+            return self.skipped(idx, StepKind::ApplyEffects, na("no effect preset is selected"));
+        };
+        self.step(idx, StepKind::ApplyEffects, || {
+            let preset = image_effects::EffectPreset::find(&self.settings().effect_presets, name)
+                .ok_or_else(|| {
+                    StepEnd::fail(FailureKind::Invalid, format!("there is no effect preset {name:?}"))
+                })?;
+            self.ensure_frame(item)?;
+            let frame = item
+                .frame
+                .as_ref()
+                .ok_or_else(|| StepEnd::fail(FailureKind::Internal, "frame vanished"))?;
+            let out = image_editor::apply_preset(frame, preset).map_err(|e| {
+                StepEnd::fail(FailureKind::Invalid, format!("effect preset {name:?}: {e}"))
+            })?;
+            item.frame = Some(out.frame);
+            item.encoded = None;
+            item.edited = true;
+            item.file_matches_content = false;
+            item.delivery = None;
+            Ok(Some(format!("applied {}", preset.name)))
         })
     }
 

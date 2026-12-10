@@ -455,6 +455,33 @@ fn validate_workflow_steps(s: &Settings, w: &Workflow, base: &str, out: &mut Sin
             );
         }
     }
+    if let Some(fx) = pos(C::ApplyEffects) {
+        let path = format!("{base}.after_capture[{fx}]");
+        if w.input.is_recording() {
+            out.error(&path, "apply_effects only works on images, but this workflow's input is a recording; remove it");
+        }
+        match w.effect_preset.as_deref().map(str::trim) {
+            None | Some("") => out.error(
+                format!("{base}.effect_preset"),
+                "apply_effects needs effect_preset to name one of effect_presets",
+            ),
+            Some(name) if image_effects::EffectPreset::find(&s.effect_presets, name).is_none() => {
+                out.error(
+                    format!("{base}.effect_preset"),
+                    format!("there is no effect preset named {name:?}"),
+                );
+            }
+            Some(_) => {}
+        }
+        for t in [C::SaveToFile, C::SaveAsDialog, C::CopyImageToClipboard, C::PinToScreen, C::Upload] {
+            if pos(t).is_some_and(|i| i < fx) {
+                out.warn(
+                    &path,
+                    format!("apply_effects runs after {t:?}, so that step gets the image without effects; put apply_effects first"),
+                );
+            }
+        }
+    }
     if pos(C::SaveAsDialog).is_some() && pos(C::SaveToFile).is_some() {
         out.warn(
             format!("{base}.after_capture"),
@@ -761,5 +788,29 @@ mod tests {
             message: "bad".into(),
         };
         assert_eq!(i.to_string(), "error: a.b: bad");
+    }
+
+    #[test]
+    fn apply_effects_needs_an_existing_preset_and_should_come_first() {
+        use AfterCapture as C;
+        let mut s = Settings::default();
+        let mut w = s.workflows[0].clone();
+        w.after_capture = vec![C::SaveToFile, C::ApplyEffects, C::Upload];
+        s.workflows = vec![w];
+        let issues = s.validate();
+        assert!(
+            issues.iter().any(|i| i.severity == Severity::Error && i.path.ends_with("effect_preset")),
+            "{issues:?}"
+        );
+        s.workflows[0].effect_preset = Some("Blog".into());
+        assert!(s.validate().iter().any(|i| i.message.contains("no effect preset named")));
+        s.effect_presets = vec![image_effects::EffectPreset::new("blog", vec![])];
+        let issues = s.validate();
+        assert!(issues.iter().all(|i| i.severity != Severity::Error), "{issues:?}");
+        assert!(issues.iter().any(|i| i.message.contains("apply_effects runs after SaveToFile")));
+        s.workflows[0].after_capture = vec![C::ApplyEffects, C::SaveToFile, C::Upload];
+        assert!(s.validate().iter().all(|i| !i.message.contains("apply_effects")));
+        s.workflows[0].input = InputKind::RecordScreen;
+        assert!(s.validate().iter().any(|i| i.severity == Severity::Error && i.message.contains("recording")));
     }
 }

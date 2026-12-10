@@ -91,6 +91,11 @@ pub enum AfterCapture {
     Upload,
     /// Delete the local file this workflow created. Only runs after a *confirmed* upload.
     DeleteLocalFile,
+    /// Apply the effect preset named by [`Workflow::effect_preset`] (looked up in
+    /// [`crate::settings::Settings::effect_presets`]) to the image. Put it after capture and
+    /// before save/copy/upload so they all get the processed image. A failure stops the item,
+    /// so an image is never uploaded without its watermark.
+    ApplyEffects,
 }
 
 /// A task run after a successful upload, working on the resulting URL.
@@ -140,6 +145,9 @@ pub struct Workflow {
     pub destination: DestinationOverride,
     /// Tasks after a successful upload, in order.
     pub after_upload: Vec<AfterUpload>,
+    /// Name of the effect preset the `apply_effects` step runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effect_preset: Option<String>,
 }
 
 impl Default for Workflow {
@@ -152,6 +160,7 @@ impl Default for Workflow {
             after_capture: Vec::new(),
             destination: DestinationOverride::default(),
             after_upload: Vec::new(),
+            effect_preset: None,
         }
     }
 }
@@ -183,6 +192,7 @@ pub fn builtin_workflows() -> Vec<Workflow> {
         after_capture,
         destination: DestinationOverride::default(),
         after_upload,
+        effect_preset: None,
     };
     vec![
         wf(

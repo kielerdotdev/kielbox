@@ -460,6 +460,86 @@ fn editor_failure_aborts_the_item_and_reports() {
     assert!(n[0].body.contains("GPU device lost"));
 }
 
+// ---- apply_effects ---------------------------------------------------------------------
+
+fn with_preset(world: &TestWorld, preset: image_effects::EffectPreset) -> Settings {
+    let mut s = world.settings();
+    s.effect_presets = vec![preset];
+    s
+}
+
+#[test]
+fn apply_effects_processes_the_image_before_save_copy_and_upload() {
+    let world = TestWorld::new();
+    let preset = image_effects::EffectPreset::new(
+        "Framed",
+        vec![
+            image_effects::Effect::Border { width: 3, color: [255, 0, 0, 255] },
+            image_effects::Effect::TextWatermark(image_effects::TextWatermark {
+                text: "WM".into(),
+                ..Default::default()
+            }),
+        ],
+    );
+    let mut w = wf(
+        InputKind::CaptureRegion,
+        vec![C::ApplyEffects, C::SaveToFile, C::CopyImageToClipboard, C::Upload],
+        vec![],
+    );
+    w.effect_preset = Some("framed".into());
+    let Ran { report, .. } = shot_with(&world, with_preset(&world, preset), &w);
+    assert_eq!(report.outcome, Outcome::Success, "{:?}", report.errors());
+    let step = step_of(&report, 0, StepKind::ApplyEffects);
+    assert!(step.status.is_success());
+    let saved =
+        image::load_from_memory(&world.fs.contents(shot_path()).unwrap()).unwrap().to_rgba8();
+    assert_eq!(saved.dimensions(), (70, 54), "64x48 plus a 3 px border");
+    assert_eq!(saved.get_pixel(0, 0).0, [255, 0, 0, 255]);
+    let clip = world.clipboard.image.lock().unwrap().clone().unwrap();
+    assert_eq!((clip.width(), clip.height()), (70, 54), "the clipboard gets it too");
+    assert_eq!(world.uploaders.uploads.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn apply_effects_failure_stops_the_item_so_nothing_unprocessed_is_uploaded() {
+    let world = TestWorld::new();
+    let preset = image_effects::EffectPreset::new(
+        "Logo",
+        vec![image_effects::Effect::ImageWatermark(image_effects::ImageWatermark {
+            path: "/definitely/missing/logo.png".into(),
+            ..Default::default()
+        })],
+    );
+    let mut w = wf(InputKind::CaptureRegion, vec![C::ApplyEffects, C::SaveToFile, C::Upload], vec![]);
+    w.effect_preset = Some("Logo".into());
+    let Ran { report, .. } = shot_with(&world, with_preset(&world, preset.clone()), &w);
+    assert_eq!(report.outcome, Outcome::Failed);
+    assert!(failure(step_of(&report, 0, StepKind::ApplyEffects)).message.contains("logo.png"));
+    assert_eq!(skip_reason(step_of(&report, 0, StepKind::Upload)), &SkipReason::ItemFailed);
+    assert!(world.uploaders.uploads.lock().unwrap().is_empty());
+    assert!(world.fs.contents(shot_path()).is_none());
+
+    // An unknown preset name fails the same way.
+    let world = TestWorld::new();
+    w.effect_preset = Some("Nope".into());
+    let Ran { report, .. } = shot_with(&world, with_preset(&world, preset), &w);
+    assert_eq!(report.outcome, Outcome::Failed);
+    assert!(failure(step_of(&report, 0, StepKind::ApplyEffects)).message.contains("Nope"));
+}
+
+#[test]
+fn apply_effects_without_a_preset_is_skipped() {
+    let world = TestWorld::new();
+    let w = wf(InputKind::CaptureRegion, vec![C::ApplyEffects, C::SaveToFile], vec![]);
+    let Ran { report, .. } = shot(&world, &w);
+    assert_eq!(report.outcome, Outcome::Success);
+    assert!(matches!(
+        skip_reason(step_of(&report, 0, StepKind::ApplyEffects)),
+        SkipReason::NotApplicable(_)
+    ));
+    assert!(world.fs.contents(shot_path()).is_some());
+}
+
 // ---- capture failures ------------------------------------------------------------------
 
 #[test]
@@ -2281,6 +2361,7 @@ mod property {
                 C::SaveToFile => StepKind::SaveToFile, C::SaveAsDialog => StepKind::SaveAsDialog,
                 C::PinToScreen => StepKind::PinToScreen, C::Ocr => StepKind::Ocr,
                 C::Upload => StepKind::Upload, C::DeleteLocalFile => StepKind::DeleteLocalFile,
+                C::ApplyEffects => StepKind::ApplyEffects,
             }).collect();
             let non_prep: Vec<StepKind> = item_kinds.iter().copied().filter(|k| !matches!(k, StepKind::LoadFile | StepKind::Zip)).collect();
             prop_assert!(non_prep.len() >= listed.len());
