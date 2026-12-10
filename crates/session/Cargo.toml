@@ -1,0 +1,18 @@
+[package]
+name = "session"
+description = "Detects the desktop session once (OS, X11/Wayland, desktop, sandbox, probed protocols) and plans the backend order for each feature."
+version.workspace = true
+edition = "2024"
+rust-version.workspace = true
+license = "GPL-3.0-or-later"
+repository.workspace = true
+publish = false
+
+# Kept tiny on purpose: `platform` (capture path), `hotkeys`, the CLI and the desktop app all
+# depend on it, so it must not pull in a backend, a UI or a runtime.
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

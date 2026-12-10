@@ -7,11 +7,15 @@
 //! passes through untouched, and only then are they composed into one desktop image.
 //!
 //! [`detect_backend`] picks the backend for the current session, and reports why each
-//! candidate that was tried was rejected, so "no backend" errors are actionable.
+//! candidate that was tried was rejected, so "no backend" errors are actionable. The
+//! candidate order comes from the shared `session` planner.
 
 mod detect;
 pub mod scroll;
 mod source;
 
-pub use detect::{Attempt, BackendKind, Detected, detect_backend};
+pub use detect::{
+    Attempt, BackendKind, Detected, detect_backend, detect_backend_for, probe_capabilities,
+};
+pub use session;
 pub use source::{ScreenSource, to_sdr};

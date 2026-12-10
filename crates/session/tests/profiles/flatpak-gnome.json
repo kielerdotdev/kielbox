@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "comment": "GNOME on Wayland inside a Flatpak sandbox (representative)",
+  "profile": {
+    "os": "linux",
+    "session_type": "wayland",
+    "desktop": "gnome",
+    "sandbox": "flatpak",
+    "env": {
+      "XDG_CURRENT_DESKTOP": "GNOME",
+      "XDG_SESSION_TYPE": "wayland",
+      "WAYLAND_DISPLAY": "<redacted>",
+      "DISPLAY": "<redacted>",
+      "FLATPAK_ID": "dev.kieler.Kielbox",
+      "container": "flatpak"
+    },
+    "capabilities": {}
+  },
+  "plan": {
+    "capture": {
+      "backends": [
+        "wayland",
+        "portal"
+      ]
+    },
+    "hotkeys": {
+      "backends": [
+        "portal",
+        "gnome-gsettings"
+      ],
+      "notes": [
+        "generated bindings run outside the sandbox: the bound command must reach the sandboxed app (flatpak run / snap run)"
+      ]
+    }
+  }
+}

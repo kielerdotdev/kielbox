@@ -18,7 +18,10 @@ EXIT CODES:
 
 ENVIRONMENT:
   SSX_CONFIG_DIR     relocate settings and data (config in DIR, data in DIR/data)
-  SSX_BACKEND        force the capture backend: windows, wayland, portal or x11
+  KIELBOX_BACKEND_CAPTURE  force the capture backend(s): windows, wayland, portal, x11
+                     (comma-separated for an order; SSX_BACKEND is the deprecated alias)
+  KIELBOX_BACKEND_HOTKEYS  force the hotkey strategies: global-hotkey, portal, sway-config,
+                     hyprland-config, gnome-gsettings, kde-shortcuts, cli-only
   SSX_EDITOR_UI      path of the image-editor-ui helper used by `edit` and --edit (or `none`)
   SSX_OVERLAY        path of the screenshot-overlay helper used by `capture region` (or `none`)
   SSX_APP            path of the screenshot-app daemon that `cli daemon start` launches
@@ -69,7 +72,7 @@ pub struct GlobalArgs {
     /// Use this directory for settings and data instead of the default (like `SSX_CONFIG_DIR`)
     #[arg(long, value_name = "DIR", global = true)]
     pub config_dir: Option<PathBuf>,
-    /// Force a capture backend: windows, wayland, portal or x11 (like `SSX_BACKEND`)
+    /// Force a capture backend: windows, wayland, portal or x11 (like `KIELBOX_BACKEND_CAPTURE`)
     #[arg(long, value_name = "NAME", global = true)]
     pub backend: Option<String>,
     /// When to colour output
@@ -846,6 +849,10 @@ pub struct DoctorArgs {
     /// Print the report as JSON
     #[arg(long)]
     pub json: bool,
+    /// Print only the detected desktop-session profile and backend plan as redacted JSON
+    /// (for bug reports and test fixtures)
+    #[arg(long, conflicts_with = "json")]
+    pub export_profile: bool,
 }
 
 #[cfg(test)]

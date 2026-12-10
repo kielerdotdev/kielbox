@@ -1,0 +1,49 @@
+{
+  "schema": 1,
+  "comment": "KDE Plasma 6 on Wayland (representative)",
+  "profile": {
+    "os": "linux",
+    "session_type": "wayland",
+    "desktop": "kde",
+    "sandbox": "none",
+    "env": {
+      "XDG_CURRENT_DESKTOP": "KDE",
+      "XDG_SESSION_TYPE": "wayland",
+      "WAYLAND_DISPLAY": "<redacted>",
+      "DISPLAY": "<redacted>"
+    },
+    "capabilities": {
+      "wayland_globals": [
+        "wl_compositor",
+        "wl_subcompositor",
+        "wl_shm",
+        "wl_output",
+        "wl_seat",
+        "wl_data_device_manager",
+        "xdg_wm_base",
+        "zxdg_output_manager_v1",
+        "zkde_screencast_unstable_v1",
+        "org_kde_plasma_window_management",
+        "wp_viewporter",
+        "zwp_linux_dmabuf_v1"
+      ]
+    }
+  },
+  "plan": {
+    "capture": {
+      "backends": [
+        "wayland",
+        "portal"
+      ],
+      "notes": [
+        "the compositor advertises no screencopy protocol; the wayland backend will fail and the portal is used"
+      ]
+    },
+    "hotkeys": {
+      "backends": [
+        "portal",
+        "kde-shortcuts"
+      ]
+    }
+  }
+}

@@ -150,6 +150,7 @@ pub fn describe_detection(d: &hotkeys::Detection) -> (String, String) {
         Desktop::Niri => "niri",
         Desktop::Cosmic => "COSMIC",
         Desktop::Xfce => "Xfce",
+        Desktop::Wlroots => "wlroots",
         Desktop::Other => "other",
         Desktop::Unknown => "unknown",
     };

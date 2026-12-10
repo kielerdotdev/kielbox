@@ -43,7 +43,7 @@ Linux and macOS. Keep the script's lists in step with this table.
 
 | Crates | Must not depend on |
 | --- | --- |
-| `image-types`, `screenshot`, `screenshot-windows`, `screenshot-x11`, `screenshot-wayland`, `screenshot-portal`, `hdr`, `platform` | `rune` (UI framework); `tokio`, `async-std`, `smol`, `actix-rt` (async runtimes); `reqwest`, `hyper`, `ureq`, `isahc`, `surf`, `attohttpc`, `curl` (HTTP) |
+| `image-types`, `screenshot`, `screenshot-windows`, `screenshot-x11`, `screenshot-wayland`, `screenshot-portal`, `hdr`, `platform`, `session` | `rune` (UI framework); `tokio`, `async-std`, `smol`, `actix-rt` (async runtimes); `reqwest`, `hyper`, `ureq`, `isahc`, `surf`, `attohttpc`, `curl` (HTTP) |
 
 `async-io` and `futures-lite` are allowed: `zbus` needs a reactor for the portal
 backends, which drive it without a runtime.
@@ -53,6 +53,17 @@ Known violations, excluded in the script and still reported on every run:
 | Crate | Reaches | Through | Fix |
 | --- | --- | --- | --- |
 | `windows-capture`, `recording-tools` | `reqwest`, `hyper`, `tokio` | `telemetry` → `opentelemetry-otlp` (worker span propagation) | Move the OTLP exporter out of `telemetry` into a crate only the app links |
+
+## Desktop-session detection
+
+`crates/session` detects the session once (`SessionProfile`) and plans an ordered
+backend list per feature (`session::plan`). `platform` (capture) and `hotkeys` both use
+it; do not parse `XDG_*`, `WAYLAND_DISPLAY` or compositor variables anywhere else. To
+plan a new feature, add a `Feature` variant, its backend enum, a `Plan` field and a
+planner, then record the expected order in every fixture under
+`crates/session/tests/profiles/`. Overrides are `KIELBOX_BACKEND_<FEATURE>`. Export,
+redaction and adding a fixture are described in
+[setup diagnostics](SETUP_DIAGNOSTICS.md#desktop-session-profile).
 
 ## Source layout
 

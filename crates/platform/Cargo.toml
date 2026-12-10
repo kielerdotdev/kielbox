@@ -12,6 +12,7 @@ publish = false
 image-types.workspace = true
 screenshot.workspace = true
 hdr.workspace = true
+session.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

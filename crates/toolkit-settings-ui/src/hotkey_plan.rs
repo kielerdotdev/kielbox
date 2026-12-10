@@ -201,6 +201,7 @@ pub const fn desktop_name(d: Desktop) -> &'static str {
         Desktop::Niri => "niri",
         Desktop::Cosmic => "COSMIC",
         Desktop::Xfce => "Xfce",
+        Desktop::Wlroots => "a wlroots compositor",
         Desktop::Other => "another desktop",
         Desktop::Unknown => "an unknown desktop",
     }
