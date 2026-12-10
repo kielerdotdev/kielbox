@@ -333,7 +333,7 @@ mod tests {
         assert_eq!(p.dir_prefixes(), ["public_html", "public_html/shots"]);
         let p = RemotePath::build("", "x.png", &names()).unwrap();
         assert_eq!((p.full(), p.dir()), ("x.png".to_owned(), String::new()));
-        assert!(p.dir_prefixes().is_empty());
+        assert_eq!(p.dir_prefixes(), Vec::<String>::new());
         let p = RemotePath::build("/", "x.png", &names()).unwrap();
         assert_eq!((p.full(), p.dir()), ("/x.png".to_owned(), "/".to_owned()));
     }

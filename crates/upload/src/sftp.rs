@@ -5,7 +5,7 @@
 //!   [`crate::remote::untrusted_host_key_message`], which carries the offered fingerprint, so
 //!   the first use is an explicit "trust this key" decision; a different key is refused with
 //!   a mismatch message and never offered for trust. Nothing is sent before the key check.
-//! * **Authentication.** A private key file (OpenSSH or PuTTY format, optionally encrypted
+//! * **Authentication.** A private key file (`OpenSSH` or `PuTTY` format, optionally encrypted
 //!   with a passphrase from the secret store) is tried first, then a password from the secret
 //!   store. Secrets are read at upload time.
 //! * **Paths.** [`RemotePath`] (`%` codes in the remote directory, `..` refused); missing
@@ -161,6 +161,8 @@ struct KeyCheck {
     seen: Arc<Mutex<Option<SeenKey>>>,
 }
 
+// The trait's methods return futures; this one has nothing to await.
+#[allow(clippy::unused_async_trait_impl)]
 impl client::Handler for KeyCheck {
     type Error = russh::Error;
 

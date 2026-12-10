@@ -1,6 +1,8 @@
 //! The SFTP uploader against an in-process SSH server (russh's server half and russh-sftp's
 //! server handler over a temporary directory). No network beyond loopback.
 #![cfg(feature = "sftp")]
+// The server traits return futures; most of these handlers have nothing to await.
+#![allow(clippy::unused_async_trait_impl)]
 
 mod common;
 

@@ -190,7 +190,7 @@ struct SftpToml {
     username: String,
     /// `keyring:<name>`.
     password: Option<String>,
-    /// Private key file (OpenSSH or PuTTY); relative paths are under the config directory.
+    /// Private key file (`OpenSSH` or `PuTTY`); relative paths are under the config directory.
     key_file: Option<PathBuf>,
     /// `keyring:<name>` holding the key's passphrase.
     key_password: Option<String>,
