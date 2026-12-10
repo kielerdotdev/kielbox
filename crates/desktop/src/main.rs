@@ -33,6 +33,10 @@ mod rune_theme;
 mod rune_thumbs;
 mod rune_tools;
 mod rune_ui;
+#[cfg(windows)]
+mod screencast_hud;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod screencast_layout;
 mod setup_diagnostics;
 #[cfg(windows)]
 mod single_instance;
@@ -235,12 +239,15 @@ fn main() {
     let handle = app.handle();
     #[cfg(windows)]
     let shot = (!headless).then(|| rune_shot::install(&mut app));
+    #[cfg(windows)]
+    let recording_hud = (!headless).then(|| screencast_hud::install(&mut app));
     app.init(move || {
         let mut s = rune_ui::State::new();
         s.handle = Some(handle);
         #[cfg(windows)]
         {
             s.shot = shot;
+            s.capture.set_hud(recording_hud);
             if let Some(notice) = startup_notice {
                 s.notify(rune_ui::NoticeKind::Error, notice);
             }

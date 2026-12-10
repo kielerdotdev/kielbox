@@ -1689,23 +1689,27 @@ pub(crate) fn choose_screenshot_window(s: &mut AppState) {
             None,
             toolkit::services::LastRegionStore::none(),
         );
-        let windows = capturer
-            .with(|source| source.windows())
-            .map(|windows| {
-                windows
-                    .into_iter()
-                    .filter(|window| !window.minimized && !window.title.is_empty())
-                    .filter(|window| {
-                        !window.app_name.as_deref().is_some_and(|app| {
-                            app.eq_ignore_ascii_case("kielbox.exe")
-                                || app.eq_ignore_ascii_case("desktop.exe")
-                        })
-                    })
-                    .collect()
-            })
-            .map_err(|error| error.to_string());
+        let windows = capturable_windows(&capturer);
         Ok(JobResult::WindowTargets(revision, windows))
     });
+}
+
+/// Visible, titled windows other than Kielbox's own.
+#[cfg(windows)]
+pub(crate) fn capturable_windows(
+    capturer: &toolkit::services::ScreenCapturer,
+) -> Result<Vec<toolkit::types::WindowInfo>, String> {
+    capturer.with(|source| source.windows()).map_err(|e| e.to_string()).map(|windows| {
+        windows
+            .into_iter()
+            .filter(|window| !window.minimized && !window.title.is_empty())
+            .filter(|window| {
+                !window.app_name.as_deref().is_some_and(|app| {
+                    app.eq_ignore_ascii_case("kielbox.exe") || app.eq_ignore_ascii_case("desktop.exe")
+                })
+            })
+            .collect()
+    })
 }
 
 #[cfg(windows)]

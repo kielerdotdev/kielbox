@@ -117,6 +117,8 @@ pub struct Preferences {
     pub cloud_auto_upload: bool,
     /// Days a new share link stays valid; 0 = never expires.
     pub cloud_share_days: u32,
+    /// Seconds counted down before a quick screencast starts: 0, 3, 5 or 10.
+    pub screencast_countdown: u32,
 }
 pub fn default_hotkeys() -> [String; 7] {
     [
@@ -171,6 +173,7 @@ impl Default for Preferences {
             otel_url: String::new(),
             cloud_auto_upload: false,
             cloud_share_days: 7,
+            screencast_countdown: crate::screencast_layout::DEFAULT_COUNTDOWN_SECONDS,
         }
     }
 }
@@ -707,5 +710,13 @@ mod tests {
         smaller.save_to(&path).unwrap();
         assert_eq!(recovery::load(&path).preferences.fps, 30);
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+    #[test]
+    fn screencast_countdown_defaults_for_older_settings_and_round_trips() {
+        let older: Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(older.screencast_countdown, crate::screencast_layout::DEFAULT_COUNTDOWN_SECONDS);
+        let saved = Preferences { screencast_countdown: 10, ..Preferences::default() };
+        let loaded: Preferences = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert_eq!(loaded.screencast_countdown, 10);
     }
 }

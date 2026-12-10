@@ -36,6 +36,8 @@ pub struct TrayState {
 pub enum QuickState {
     #[default]
     Idle,
+    /// Counting down before a screencast starts.
+    Countdown,
     Starting,
     Recording,
     Paused,
@@ -46,6 +48,7 @@ impl QuickState {
     pub fn label(self) -> &'static str {
         match self {
             Self::Idle => "Ready to record",
+            Self::Countdown => "Screencast countdown…",
             Self::Starting => "Starting screencast…",
             Self::Recording => "Screencast recording",
             Self::Paused => "Screencast paused",
@@ -109,7 +112,7 @@ fn shortcut(label: &str, hotkey: &str) -> String {
 impl Presentation {
     fn with_screencast(mut self, state: QuickState) -> Self {
         let mode = match state {
-            QuickState::Starting => Mode::Starting,
+            QuickState::Countdown | QuickState::Starting => Mode::Starting,
             QuickState::Recording => Mode::Recording,
             QuickState::Paused | QuickState::Finishing => Mode::Stopping,
             QuickState::Idle | QuickState::Failed => return self,
@@ -256,6 +259,7 @@ impl Tray {
         self.quick_state = state;
         let label = shortcut(
             match state {
+                QuickState::Countdown => "Cancel screencast countdown",
                 QuickState::Starting => "Cancel starting screencast",
                 QuickState::Recording | QuickState::Paused => "Stop screencast",
                 QuickState::Finishing => "Finishing screencast…",
@@ -388,6 +392,7 @@ mod tests {
     #[test]
     fn quick_phases_keep_native_actions_and_truthful_indicator() {
         for (phase, mode) in [
+            (QuickState::Countdown, Mode::Starting),
             (QuickState::Starting, Mode::Starting),
             (QuickState::Recording, Mode::Recording),
             (QuickState::Paused, Mode::Stopping),
@@ -408,7 +413,7 @@ mod tests {
             .with_screencast(phase);
             assert_eq!(native.mode, Mode::Recording);
         }
-        assert!(!QuickState::Starting.can_pause());
+        assert!(!QuickState::Starting.can_pause() && !QuickState::Countdown.can_pause());
         assert!(QuickState::Recording.can_pause() && QuickState::Paused.can_pause());
         assert!(!QuickState::Finishing.can_pause());
     }
