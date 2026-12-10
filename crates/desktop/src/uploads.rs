@@ -290,11 +290,42 @@ fn immich_credential(
     Ok(read("share_slug")?.map(Credential::Slug))
 }
 
+/// Keyring entry of the random key that [`fingerprint`] hashes with.
+pub const STATE_KEY_NAME: &str = "kielbox-uploader-state-key";
+
+/// The random key of [`fingerprint`], created on first use. Without it a state file's name
+/// would be an unsalted hash of a short, guessable slug and the known server. When it cannot
+/// be stored, a key for this session only is used (history then starts afresh next time,
+/// like the secret itself in a memory-only store).
+fn state_key(store: &dyn SecretStore) -> String {
+    if let Ok(Some(key)) = store.get(STATE_KEY_NAME)
+        && !key.trim().is_empty()
+    {
+        return key.trim().to_owned();
+    }
+    static SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let mut bytes = [0u8; 32];
+    if getrandom::fill(&mut bytes).is_err() {
+        // Not expected on any supported OS; the session key below is still unique per run.
+        bytes[..16].copy_from_slice(&std::process::id().to_le_bytes().repeat(4));
+    }
+    let key: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    if store.set(STATE_KEY_NAME, &key).is_ok()
+        && store.get(STATE_KEY_NAME).ok().flatten().as_deref() == Some(key.as_str())
+    {
+        return key;
+    }
+    SESSION.get_or_init(|| key).clone()
+}
+
 /// Identifies one configuration of a destination without revealing its secrets: a SHA-256
-/// over the kind, the settings and the values of the secrets they reference. A different
-/// server, credential kind or share link gives a different state file.
+/// keyed with [`state_key`] over the kind, the settings and the values of the secrets they
+/// reference. A different server, credential kind or share link gives a different state
+/// file, and nobody without the keyring can test guesses of a slug against the file name.
 pub fn fingerprint(destination: &Destination, store: &dyn SecretStore) -> String {
     let mut hash = Sha256::new();
+    hash.update(state_key(store).as_bytes());
+    hash.update([0]);
     hash.update(destination.kind.as_bytes());
     for (key, value) in &destination.settings {
         hash.update([0]);
@@ -360,15 +391,22 @@ pub fn legacy_cloud_key(url: &str) -> Option<String> {
     Some(format!("kielbox-cloud-{:x}", Sha256::digest(origin.as_bytes())))
 }
 
+/// Keyring entries of the Cloudflare Access service token that preview builds from
+/// 2026-11-11 to 2026-12-03 stored without an origin scope.
+pub const LEGACY_CLOUD_UNSCOPED: [&str; 2] =
+    ["kielbox-cloud-client-id", "kielbox-cloud-client-secret"];
+
 /// Delete what the preview build's Kielbox Cloud left behind: the service token of
-/// `cloud_url` in `store` and `projects/cloud*.json*` in `dir`. Returns what could not be
-/// removed, one sentence each.
+/// `cloud_url` in `store` (and the unscoped one of older previews) and
+/// `projects/cloud*.json*` in `dir`. Returns what could not be removed, one sentence each.
 pub fn remove_legacy_cloud(cloud_url: &str, dir: &Path, store: &dyn SecretStore) -> Vec<String> {
     let mut problems = Vec::new();
-    if let Some(key) = legacy_cloud_key(cloud_url)
-        && let Err(e) = store.delete(&key)
-    {
-        problems.push(format!("The old Cloud token could not be removed: {e}"));
+    let scoped = legacy_cloud_key(cloud_url);
+    for key in scoped.iter().map(String::as_str).chain(LEGACY_CLOUD_UNSCOPED) {
+        // A missing entry is Ok.
+        if let Err(e) = store.delete(key) {
+            problems.push(format!("The old Cloud token could not be removed: {e}"));
+        }
     }
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
@@ -452,11 +490,18 @@ impl Queue {
 pub enum Command {
     /// Where to upload; `None` = uploads off.
     Configure(Option<Destination>),
-    /// Save a pasted share link of destination `id`; answered with [`Event::Saved`].
+    /// Store a pasted share link of destination `id`; answered with [`Event::Saved`]. Nothing
+    /// switches over yet: uploads wait until the UI answers with [`Command::FinishLink`].
     SaveLink {
         id: String,
         origin: String,
         credential: Credential,
+    },
+    /// The UI saved preferences with the stored link (`keep`), or could not (`!keep`). Keep:
+    /// forget the other credential kind and switch to the link. Otherwise restore what the
+    /// keyring held before, and carry on with the previous destination.
+    FinishLink {
+        keep: bool,
     },
     /// Check the configured destination without uploading anything.
     Check,
@@ -475,6 +520,19 @@ pub enum Command {
 pub struct SavedLink {
     pub destination: Destination,
     pub saved_in: String,
+    /// False when it is the link already in use (same settings and secret): nothing the UI
+    /// knows about uploads changes.
+    pub changed: bool,
+}
+
+/// A stored link waiting for the UI to save preferences.
+struct LinkTxn {
+    id: String,
+    destination: Destination,
+    /// Keyring entry written, and what it held before.
+    name: String,
+    previous: Option<String>,
+    changed: bool,
 }
 
 pub enum Event {
@@ -690,7 +748,11 @@ enum Done {
         stamp: Option<Stamp>,
         result: Result<UploadResult, UploadError>,
     },
-    Check(Result<CheckReport, String>),
+    /// `generation` is [`Worker::check_generation`] when the check started.
+    Check {
+        generation: u64,
+        result: Result<CheckReport, String>,
+    },
 }
 
 /// The active destination and what was built from it.
@@ -716,6 +778,11 @@ struct Worker {
     /// A new destination, applied once the running work has stopped.
     pending: Option<Option<Destination>>,
     check_cancel: Option<CancellationToken>,
+    /// Bumped when the destination or its link changes: a check that started before belongs
+    /// to the old link and its result is dropped.
+    check_generation: u64,
+    /// A stored link waiting for [`Command::FinishLink`]; uploads and checks wait for it.
+    link: Option<LinkTxn>,
     cancel: Option<CancellationToken>,
     tasks: JoinSet<()>,
     done: tmpsc::UnboundedSender<Done>,
@@ -743,6 +810,8 @@ async fn run(
         active: None,
         pending: None,
         check_cancel: None,
+        check_generation: 0,
+        link: None,
         cancel: None,
         tasks: JoinSet::new(),
         done: done_tx,
@@ -764,6 +833,9 @@ async fn run(
             Some(_) = worker.tasks.join_next(), if !worker.tasks.is_empty() => {}
         }
     }
+    // Preferences were not saved with a link still waiting (the UI answers before it shuts
+    // down): put the keyring back.
+    worker.finish_link(false);
     worker.shut_down(&mut done_rx).await;
 }
 
@@ -850,10 +922,16 @@ impl Worker {
         if let Some(token) = &self.cancel {
             token.cancel();
         }
-        if let Some(token) = &self.check_cancel {
+        self.drop_check();
+        self.pending = Some(destination);
+    }
+
+    /// Cancel a running check and make sure its result, if already on its way, is dropped.
+    fn drop_check(&mut self) {
+        if let Some(token) = self.check_cancel.take() {
             token.cancel();
         }
-        self.pending = Some(destination);
+        self.check_generation = self.check_generation.wrapping_add(1);
     }
 
     fn command(&mut self, command: Command) {
@@ -872,13 +950,12 @@ impl Worker {
                 origin,
                 credential,
             } => {
+                // A second paste before the UI answered the first: the first is undone.
+                self.finish_link(false);
                 let result = self.save_link(&id, &origin, &credential);
-                if let Ok(saved) = &result {
-                    // Same settings, new secret: the state file and the uploader change too.
-                    self.reconfigure(Some(saved.destination.clone()));
-                }
                 self.emit(Event::Saved(result));
             }
+            Command::FinishLink { keep } => self.finish_link(keep),
             Command::Check => self.check(),
             Command::CancelCheck => {
                 if let Some(cancel) = &self.check_cancel {
@@ -926,8 +1003,13 @@ impl Worker {
         }
     }
 
+    /// Store the link's secret, remembering what the entry held so [`Self::finish_link`] can
+    /// put it back. The other credential kind's entry and the active destination stay as
+    /// they are until the UI has saved preferences: if that fails, the previous link still
+    /// works. Running work is stopped first, since an upload or check of the previous
+    /// destination may read the entry being replaced.
     fn save_link(
-        &self,
+        &mut self,
         id: &str,
         origin: &str,
         credential: &Credential,
@@ -936,22 +1018,67 @@ impl Worker {
         // Fails early on an origin the uploader would refuse, before anything is stored.
         (self.make_uploader)(&destination)?;
         let name = secret_name(id, credential);
-        let store = &self.secrets.store;
+        let store = self.secrets.store.clone();
+        let previous = store.get(&name).map_err(|e| e.to_string())?;
+        let changed = previous.as_deref().map(str::trim) != Some(credential.secret())
+            || self.active.as_ref().map(|a| &a.destination) != Some(&destination)
+            || self.pending.is_some();
+        if changed {
+            if let Some(token) = &self.cancel {
+                token.cancel();
+            }
+            self.drop_check();
+        }
         store
             .set(&name, credential.secret())
             .map_err(|e| format!("The share link could not be saved: {e}"))?;
+        let txn = LinkTxn {
+            id: id.to_owned(),
+            destination: destination.clone(),
+            name: name.clone(),
+            previous,
+            changed,
+        };
         if store.get(&name).map_err(|e| e.to_string())?.as_deref() != Some(credential.secret()) {
+            self.link = Some(txn);
+            self.finish_link(false);
             return Err("The saved share link is hidden by a credential override.".into());
         }
-        for other in secret_names(id) {
-            if other != name {
-                let _ = store.delete(&other);
-            }
-        }
+        self.link = Some(txn);
         Ok(SavedLink {
             destination,
             saved_in: self.secrets.location.clone(),
+            changed,
         })
+    }
+
+    /// Settle the link [`Self::save_link`] stored: switch to it, or put the keyring back.
+    fn finish_link(&mut self, keep: bool) {
+        let Some(txn) = self.link.take() else {
+            return;
+        };
+        let store = self.secrets.store.clone();
+        if keep {
+            for other in secret_names(&txn.id) {
+                if other != txn.name {
+                    let _ = store.delete(&other);
+                }
+            }
+            if txn.changed {
+                // Same settings, new secret: the state file and the uploader change too.
+                self.reconfigure(Some(txn.destination));
+            }
+            return;
+        }
+        let restored = match &txn.previous {
+            Some(value) => store.set(&txn.name, value),
+            None => store.delete(&txn.name),
+        };
+        if let Err(error) = restored {
+            self.emit(Event::Warning(format!(
+                "The previous share link could not be restored: {error}"
+            )));
+        }
     }
 
     fn context(&mut self) -> Result<UploadContext, String> {
@@ -973,7 +1100,7 @@ impl Worker {
     }
 
     fn start_next(&mut self) {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.link.is_some() {
             return;
         }
         while let Some(path) = self.queue.next() {
@@ -1021,7 +1148,7 @@ impl Worker {
         if self.check_cancel.is_some() {
             return;
         }
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.link.is_some() {
             self.emit(Event::Checked(Err(
                 "The settings are being applied. Check again in a moment.".into(),
             )));
@@ -1041,6 +1168,7 @@ impl Worker {
         self.check_cancel = Some(cancel.clone());
         let context = context.with_cancel(cancel.clone());
         let done = self.done.clone();
+        let generation = self.check_generation;
         self.tasks.spawn(
             async move {
                 let result = tokio::select! {
@@ -1056,7 +1184,7 @@ impl Worker {
                         Err(e) => Err(e.to_string()),
                     },
                 };
-                let _ = done.send(Done::Check(result));
+                let _ = done.send(Done::Check { generation, result });
             }
             .in_current_span(),
         );
@@ -1147,7 +1275,12 @@ impl Worker {
                     }),
                 }
             }
-            Done::Check(result) => {
+            Done::Check { generation, result } => {
+                if generation != self.check_generation {
+                    // It checked the link that was replaced or removed since; the UI stopped
+                    // waiting for it then, and a newer check may be running.
+                    return;
+                }
                 self.check_cancel = None;
                 self.emit(Event::Checked(result));
             }

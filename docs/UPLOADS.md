@@ -34,8 +34,13 @@ preferences and stores the key in the Windows Credential Manager. It is not writ
 preference or state files, logs or error messages.
 
 **Check connection** asks the server for its version and for the link's details. It uploads
-nothing. On success it shows the album name, the link type and its expiry. It fails if the
-link is invalid, expired or deleted, does not allow uploads, or is password protected.
+nothing. On success it shows the album name, the link type (an album link or an individual
+one) and its expiry. It fails if the link is invalid, expired or deleted, does not allow
+uploads, or is password protected.
+
+You do not have to run the check first: the first upload with a link reads the same details
+and refuses a password-protected link, one that does not allow uploads and an expired one
+before it sends anything.
 
 The switches:
 
@@ -43,7 +48,8 @@ The switches:
   captures made while the switch is on; turning one on does not upload your existing library.
 - **Copy link after upload** is off by default.
 
-**Remove** forgets the destination and deletes its stored key.
+**Remove** forgets the destination, deletes its stored key and turns both auto-upload
+switches off, so a link you save later starts with auto-upload off.
 
 You can also upload by hand from the library. A card's **Upload** button shows Queued, then
 the upload progress; click it while it runs to cancel. When it finishes the button becomes
@@ -58,7 +64,13 @@ with people who may see everything in that album, or use a separate album for ca
 share.
 
 Kielbox stores only the Immich asset id for each item and rebuilds the link from the stored
-key when you copy it.
+key when you copy it. The CLI's history keeps `<server>/photos/<asset id>` instead, which
+holds no key and opens the capture for someone logged in to Immich.
+
+Immich answers that deep link with HTTP 404 to anything that does not run its web app, so
+chat apps that fetch a link preview (Slack, Discord, iMessage) show no preview or an error.
+The link still opens the capture in a browser. The bare `<server>/share/<key>` link does not
+have this problem, but it opens the album rather than your capture.
 
 ## Supported formats
 
@@ -77,7 +89,9 @@ duplicate and Kielbox treats that as success.
   request. A reverse proxy in front of Immich may reject big recordings with HTTP 413.
   Cloudflare Tunnel limits a request to about 100 MB. Raise your proxy's limit, or point
   Kielbox at an address that does not go through the tunnel.
-- **Password-protected links** are not supported yet and are refused by Check connection.
+- **Password-protected links** are not supported yet. Check connection and the first upload
+  with such a link refuse it. (Immich currently accepts uploads through a password-protected
+  link without the password; Kielbox does not rely on that.)
 - **API keys** are not supported yet. API-key mode, with private per-capture links,
   deletion and an album picker, is planned.
 - Only Immich can be set up in Rune. The other uploader types below are CLI-only for now.

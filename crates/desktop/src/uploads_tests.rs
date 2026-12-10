@@ -235,6 +235,31 @@ fn the_state_file_follows_server_credential_kind_and_link_but_never_names_the_se
     let slug = immich_destination("immich", ORIGIN, &Credential::Slug(KEY.into()));
     store.set("kielbox-uploader-immich-share-slug", KEY).unwrap();
     assert_ne!(state_path(dir, &slug, &store), first);
+
+    // The hash is keyed with a random value from the keyring, so the name of the file cannot
+    // be matched against guessed slugs.
+    let state_key = store.get(STATE_KEY_NAME).unwrap().expect("created on first use");
+    assert_eq!(state_key.len(), 64, "{state_key}");
+    let unkeyed = {
+        // What the name was before it was keyed: anyone could recompute it.
+        let mut hash = Sha256::new();
+        hash.update(b"immich");
+        for (k, v) in &key.settings {
+            hash.update([0]);
+            hash.update(k.as_bytes());
+            hash.update([0]);
+            hash.update(v.as_bytes());
+            if v.starts_with("keyring:") {
+                hash.update([0]);
+                hash.update(KEY.as_bytes());
+            }
+        }
+        format!("{:x}", hash.finalize())
+    };
+    assert!(!name.contains(&unkeyed[..32]), "{name}");
+    let other = InMemorySecretStore::new();
+    other.set("kielbox-uploader-immich-share-key", KEY).unwrap();
+    assert_ne!(state_path(dir, &key, &other), first, "another keyring, another name");
 }
 
 #[test]
@@ -266,10 +291,15 @@ fn the_preview_cloud_token_and_state_files_are_removed() {
     }
     let store = InMemorySecretStore::new();
     store.set(&expected, r#"{"client_id":"a","client_secret":"b"}"#).unwrap();
+    // Previews before 9a93366 kept the token unscoped.
+    store.set("kielbox-cloud-client-id", "id").unwrap();
+    store.set("kielbox-cloud-client-secret", "secret").unwrap();
     store.set("kielbox-uploader-immich-share-key", KEY).unwrap();
     let problems = remove_legacy_cloud("https://cloud.example.com", dir.path(), &store);
     assert!(problems.is_empty(), "{problems:?}");
     assert_eq!(store.get(&expected).unwrap(), None);
+    assert_eq!(store.get("kielbox-cloud-client-id").unwrap(), None);
+    assert_eq!(store.get("kielbox-cloud-client-secret").unwrap(), None);
     assert_eq!(
         store.get("kielbox-uploader-immich-share-key").unwrap().as_deref(),
         Some(KEY)
@@ -303,6 +333,8 @@ struct Fake {
     calls: Mutex<Vec<String>>,
     running: AtomicUsize,
     max_running: AtomicUsize,
+    /// `check` takes this long and ignores cancellation.
+    check_delay: Mutex<Duration>,
 }
 
 impl Fake {
@@ -312,6 +344,7 @@ impl Fake {
             calls: Mutex::default(),
             running: AtomicUsize::new(0),
             max_running: AtomicUsize::new(0),
+            check_delay: Mutex::new(Duration::ZERO),
         })
     }
     fn set(&self, name: &str, behaviour: Behaviour) {
@@ -386,6 +419,8 @@ impl Uploader for Fake {
     }
 
     async fn check(&self, ctx: &UploadContext) -> Result<Option<CheckReport>, UploadError> {
+        let delay = *self.check_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
         ctx.require_secret("kielbox-uploader-immich-share-key")?;
         Ok(Some(CheckReport {
             summary: "Immich v3.4.2: uploads go to album \"Trip\".".into(),
@@ -710,19 +745,26 @@ async fn saving_a_link_stores_only_its_secret_and_a_new_link_starts_a_fresh_hist
     let saved = result.unwrap();
     assert_eq!(saved.destination, destination());
     assert_eq!(saved.saved_in, "test store");
+    assert!(saved.changed);
     assert_eq!(
         store.get("kielbox-uploader-immich-share-key").unwrap().as_deref(),
         Some(KEY)
     );
     assert_eq!(
-        store.get("kielbox-uploader-immich-share-slug").unwrap(),
-        None,
-        "the other kind of link is forgotten"
+        store.get("kielbox-uploader-immich-share-slug").unwrap().as_deref(),
+        Some("old-slug"),
+        "kept until the UI has saved preferences"
     );
+    rig.handle.send(Command::FinishLink { keep: true });
     rig.wait("key saved", |e| {
         matches!(e, Event::Credentials { saved_in: Some(_) })
     })
     .await;
+    assert_eq!(
+        store.get("kielbox-uploader-immich-share-slug").unwrap(),
+        None,
+        "the other kind of link is forgotten"
+    );
 
     let shot = rig.file("shot.png", 10);
     rig.handle.send(Command::Upload(shot.clone()));
@@ -737,8 +779,104 @@ async fn saving_a_link_stores_only_its_secret_and_a_new_link_starts_a_fresh_hist
         credential: Credential::Key("second-key".into()),
     });
     rig.wait("Saved again", |e| matches!(e, Event::Saved(Ok(_)))).await;
+    rig.handle.send(Command::FinishLink { keep: true });
     assert_eq!(rig.loaded().await, 0);
     assert_ne!(state_path(&rig.state_dir(), &destination(), &*store), first);
+
+    // The same link again changes nothing: the history stays.
+    rig.handle.send(Command::SaveLink {
+        id: DEFAULT_ID.into(),
+        origin: ORIGIN.into(),
+        credential: Credential::Key("second-key".into()),
+    });
+    let Event::Saved(Ok(again)) = rig.wait("Saved", |e| matches!(e, Event::Saved(_))).await else {
+        unreachable!()
+    };
+    assert!(!again.changed);
+    rig.handle.send(Command::FinishLink { keep: true });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_whose_preferences_were_not_saved_is_rolled_back() {
+    let store = Arc::new(InMemorySecretStore::new());
+    store.set("kielbox-uploader-immich-share-key", KEY).unwrap();
+    let mut rig = rig_at(SHUTDOWN_GRACE, None, Some(store.clone()));
+    assert_eq!(rig.loaded().await, 0);
+    let first = rig.file("first.png", 10);
+    rig.handle.send(Command::Upload(first.clone()));
+    rig.uploaded(&first).await;
+
+    // A slug link: stored, but nothing else changes until the UI answers.
+    rig.handle.send(Command::SaveLink {
+        id: DEFAULT_ID.into(),
+        origin: "https://other.example.com".into(),
+        credential: Credential::Slug("new-slug".into()),
+    });
+    rig.wait("Saved", |e| matches!(e, Event::Saved(Ok(_)))).await;
+    let held = rig.file("held.png", 10);
+    rig.handle.send(Command::Upload(held.clone()));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(rig.fake.calls(), ["first.png"], "uploads wait for the UI's answer");
+
+    // Saving preferences failed: the keyring and the worker stay on the old link.
+    rig.handle.send(Command::FinishLink { keep: false });
+    rig.uploaded(&held).await;
+    assert_eq!(store.get("kielbox-uploader-immich-share-key").unwrap().as_deref(), Some(KEY));
+    assert_eq!(store.get("kielbox-uploader-immich-share-slug").unwrap(), None, "undone");
+    assert_eq!(rig.state().items.len(), 2, "both went to the old destination's history");
+    assert!(
+        !rig.seen.iter().any(|e| matches!(e, Event::Loaded { .. })),
+        "the old destination was never unloaded"
+    );
+
+    // A key link replacing a key: the old key comes back.
+    rig.handle.send(Command::SaveLink {
+        id: DEFAULT_ID.into(),
+        origin: ORIGIN.into(),
+        credential: Credential::Key("replacement".into()),
+    });
+    rig.wait("Saved", |e| matches!(e, Event::Saved(Ok(_)))).await;
+    assert_eq!(
+        store.get("kielbox-uploader-immich-share-key").unwrap().as_deref(),
+        Some("replacement")
+    );
+    rig.handle.send(Command::FinishLink { keep: false });
+    rig.handle.send(Command::CopyLink(first.clone()));
+    let Event::Link { url, .. } = rig.wait("Link", |e| matches!(e, Event::Link { .. })).await else {
+        unreachable!()
+    };
+    assert_eq!(url, format!("{ORIGIN}/share/{KEY}/photos/asset-first.png"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_of_a_replaced_link_is_not_reported() {
+    let mut rig = rig();
+    assert_eq!(rig.loaded().await, 0);
+    *rig.fake.check_delay.lock().unwrap() = Duration::from_millis(300);
+    rig.handle.send(Command::Check);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    rig.handle.send(Command::SaveLink {
+        id: DEFAULT_ID.into(),
+        origin: ORIGIN.into(),
+        credential: Credential::Key("another".into()),
+    });
+    rig.wait("Saved", |e| matches!(e, Event::Saved(Ok(_)))).await;
+    rig.handle.send(Command::FinishLink { keep: true });
+    rig.loaded().await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    rig.seen.extend(rig.handle.poll());
+    assert!(
+        !rig.seen.iter().any(|e| matches!(e, Event::Checked(_))),
+        "the old link's check result is dropped"
+    );
+    // A new check works.
+    *rig.fake.check_delay.lock().unwrap() = Duration::ZERO;
+    rig.handle.send(Command::Check);
+    let Event::Checked(result) = rig.wait("Checked", |e| matches!(e, Event::Checked(_))).await
+    else {
+        unreachable!()
+    };
+    assert!(result.is_ok(), "{:?}", result.err());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -814,6 +952,16 @@ async fn the_production_uploader_sends_the_key_from_the_keyring_as_a_header() {
         )
         .mount(&server)
         .await;
+    // Read before the first upload; a password-protected link would be refused here.
+    Mock::given(method("GET"))
+        .and(path("/api/shared-links/me"))
+        .and(header("x-immich-share-key", KEY))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"type": "ALBUM", "allowUpload": true})),
+        )
+        .mount(&server)
+        .await;
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(InMemorySecretStore::new());
     store.set("kielbox-uploader-immich-share-key", KEY).unwrap();
@@ -862,7 +1010,7 @@ async fn the_production_uploader_sends_the_key_from_the_keyring_as_a_header() {
         Some(format!("{}/share/{KEY}/photos/asset-9", server.uri()).as_str())
     );
     let requests = server.received_requests().await.unwrap();
-    assert_eq!(requests.len(), 1);
-    assert!(!requests[0].url.as_str().contains(KEY), "never in the URL");
+    assert_eq!(requests.len(), 2, "the link, then the upload");
+    assert!(requests.iter().all(|r| !r.url.as_str().contains(KEY)), "never in the URL");
     handle.shutdown();
 }

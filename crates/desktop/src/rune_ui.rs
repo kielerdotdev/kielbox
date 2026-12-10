@@ -229,6 +229,9 @@ pub struct State {
     pub handle: Option<AppHandle<State>>,
     pub wake: rune::Waker,
     pub headless: bool,
+    /// Tests: headless saves fail with this message.
+    #[cfg(test)]
+    pub(crate) failing_saves: Option<&'static str>,
     shortcut_drafts: [String; 7],
     binding_row: Option<usize>,
     #[cfg(windows)]
@@ -319,6 +322,8 @@ impl State {
             handle: None,
             wake: std::sync::Arc::new(|| {}),
             headless,
+            #[cfg(test)]
+            failing_saves: None,
             shortcut_drafts,
             binding_row: None,
             #[cfg(windows)]
@@ -417,6 +422,10 @@ impl State {
     }
     pub fn save_preferences(&mut self) -> bool {
         let headless = self.headless;
+        #[cfg(test)]
+        if let Some(error) = self.failing_saves {
+            return self.persist_preferences(|_| Err(anyhow::anyhow!(error)));
+        }
         self.persist_preferences(|preferences| if headless { Ok(()) } else { preferences.save() })
     }
     fn persist_preferences(

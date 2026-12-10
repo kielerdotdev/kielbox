@@ -179,14 +179,13 @@ fn worker_events_drive_the_card_and_the_notices() {
 fn a_saved_link_clears_the_field_and_a_check_remembers_the_album() {
     let mut state = State::new(false);
     state.link = TextEdit::new("https://photos.example.com/share/k").secure();
-    let out = apply(
-        &mut state,
-        Event::Saved(Ok(uploads::SavedLink {
-            destination: destination(),
-            saved_in: "Windows Credential Manager".into(),
-        })),
-    );
-    assert_eq!(out, vec![Outcome::Saved(destination())]);
+    let saved = uploads::SavedLink {
+        destination: destination(),
+        saved_in: "Windows Credential Manager".into(),
+        changed: true,
+    };
+    let out = apply(&mut state, Event::Saved(Ok(saved.clone())));
+    assert_eq!(out, vec![Outcome::Saved(saved)]);
     assert!(state.link.text.is_empty() && state.link.is_secure());
     apply(
         &mut state,
@@ -196,6 +195,17 @@ fn a_saved_link_clears_the_field_and_a_check_remembers_the_album() {
     );
     assert_eq!(state.saved_in.as_deref(), Some("Windows Credential Manager"));
 
+    // A result nobody waits for (a check of a link replaced since) is ignored.
+    let report = upload::CheckReport {
+        summary: "Immich v3.4.2: uploads go to album \"Old\".".into(),
+        album_name: Some("Old".into()),
+        ..Default::default()
+    };
+    apply(&mut state, Event::Checked(Ok(report)));
+    assert_eq!(state.check, Check::Idle);
+    assert_eq!(state.album, None);
+
+    state.check = Check::Running;
     apply(
         &mut state,
         Event::Checked(Ok(upload::CheckReport {
@@ -206,6 +216,7 @@ fn a_saved_link_clears_the_field_and_a_check_remembers_the_album() {
     );
     assert!(matches!(&state.check, Check::Connected(s) if s.contains("Trip")));
     assert_eq!(state.album.as_deref(), Some("Trip"));
+    state.check = Check::Running;
     let out = apply(
         &mut state,
         Event::Checked(Err("this share link does not allow uploads".into())),
@@ -429,34 +440,90 @@ fn a_saved_link_hides_the_field_until_replace_and_remove_forgets_it() {
     let generation = rt.state.uploads.consent_generation;
     click(&mut rt, "uploads-remove");
     assert!(rt.state.preferences.uploads.destinations.is_empty());
+    let u = &rt.state.preferences.uploads;
+    assert!(
+        !u.auto_upload_screenshots && !u.auto_upload_recordings,
+        "a link saved later needs a new opt-in"
+    );
     assert!(rt.state.uploads.saved_in.is_none() && rt.state.uploads.known.is_empty());
     assert_ne!(rt.state.uploads.consent_generation, generation);
     assert!(capture_consent(&rt.state).is_none());
+}
+
+fn saved(changed: bool) -> uploads::SavedLink {
+    uploads::SavedLink {
+        destination: destination(),
+        saved_in: "test".into(),
+        changed,
+    }
 }
 
 #[test]
 fn a_saved_link_becomes_the_destination_through_poll() {
     let mut rt = runtime(|s| s.preferences = prefs(false, true, false));
     rt.state.uploads.known.insert(PathBuf::from("old.png"), known(1));
+    rt.state.uploads.replacing = true;
     let generation = rt.state.uploads.consent_generation;
     let mut out = Vec::new();
-    rt.state.uploads.apply(
-        Event::Saved(Ok(uploads::SavedLink {
-            destination: destination(),
-            saved_in: "test".into(),
-        })),
-        &mut out,
-    );
-    let [Outcome::Saved(saved)] = &out[..] else {
+    rt.state.uploads.apply(Event::Saved(Ok(saved(true))), &mut out);
+    let [Outcome::Saved(link)] = &out[..] else {
         panic!("{out:?}")
     };
-    // What `poll` does with it.
-    rt.state.preferences.uploads.destinations = vec![saved.clone()];
-    assert!(rt.state.save_preferences());
-    destination_changed(&mut rt.state);
+    link_saved(&mut rt.state, link.clone());
     assert_eq!(rt.state.preferences.uploads.active(), Some(&destination()));
     assert!(rt.state.uploads.known.is_empty());
     assert_ne!(rt.state.uploads.consent_generation, generation);
+    assert_eq!(rt.state.uploads.saved_in.as_deref(), Some("test"));
+    assert!(!rt.state.uploads.replacing);
+
+    // The same link pasted again: what was uploaded is still known.
+    rt.state.uploads.known.insert(PathBuf::from("old.png"), known(1));
+    let generation = rt.state.uploads.consent_generation;
+    link_saved(&mut rt.state, saved(false));
+    assert_eq!(rt.state.uploads.known.len(), 1);
+    assert_eq!(rt.state.uploads.consent_generation, generation);
+}
+
+#[test]
+fn a_link_whose_preferences_cannot_be_saved_leaves_everything_as_it_was() {
+    let mut rt = runtime(|s| {
+        s.preferences = prefs(false, true, false);
+        assert!(s.save_preferences());
+    });
+    rt.state.uploads.known.insert(PathBuf::from("old.png"), known(1));
+    let generation = rt.state.uploads.consent_generation;
+    rt.state.failing_saves = Some("Disk full");
+    link_saved(&mut rt.state, saved(true));
+    assert!(rt.state.preferences.uploads.destinations.is_empty());
+    assert!(rt.state.preferences.uploads.auto_upload_screenshots, "the rest is restored too");
+    assert_eq!(rt.state.uploads.known.len(), 1);
+    assert_eq!(rt.state.uploads.consent_generation, generation);
+    assert!(matches!(&rt.state.uploads.check, Check::Failed(m) if m.contains("Could not save")));
+}
+
+#[test]
+fn switches_whose_save_fails_keep_the_saved_value() {
+    let mut rt = runtime(|s| {
+        s.preferences = prefs(true, false, false);
+        assert!(s.save_preferences());
+    });
+    rt.state.uploads.saved_in = Some("test".into());
+    click(&mut rt, "nav-settings");
+    click(&mut rt, "settings-tab-5");
+    let generation = rt.state.uploads.consent_generation;
+    rt.state.failing_saves = Some("Disk full");
+    for key in ["uploads-auto-screenshots", "uploads-auto-recordings", "uploads-copy-link"] {
+        click(&mut rt, key);
+    }
+    let u = &rt.state.preferences.uploads;
+    assert!(!u.auto_upload_screenshots && !u.auto_upload_recordings && !u.copy_link_after_upload);
+    assert!(capture_consent(&rt.state).is_none(), "nothing is uploaded on an unsaved opt-in");
+    assert_eq!(rt.state.uploads.consent_generation, generation);
+
+    rt.state.failing_saves = None;
+    click(&mut rt, "uploads-auto-screenshots");
+    assert!(rt.state.preferences.uploads.auto_upload_screenshots);
+    assert!(capture_consent(&rt.state).is_some());
 }
 
 #[test]

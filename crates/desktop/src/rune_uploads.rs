@@ -7,7 +7,7 @@ use crate::{
     recordings::{CaptureKind, capture_kind},
     rune_theme::{self as theme, Btn, icons},
     rune_ui::{NoticeKind, State as App, settings_header},
-    uploads::{self, Command, Event, Known},
+    uploads::{self, Command, Event, Known, SavedLink},
 };
 use rune::{El, TextEdit, Tx, col, row};
 use std::{
@@ -61,8 +61,9 @@ pub enum Outcome {
     Copy(String),
     /// An upload finished; copy `link` if the user asked for that.
     Uploaded { link: Option<String> },
-    /// A share link was stored in the keyring; make it the destination.
-    Saved(Destination),
+    /// A share link was stored in the keyring; make it the destination and tell the worker
+    /// whether that was saved.
+    Saved(SavedLink),
 }
 
 pub struct State {
@@ -293,11 +294,13 @@ impl State {
             Event::Saved(result) => match result {
                 Ok(saved) => {
                     self.link.clear();
-                    self.album = None;
-                    out.push(Outcome::Saved(saved.destination));
+                    out.push(Outcome::Saved(saved));
                 }
                 Err(message) => self.check = Check::Failed(message),
             },
+            // Only the check the UI is waiting for: after a new link was saved or removed, a
+            // late answer is about the old one.
+            Event::Checked(_) if self.check != Check::Running => {}
             Event::Checked(result) => {
                 self.check = match result {
                     Ok(report) => {
@@ -466,24 +469,31 @@ pub fn poll(s: &mut App, tx: &mut Tx) -> bool {
                 }
                 s.notify(NoticeKind::Success, message);
             }
-            Outcome::Saved(destination) => {
-                let previous = std::mem::replace(
-                    &mut s.preferences.uploads.destinations,
-                    vec![destination],
-                );
-                if s.save_preferences() {
-                    destination_changed(s);
-                    s.uploads.configure(&s.preferences);
-                    s.notify(NoticeKind::Success, "Share link saved.");
-                } else {
-                    s.preferences.uploads.destinations = previous;
-                    s.uploads.check =
-                        Check::Failed("Could not save the upload settings.".into());
-                }
-            }
+            Outcome::Saved(saved) => link_saved(s, saved),
         }
     }
     changed
+}
+
+/// The worker stored a pasted link: make it the destination. The worker switches to it (and
+/// the keyring forgets the other credential kind) only once preferences are saved; if saving
+/// fails it restores the previous secret instead, so the keyring, the worker and the restored
+/// preferences all stay on the old link.
+fn link_saved(s: &mut App, saved: SavedLink) {
+    s.preferences.uploads.destinations = vec![saved.destination];
+    let kept = s.save_preferences();
+    s.uploads.send(&s.preferences, Command::FinishLink { keep: kept });
+    if kept {
+        if saved.changed {
+            destination_changed(s);
+        }
+        s.uploads.saved_in = Some(saved.saved_in);
+        s.uploads.replacing = false;
+        s.notify(NoticeKind::Success, "Share link saved.");
+    } else {
+        // `save_preferences` already restored the previous settings.
+        s.uploads.check = Check::Failed("Could not save the upload settings.".into());
+    }
 }
 
 // ---- card control -----------------------------------------------------------------------
@@ -587,13 +597,13 @@ pub fn settings(s: &App) -> El {
         Check::Connected(summary) => summary.clone(),
         Check::Failed(message) => message.clone(),
     };
+    // A failed save already restored the previous settings: flipping back would leave the
+    // unsaved value in memory, where `capture_consent` reads it.
     let auto = |key: &'static str, title: &'static str, on: bool, flip: fn(&mut Preferences)| {
         theme::switch(key, title, on, move |s, _| {
             flip(&mut s.preferences);
             if s.save_preferences() {
                 s.uploads.consent_generation = s.uploads.consent_generation.wrapping_add(1);
-            } else {
-                flip(&mut s.preferences);
             }
         })
     };
@@ -649,17 +659,15 @@ pub fn settings(s: &App) -> El {
                 |s, _| {
                     let u = &mut s.preferences.uploads;
                     u.copy_link_after_upload = !u.copy_link_after_upload;
-                    if !s.save_preferences() {
-                        let u = &mut s.preferences.uploads;
-                        u.copy_link_after_upload = !u.copy_link_after_upload;
-                    }
+                    // On failure the previous settings are already restored.
+                    s.save_preferences();
                 },
             ),
             false,
         ))
         .child(theme::setting(
             "Remove",
-            Some("Cancels uploads, removes the saved share link and forgets what was uploaded."),
+            Some("Cancels uploads, removes the saved share link, forgets what was uploaded and turns auto-upload off."),
             Btn::new("uploads-remove", "Remove")
                 .disabled(!configured || u.check == Check::Running)
                 .on(|s, _| remove(s))
@@ -669,12 +677,17 @@ pub fn settings(s: &App) -> El {
 }
 
 fn remove(s: &mut App) {
-    let previous = std::mem::take(&mut s.preferences.uploads.destinations);
-    let Some(id) = previous.first().map(|d| d.id.clone()) else {
+    let u = &mut s.preferences.uploads;
+    let Some(id) = u.active().map(|d| d.id.clone()) else {
         return;
     };
+    u.destinations.clear();
+    // The opt-in was for the removed destination; a link saved later must be opted into
+    // again.
+    u.auto_upload_screenshots = false;
+    u.auto_upload_recordings = false;
     if !s.save_preferences() {
-        s.preferences.uploads.destinations = previous;
+        // `save_preferences` restored the previous settings.
         return;
     }
     destination_changed(s);
