@@ -117,6 +117,9 @@ pub struct Preferences {
     pub cloud_auto_upload: bool,
     /// Days a new share link stays valid; 0 = never expires.
     pub cloud_share_days: u32,
+    /// Proxy for Kielbox Cloud and update checks. A password is only a `keyring:<name>`
+    /// reference into the OS credential store.
+    pub proxy: upload::ProxyConfig,
 }
 pub fn default_hotkeys() -> [String; 7] {
     [
@@ -171,6 +174,7 @@ impl Default for Preferences {
             otel_url: String::new(),
             cloud_auto_upload: false,
             cloud_share_days: 7,
+            proxy: upload::ProxyConfig::default(),
         }
     }
 }
@@ -407,12 +411,18 @@ mod tests {
         p.otel_url = "http://localhost:4318".into();
         p.cloud_auto_upload = true;
         p.cloud_share_days = 0;
+        p.proxy = upload::ProxyConfig {
+            mode: upload::ProxyMode::Manual,
+            url: "http://proxy.example:3128".into(),
+            ..Default::default()
+        };
         p.save_to(&path).unwrap();
         let loaded: Preferences = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(loaded.cloud_url, "https://cloud.example.com");
         assert_eq!(loaded.otel_url, "http://localhost:4318");
         assert!(loaded.cloud_auto_upload);
         assert_eq!(loaded.cloud_share_days, 0);
+        assert_eq!(loaded.proxy, p.proxy);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.to_lowercase().contains("secret"));
     }

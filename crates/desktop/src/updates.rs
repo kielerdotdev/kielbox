@@ -183,6 +183,8 @@ struct InstalledBackend {
     packages: PathBuf,
     current_directory: PathBuf,
     source: Source,
+    /// The user's proxy, shared with [`Updates::set_proxy`].
+    proxy: Arc<std::sync::Mutex<upload::ProxyConfig>>,
 }
 
 fn request_url(channel: Channel, file: &str) -> String {
@@ -216,8 +218,24 @@ fn tls_config() -> Result<rustls::ClientConfig, String> {
     Ok(tls)
 }
 
-fn http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+/// Looks the proxy password up (if any) on the calling worker thread: the credential store
+/// can block.
+fn resolve_proxy(proxy: &std::sync::Mutex<upload::ProxyConfig>) -> Result<upload::ResolvedProxy, String> {
+    let config = proxy.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    let resolved = if config.password_key().is_some() {
+        let store = toolkit_services::secrets::LayeredSecretStore::open();
+        config.resolve(Some(&store))
+    } else {
+        config.resolve(None)
+    };
+    resolved.map_err(|error| bounded_error(error.to_string()))
+}
+
+fn http_client(proxy: &upload::ResolvedProxy) -> Result<reqwest::Client, String> {
+    let builder = proxy
+        .apply(reqwest::Client::builder())
+        .map_err(|error| bounded_error(error.to_string()))?;
+    builder
         .tls_backend_preconfigured(tls_config()?)
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(10))
@@ -295,8 +313,9 @@ impl InstalledBackend {
             .enable_all()
             .build()
             .map_err(|error| format!("Cannot start the update network runtime: {error}"))?;
+        let proxy = resolve_proxy(&self.proxy)?;
         let response = runtime.block_on(async {
-            http_client()?
+            http_client(&proxy)?
                 .get(request_url(self.channel, file))
                 .header(reqwest::header::ACCEPT_ENCODING, "identity")
                 .timeout(timeout)
@@ -649,6 +668,7 @@ pub struct Updates {
     next_check: Instant,
     last_checked: Option<SystemTime>,
     failures: u32,
+    proxy: Arc<std::sync::Mutex<upload::ProxyConfig>>,
 }
 
 impl std::fmt::Debug for Updates {
@@ -727,6 +747,7 @@ impl Updates {
             packages: local.join("KielboxData").join("updates"),
             current_directory,
             source,
+            proxy: updates.proxy.clone(),
         }));
         Ok(updates)
     }
@@ -748,7 +769,13 @@ impl Updates {
             next_check: now + INITIAL_DELAY,
             last_checked: None,
             failures: 0,
+            proxy: Arc::default(),
         }
+    }
+
+    /// Use `proxy` for the next update request.
+    pub fn set_proxy(&self, proxy: upload::ProxyConfig) {
+        *self.proxy.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = proxy;
     }
 
     pub fn installed(&self) -> bool {

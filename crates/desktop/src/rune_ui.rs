@@ -183,6 +183,10 @@ pub struct State {
     pub palette: Option<crate::rune_palette::Palette>,
     pub preferences: Preferences,
     pub otel_url: TextEdit,
+    /// Manual proxy address being edited (applied with "Save proxy settings").
+    pub proxy_url: TextEdit,
+    /// Proxy mode chosen on the page; Manual applies only once its address is saved.
+    pub proxy_mode: upload::ProxyMode,
     pub notice: String,
     notice_kind: NoticeKind,
     notice_explicit: String,
@@ -277,6 +281,8 @@ impl State {
             diagnostics: Diagnostics::default(),
             palette: None,
             otel_url: TextEdit::new(&preferences.otel_url),
+            proxy_url: TextEdit::new(&preferences.proxy.url),
+            proxy_mode: preferences.proxy.mode,
             preferences,
             notice: String::new(),
             notice_kind: NoticeKind::Error,
@@ -754,6 +760,7 @@ pub fn setup(s: &mut State, wake: rune::Waker) {
     {
         let mut updates = crate::updates::Updates::new(std::time::Instant::now());
         updates.settings = s.preferences.updates.clone();
+        updates.set_proxy(s.preferences.proxy.clone());
         s.updates = Some(updates);
         match crate::hotkeys::Hotkeys::start_with(&s.preferences.hotkeys) {
             Ok(keys) => {
@@ -2763,7 +2770,10 @@ fn settings_app(s: &State) -> El {
                         s.notify(NoticeKind::Success, "Tracing settings saved. Restart Kielbox to apply.");
                     }
                 }).build())
-            ));
+            ))
+        .child(el().h(36.0))
+        .child(settings_header("Network proxy", None))
+        .child(proxy_settings(s));
     #[cfg(windows)]
     if let Some(updates) = &s.updates {
         section = section
@@ -2777,6 +2787,60 @@ fn settings_app(s: &State) -> El {
             ));
     }
     section
+}
+
+/// Proxy for Kielbox Cloud and update checks. Credentials are not edited here: set
+/// `proxy.username` and a `keyring:<name>` `proxy.password` in the preferences file.
+fn proxy_settings(s: &State) -> El {
+    use upload::ProxyMode;
+    const MODES: [(ProxyMode, &str); 3] =
+        [(ProxyMode::System, "System"), (ProxyMode::None, "None"), (ProxyMode::Manual, "Manual")];
+    let mode = s.proxy_mode;
+    let options = MODES.iter().map(|(m, t)| ((*t).to_owned(), *m == mode)).collect();
+    let mut section = col().w_full().gap(10.0).py(12.0)
+        .child(theme::small("Used for Kielbox Cloud and update checks. System follows Windows and the HTTPS_PROXY / NO_PROXY variables. NTLM and Kerberos proxies are not supported.").max_w(560.0))
+        .child(theme::segmented("proxy-mode", "Proxy", options, |s, i| {
+            s.proxy_mode = MODES[i].0;
+            if MODES[i].0 != ProxyMode::Manual {
+                let mut proxy = s.preferences.proxy.clone();
+                proxy.mode = MODES[i].0;
+                apply_proxy(s, proxy);
+            }
+        }));
+    if mode == ProxyMode::Manual {
+        section = section.child(
+            col().gap(8.0).w(320.0)
+                .child(theme::small("http://, https://, socks5:// or socks5h:// with host and port"))
+                .child(theme::field_shell(None, theme::input(
+                    "proxy-url", "Proxy address", &s.proxy_url, |s| &mut s.proxy_url)))
+                .child(Btn::new("proxy-save", "Save proxy settings").on(|s, _| {
+                    let mut proxy = s.preferences.proxy.clone();
+                    proxy.mode = ProxyMode::Manual;
+                    proxy.url = s.proxy_url.text.trim().to_owned();
+                    apply_proxy(s, proxy);
+                }).build()),
+        );
+    }
+    section
+}
+
+/// Validates, saves and hands the proxy to the Cloud worker and the updater.
+fn apply_proxy(s: &mut State, proxy: upload::ProxyConfig) {
+    if let Err(message) = proxy.validate() {
+        s.notify(NoticeKind::Error, format!("Proxy not saved: {message}"));
+        return;
+    }
+    s.preferences.proxy = proxy;
+    if !s.save_preferences() {
+        s.proxy_mode = s.preferences.proxy.mode;
+        return;
+    }
+    s.cloud.configure(&s.preferences);
+    #[cfg(windows)]
+    if let Some(updates) = &s.updates {
+        updates.set_proxy(s.preferences.proxy.clone());
+    }
+    s.notify(NoticeKind::Success, "Proxy settings saved.");
 }
 
 #[cfg(windows)]
@@ -3059,6 +3123,26 @@ mod rune_tests {
         rt.state.otel_url.text.clear();
         click(&mut rt, "otel-save");
         assert!(rt.state.preferences.otel_url.is_empty());
+    }
+
+    #[test]
+    fn proxy_settings_validate_before_saving() {
+        let mut rt = runtime();
+        rt.state.page = Page::Settings;
+        rt.state.settings_tab = 4;
+        rt.frame(0.0);
+        assert!(rt.find("proxy-url").is_none(), "System needs no address");
+        click(&mut rt, "proxy-mode-2");
+        assert_eq!(rt.state.preferences.proxy.mode, upload::ProxyMode::System, "not before saving");
+        rt.state.proxy_url.text = "ftp://proxy".into();
+        click(&mut rt, "proxy-save");
+        assert_eq!(rt.state.preferences.proxy, upload::ProxyConfig::default(), "rejected");
+        rt.state.proxy_url.text = " socks5h://127.0.0.1:1080 ".into();
+        click(&mut rt, "proxy-save");
+        assert_eq!(rt.state.preferences.proxy.mode, upload::ProxyMode::Manual);
+        assert_eq!(rt.state.preferences.proxy.url, "socks5h://127.0.0.1:1080");
+        click(&mut rt, "proxy-mode-1");
+        assert_eq!(rt.state.preferences.proxy.mode, upload::ProxyMode::None);
     }
 
     #[test]
