@@ -51,7 +51,8 @@ pub enum Command {
     Effect(effects::Effect),
     /// Runs a saved effect chain (watermarks, borders...) on the base image; one undo step.
     Preset(effects::EffectPreset),
-    /// Grows the canvas when annotations are drawn past the image edge (on by default).
+    /// Grows the canvas when annotations are drawn past the image edge. Off by default:
+    /// region-capture overlays crop in canvas coordinates and must never grow.
     AutoExpand(bool),
     /// Pads every side by this many pixels in the colour of the image edge.
     SmartPadding(u32),
@@ -281,7 +282,6 @@ impl Actor {
                             max_entries: 128,
                             max_bytes: 128 * 1024 * 1024,
                         });
-                        session.set_auto_expand(Some(a::AutoExpand::default()));
                         let mut raster = RasterCache::default();
                         publish(&mut session, &view, &latest, &mut raster);
                         q.notify_ui();

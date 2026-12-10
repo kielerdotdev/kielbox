@@ -7,6 +7,7 @@ use rune::{El, Key, KeyEvent, NativeSurface, TextEdit, col, el, row};
 use std::{path::PathBuf, sync::mpsc};
 use toolkit::{
     annotation as a,
+    effects::{self as fx, Effect, EffectPreset},
     image_editor::{Actor, Command, Event, Source},
     types::Frame,
 };
@@ -42,6 +43,13 @@ pub struct Annotation {
     anchor: bool,
     image_size: (u32, u32),
     checkpoints: Vec<(u64, PathBuf, bool, mpsc::Receiver<Result<(), String>>)>,
+    /// The auto-expand setting last sent to the actor.
+    auto_expand_sent: Option<bool>,
+    /// Effect preset builder: open state, name, watermark text and the effects so far.
+    pub presets_open: bool,
+    pub preset_name: TextEdit,
+    pub watermark_text: TextEdit,
+    pub draft: Vec<Effect>,
 }
 #[derive(Clone, Copy, Default)]
 struct Geometry {
@@ -113,6 +121,11 @@ impl Annotation {
             anchor: false,
             image_size: (1, 1),
             checkpoints: vec![],
+            auto_expand_sent: None,
+            presets_open: false,
+            preset_name: TextEdit::new(""),
+            watermark_text: TextEdit::new(""),
+            draft: vec![],
         })
     }
     /// Maps a point in the displayed raster back to the original image coordinates.
@@ -138,6 +151,13 @@ impl Annotation {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn take_accepted(&mut self) -> Option<Frame> {
         self.accepted.take()
+    }
+    /// Tells the actor whether to grow the canvas under annotations drawn past the edge.
+    pub fn sync_auto_expand(&mut self, on: bool) {
+        if self.auto_expand_sent != Some(on) {
+            self.auto_expand_sent = Some(on);
+            self.send(Command::AutoExpand(on));
+        }
     }
     pub fn set_recovery_path(&mut self, path: PathBuf) {
         self.recovery_path = path;
@@ -457,6 +477,7 @@ pub(crate) fn tool_icon(tool: a::Tool) -> &'static rune::Icon {
         Sticker => &icons::STAR,
         Grid => &icons::THUMBNAILS,
         Eraser => &icons::TRASH,
+        SmartEraser => &icons::ERASER,
         Crop => &icons::CROP,
         CutOut => &icons::SPLIT,
     }
@@ -464,6 +485,9 @@ pub(crate) fn tool_icon(tool: a::Tool) -> &'static rune::Icon {
 pub(crate) fn tool_name(tool: a::Tool) -> String {
     if tool == a::Tool::Freehand {
         return "Pen (hold Shift for a straight stroke)".into();
+    }
+    if tool == a::Tool::SmartEraser {
+        return "Smart eraser (covers an area with the colour around it)".into();
     }
     // `HighlightPen` → `Highlight pen`.
     let raw = format!("{tool:?}");
@@ -729,6 +753,7 @@ pub fn view(s: &AppState) -> El {
         .min_h(0.0)
         .child(bar)
         .child(dock)
+        .child(canvas_and_presets(s, a))
         .child(theme::small("Editable projects and recovery retain original pixels, including cropped or covered areas. Export PNG for flattened sharing; export does not save editable work.").px(24.0).pt(8.0))
         .child(row().px(24.0).gap(8.0).center_y()
             .child(Btn::new("annotation-select-next", "Select next annotation")
@@ -769,6 +794,227 @@ pub fn view(s: &AppState) -> El {
         );
     }
     page
+}
+/// The steps a preset can be built from in the editor.
+fn preset_steps() -> [(&'static str, &'static str, fn(&Annotation) -> Effect); 5] {
+    [
+        ("border", "Border", |_| Effect::Border { width: 8, color: [255, 255, 255, 255] }),
+        ("rounded", "Rounded corners", |_| Effect::RoundedCorners { radius: 12.0 }),
+        ("shadow", "Shadow", |_| Effect::DropShadow { params: fx::ShadowParams::default() }),
+        ("grayscale", "Grayscale", |_| Effect::Grayscale),
+        ("text", "Text watermark", |a| {
+            let text = a.watermark_text.text.trim();
+            Effect::TextWatermark(fx::TextWatermark {
+                text: if text.is_empty() { "©".into() } else { text.into() },
+                ..fx::TextWatermark::default()
+            })
+        }),
+    ]
+}
+fn effect_names(effects: &[Effect]) -> String {
+    if effects.is_empty() {
+        return "No effects yet".into();
+    }
+    effects
+        .iter()
+        .enumerate()
+        .map(|(i, e)| format!("{}. {}", i + 1, e.label()))
+        .collect::<Vec<_>>()
+        .join("  ·  ")
+}
+/// Canvas growth, smart padding and effect presets (apply, build, delete).
+fn canvas_and_presets(s: &AppState, a: &Annotation) -> El {
+    let auto = s.preferences.annotation_auto_expand;
+    let mut line = row()
+        .key("annotation-canvas-tools")
+        .px(24.0)
+        .pt(8.0)
+        .gap(8.0)
+        .center_y()
+        .child(theme::switch_line(
+            "annotation-auto-expand",
+            "Grow canvas past edges",
+            auto,
+            |s, _| {
+                s.preferences.annotation_auto_expand = !s.preferences.annotation_auto_expand;
+                if !s.save_preferences() {
+                    return;
+                }
+                let on = s.preferences.annotation_auto_expand;
+                if let Some(a) = &mut s.editor.annotation {
+                    a.sync_auto_expand(on);
+                }
+            },
+        ))
+        .child(
+            Btn::new("annotation-smart-padding", "Smart padding")
+                .ghost()
+                .on(send(|| Command::SmartPadding(24)))
+                .build(),
+        )
+        .child(theme::small("Presets"));
+    for (i, preset) in s.preferences.effect_presets.iter().enumerate() {
+        let name = preset.name.clone();
+        line = line
+            .child(
+                Btn::new(format!("annotation-preset-{i}"), name.clone())
+                    .ghost()
+                    .icon(&icons::EFFECTS)
+                    .on(move |s, _| {
+                        let preset = s.preferences.effect_presets.get(i).cloned();
+                        if let (Some(a), Some(p)) = (&mut s.editor.annotation, preset) {
+                            a.send(Command::Preset(p));
+                        }
+                    })
+                    .build(),
+            )
+            .child(
+                Btn::icon_only(
+                    format!("annotation-preset-delete-{i}"),
+                    format!("Delete preset {name}"),
+                    &icons::CLOSE,
+                )
+                .on(move |s, _| {
+                    if i < s.preferences.effect_presets.len() {
+                        s.preferences.effect_presets.remove(i);
+                        s.save_preferences();
+                    }
+                })
+                .build(),
+            );
+    }
+    line = line.child(
+        Btn::new(
+            "annotation-preset-new",
+            if a.presets_open { "Close preset builder" } else { "New preset…" },
+        )
+        .ghost()
+        .on(|s, _| {
+            if let Some(a) = &mut s.editor.annotation {
+                a.presets_open = !a.presets_open;
+            }
+        })
+        .build(),
+    );
+    let mut out = col().child(line.scroll_x().min_w(0.0));
+    if !a.presets_open {
+        return out;
+    }
+    let mut add = row().gap(6.0).center_y().child(theme::small("Add"));
+    for (key, title, make) in preset_steps() {
+        add = add.child(
+            Btn::new(format!("annotation-preset-add-{key}"), title)
+                .ghost()
+                .on(move |s, _| {
+                    if let Some(a) = &mut s.editor.annotation {
+                        let e = make(a);
+                        a.draft.push(e);
+                    }
+                })
+                .build(),
+        );
+    }
+    add = add.child(
+        Btn::new("annotation-preset-add-logo", "Logo watermark…")
+            .ghost()
+            .on(|_, tx| {
+                tx.open_file(
+                    rune::FileDialogOptions::default()
+                        .filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"]),
+                    |s: &mut AppState, result, _| match result {
+                        Ok(Some(path)) => {
+                            if let Some(a) = &mut s.editor.annotation {
+                                a.draft.push(Effect::ImageWatermark(fx::ImageWatermark {
+                                    path: path.to_string_lossy().into_owned(),
+                                    ..fx::ImageWatermark::default()
+                                }));
+                            }
+                        }
+                        Err(e) => s.notify(NoticeKind::Error, format!("Could not choose a logo: {e}")),
+                        Ok(None) => {}
+                    },
+                )
+            })
+            .build(),
+    );
+    let name = theme::field_shell(
+        None,
+        theme::input("annotation-preset-name", "Preset name", &a.preset_name, |s| {
+            &mut s.editor.annotation.as_mut().unwrap().preset_name
+        }),
+    )
+    .w(180.0);
+    let watermark = theme::field_shell(
+        None,
+        theme::input("annotation-watermark-text", "Watermark text", &a.watermark_text, |s| {
+            &mut s.editor.annotation.as_mut().unwrap().watermark_text
+        }),
+    )
+    .w(200.0);
+    let can_save = !a.draft.is_empty() && !a.preset_name.text.trim().is_empty();
+    let actions = row()
+        .gap(8.0)
+        .center_y()
+        .child(name)
+        .child(watermark)
+        .child(theme::small(effect_names(&a.draft)).min_w(0.0))
+        .child(theme::spacer())
+        .child(
+            Btn::new("annotation-preset-undo-step", "Remove last")
+                .ghost()
+                .disabled(a.draft.is_empty())
+                .on(|s, _| {
+                    if let Some(a) = &mut s.editor.annotation {
+                        a.draft.pop();
+                    }
+                })
+                .build(),
+        )
+        .child(
+            Btn::new("annotation-preset-try", "Apply to image")
+                .ghost()
+                .disabled(a.draft.is_empty())
+                .on(|s, _| {
+                    if let Some(a) = &mut s.editor.annotation {
+                        let preset = EffectPreset::new(a.preset_name.text.trim(), a.draft.clone());
+                        a.send(Command::Preset(preset));
+                    }
+                })
+                .build(),
+        )
+        .child(
+            Btn::new("annotation-preset-save", "Save preset")
+                .primary()
+                .disabled(!can_save)
+                .on(|s, _| {
+                    let Some(a) = &mut s.editor.annotation else { return };
+                    let name = a.preset_name.text.trim().to_owned();
+                    if name.is_empty() || a.draft.is_empty() {
+                        return;
+                    }
+                    let preset = EffectPreset::new(name.clone(), std::mem::take(&mut a.draft));
+                    a.presets_open = false;
+                    let presets = &mut s.preferences.effect_presets;
+                    match presets.iter_mut().find(|p| p.name.eq_ignore_ascii_case(&name)) {
+                        Some(existing) => *existing = preset,
+                        None => presets.push(preset),
+                    }
+                    s.save_preferences();
+                })
+                .build(),
+        );
+    out = out.child(
+        col()
+            .key("annotation-preset-builder")
+            .role("group")
+            .label("Effect preset builder")
+            .px(24.0)
+            .pt(8.0)
+            .gap(6.0)
+            .child(add.scroll_x().min_w(0.0))
+            .child(actions),
+    );
+    out
 }
 pub fn flush_save(s: &mut AppState) {
     if let Some((path, frame, consent)) =

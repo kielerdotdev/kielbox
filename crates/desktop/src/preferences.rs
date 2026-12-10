@@ -117,6 +117,10 @@ pub struct Preferences {
     pub cloud_auto_upload: bool,
     /// Days a new share link stays valid; 0 = never expires.
     pub cloud_share_days: u32,
+    /// Image editor: grow the canvas when an annotation is drawn past the image edge.
+    pub annotation_auto_expand: bool,
+    /// Image editor: saved effect chains (borders, watermarks, ...), applied in order.
+    pub effect_presets: Vec<toolkit::effects::EffectPreset>,
 }
 pub fn default_hotkeys() -> [String; 7] {
     [
@@ -171,6 +175,8 @@ impl Default for Preferences {
             otel_url: String::new(),
             cloud_auto_upload: false,
             cloud_share_days: 7,
+            annotation_auto_expand: true,
+            effect_presets: Vec::new(),
         }
     }
 }
