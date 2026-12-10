@@ -359,9 +359,13 @@ async fn live_immich_round_trip() {
         bad(&e, &bl, upload_msg);
     }
     if let Some(x) = env("IMMICH_E2E_PASSWORD_LINK") {
-        // Only check() refuses: Immich does not ask for the password on upload.
+        // Immich itself would accept the upload without the password; the uploader's
+        // pre-flight link lookup must refuse it before any bytes are sent.
         let (pup, pcx, pl) = from_link(&x);
         let e = pup.check(&pcx).await.expect_err("password link check");
+        bad(&e, &pl, "password-protected share links are not supported yet");
+        let req = UploadRequest::from_bytes(unique_png(), "kielbox-e2e-pw.png", UploadKind::Image);
+        let e = pup.upload(&req, &pcx).await.expect_err("password link upload");
         bad(&e, &pl, "password-protected share links are not supported yet");
     }
 }
