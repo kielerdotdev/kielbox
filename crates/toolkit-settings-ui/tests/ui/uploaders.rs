@@ -252,6 +252,44 @@ fn a_failed_test_upload_shows_the_reason() {
     assert!(!has_exact(&h, "Uploaded"));
 }
 
+const FP: &str = "SHA256:nThbg6kXUpJWGl7E1IGOCspRomTxdCARLviKw6E5SY8";
+
+fn sftp_test(error: String) -> (Harness<'static, SettingsApp>, Fixture) {
+    let t = FakeTester { result: Err(error), ..FakeTester::default() };
+    let settings = settings_with(
+        "box",
+        "type = 'sftp'\nhost = 'files.example.com'\nusername = 'me'\npassword = 'keyring:box-pw'",
+    );
+    let (app, fx) = app_custom(Page::Uploaders, settings, move |host, _| {
+        host.uploads = Arc::new(t);
+    });
+    let mut h = window(app, vec2(1120.0, 1900.0));
+    click(&mut h, "Destination box");
+    click(&mut h, "Test upload");
+    wait_busy(&mut h, 10);
+    (h, fx)
+}
+
+#[test]
+fn an_untrusted_sftp_host_key_can_be_trusted_from_the_test_result() {
+    let msg = upload::remote::untrusted_host_key_message("files.example.com", 22, "ssh-ed25519", FP);
+    let (mut h, _fx) = sftp_test(format!("box: authentication failed: {msg}"));
+    assert!(has(&h, "not trusted yet"), "{:?}", labels(&h));
+    assert!(working(&h).uploaders["box"].get("host_key").is_none());
+    click(&mut h, "Trust this host key");
+    h.run();
+    assert_eq!(working(&h).uploaders["box"].get("host_key").and_then(|v| v.as_str()), Some(FP));
+    assert!(!has_exact(&h, "Trust this host key"), "the old result is cleared");
+}
+
+#[test]
+fn a_changed_sftp_host_key_is_not_offered_for_trust() {
+    let msg = upload::remote::host_key_mismatch_message("files.example.com", 22, "ssh-ed25519", FP, FP);
+    let (h, _fx) = sftp_test(format!("box: authentication failed: {msg}"));
+    assert!(has(&h, "CHANGED"));
+    assert!(!has_exact(&h, "Trust this host key"));
+}
+
 #[test]
 fn a_running_test_shows_progress_and_can_be_cancelled() {
     let t = FakeTester {

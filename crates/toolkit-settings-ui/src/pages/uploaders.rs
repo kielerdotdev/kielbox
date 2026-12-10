@@ -29,8 +29,9 @@ use crate::{
     task::Slot,
     ui_kit::{self, Answer, Field},
     uploader_forms::{
-        FieldKind, FieldSpec, UploaderKind, check, fields, free_name, get_map, get_text,
-        name_problem, new_table, set_map, set_required_text, set_text,
+        FieldKind, FieldSpec, UploaderKind, check, fields, free_name, get_bool, get_map,
+        get_port, get_text, host_key_to_trust, name_problem, new_table, set_bool, set_map,
+        set_port, set_required_text, set_text, trust_host_key,
     },
     uploader_registry::{
         Collision, ImportPreview, Registry, Source, TestJob, import, import_collision,
@@ -738,6 +739,18 @@ fn field_row(
             }
             set_map(table, spec.key, &entries);
         }
+        FieldKind::Bool(default) => {
+            let mut on = get_bool(table, spec.key, default);
+            if ui_kit::switch(ui, spec.label, &mut on).changed() {
+                set_bool(table, spec.key, on, default);
+            }
+        }
+        FieldKind::Port => {
+            let mut v = get_port(table, spec.key);
+            if ui_kit::text_input(ui, spec.label, &mut v, "default", 90.0).changed() {
+                set_port(table, spec.key, &v);
+            }
+        }
         FieldKind::Secret => secret_field(ui, st, cx, uploader, spec, table),
     });
     ui.add_space(3.0);
@@ -842,6 +855,7 @@ fn secret_field(
 }
 
 fn test_card(ui: &mut Ui, st: &mut State, cx: &mut Cx<'_>, name: &str, usable: bool) {
+    let mut trusted = false;
     ui_kit::card(ui, Some("Test"), |ui| {
         ui_kit::hint(
             ui,
@@ -899,11 +913,37 @@ fn test_card(ui: &mut Ui, st: &mut State, cx: &mut Cx<'_>, name: &str, usable: b
                         ui_kit::severity_icon(ui, Severity::Error);
                         ui.add(egui::Label::new(RichText::new(e).color(ui_kit::ERROR_TEXT)).wrap());
                     });
+                    let kind = cx.settings.uploaders.get(name).and_then(UploaderKind::of);
+                    if let Some(fp) = host_key_to_trust(kind, e) {
+                        ui.add_space(6.0);
+                        ui_kit::hint(
+                            ui,
+                            "Trust the key only if this fingerprint matches the one the server's \
+                             administrator gives you. It is saved with the other settings.",
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(&fp).monospace().size(12.5))
+                                    .selectable(true),
+                            );
+                            if ui_kit::button(ui, "Trust this host key").clicked()
+                                && let Some(table) = cx.settings.uploaders.get_mut(name)
+                            {
+                                trust_host_key(table, &fp);
+                                trusted = true;
+                            }
+                        });
+                    }
                 }
                 None => {}
             }
         }
     });
+    if trusted {
+        st.test.result = None;
+        let t = ui.input(|i| i.time);
+        cx.toasts.success(t, "Host key trusted. Run the test again to upload.");
+    }
 }
 
 fn url_row(ui: &mut Ui, cx: &mut Cx<'_>, label: &str, url: &str) {

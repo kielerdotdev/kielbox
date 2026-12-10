@@ -28,14 +28,20 @@ pub enum UploaderKind {
     Local,
     /// A URL shortener.
     Shortener,
+    /// An SFTP server.
+    Sftp,
+    /// An FTP or FTPS server.
+    Ftp,
 }
 
 impl UploaderKind {
     /// The kinds a new destination can be.
-    pub const ALL: [UploaderKind; 5] = [
+    pub const ALL: [UploaderKind; 7] = [
         UploaderKind::Imgur,
         UploaderKind::S3,
         UploaderKind::Http,
+        UploaderKind::Sftp,
+        UploaderKind::Ftp,
         UploaderKind::Local,
         UploaderKind::Shortener,
     ];
@@ -48,6 +54,8 @@ impl UploaderKind {
             UploaderKind::Http => "http",
             UploaderKind::Local => "local",
             UploaderKind::Shortener => "shortener",
+            UploaderKind::Sftp => "sftp",
+            UploaderKind::Ftp => "ftp",
         }
     }
 
@@ -59,6 +67,8 @@ impl UploaderKind {
             UploaderKind::Http => "HTTP endpoint",
             UploaderKind::Local => "Local folder",
             UploaderKind::Shortener => "URL shortener",
+            UploaderKind::Sftp => "SFTP server",
+            UploaderKind::Ftp => "FTP / FTPS server",
         }
     }
 
@@ -71,6 +81,12 @@ impl UploaderKind {
             UploaderKind::Local => "Copy files into a folder and report a file:// or web URL.",
             UploaderKind::Shortener => {
                 "Turns long URLs into short ones (is.gd, v.gd, TinyURL or your own)."
+            }
+            UploaderKind::Sftp => {
+                "Copy files to your own server over SSH, with a password or a key; links come from a URL template."
+            }
+            UploaderKind::Ftp => {
+                "Copy files to an FTP server, encrypted with TLS (FTPS) unless you turn it off."
             }
         }
     }
@@ -95,6 +111,10 @@ pub enum FieldKind {
     Map,
     /// A folder path.
     Folder,
+    /// A yes/no switch stored as a TOML boolean; the value is the default when unset.
+    Bool(bool),
+    /// A TCP port stored as a TOML integer (unset: the protocol's usual port).
+    Port,
 }
 
 /// One editable key of an uploader table.
@@ -133,7 +153,7 @@ const fn adv(mut s: FieldSpec) -> FieldSpec {
     s
 }
 
-use FieldKind::{Choice, Folder, Map, Secret, Text};
+use FieldKind::{Bool, Choice, Folder, Map, Port, Secret, Text};
 
 const IMGUR: &[FieldSpec] = &[
     f(
@@ -272,6 +292,66 @@ const SHORTENER: &[FieldSpec] = &[
     adv(f("headers", "Extra headers", "Sent with every request.", Map)),
 ];
 
+const SFTP: &[FieldSpec] = &[
+    req(f("host", "Host", "Server name or address, without sftp://.", Text)),
+    req(f("username", "User name", "The account to log in as.", Text)),
+    f("password", "Password", "Stored in the keyring. Optional when a private key is set.", Secret),
+    f(
+        "key_file",
+        "Private key file",
+        "Path to an OpenSSH (id_ed25519) or PuTTY (.ppk) key; tried before the password.",
+        Text,
+    ),
+    f("key_password", "Key passphrase", "Only for an encrypted private key.", Secret),
+    f(
+        "remote_dir",
+        "Remote folder",
+        "Where files go, e.g. /var/www/shots/%y-%mo. Empty: the login folder.",
+        Text,
+    ),
+    f(
+        "public_url_template",
+        "Public URL",
+        "The link to copy, e.g. https://example.com/shots/{filename} ({dir}, {path} and % codes work too).",
+        Text,
+    ),
+    f(
+        "host_key",
+        "Trusted host key",
+        "SHA256 fingerprint of the server's key. Run a test upload to see the server's key and trust it.",
+        Text,
+    ),
+    adv(f("port", "Port", "Default 22.", Port)),
+    adv(f("create_dirs", "Create missing folders", "Create the remote folder if needed.", Bool(true))),
+];
+
+const FTP: &[FieldSpec] = &[
+    req(f("host", "Host", "Server name or address, without ftp://.", Text)),
+    f("username", "User name", "Empty logs in as anonymous.", Text),
+    f("password", "Password", "Stored in the keyring, never in settings.toml.", Secret),
+    f(
+        "tls",
+        "Encryption",
+        "explicit (default) secures the normal port with AUTH TLS; implicit uses TLS from the start (port 990); none sends the password in clear text.",
+        Choice(&["explicit", "implicit", "none"]),
+    ),
+    f(
+        "remote_dir",
+        "Remote folder",
+        "Where files go, e.g. public_html/shots/%y. Empty: the login folder.",
+        Text,
+    ),
+    f(
+        "public_url_template",
+        "Public URL",
+        "The link to copy, e.g. https://example.com/shots/{filename} ({dir}, {path} and % codes work too).",
+        Text,
+    ),
+    adv(f("port", "Port", "Default 21, or 990 for implicit TLS.", Port)),
+    adv(f("passive", "Passive mode", "Turn off only if the server needs active (PORT) connections.", Bool(true))),
+    adv(f("create_dirs", "Create missing folders", "Create the remote folder if needed.", Bool(true))),
+];
+
 /// The fields of `kind`.
 pub const fn fields(kind: UploaderKind) -> &'static [FieldSpec] {
     match kind {
@@ -280,6 +360,8 @@ pub const fn fields(kind: UploaderKind) -> &'static [FieldSpec] {
         UploaderKind::Http => HTTP,
         UploaderKind::Local => LOCAL,
         UploaderKind::Shortener => SHORTENER,
+        UploaderKind::Sftp => SFTP,
+        UploaderKind::Ftp => FTP,
     }
 }
 
@@ -298,9 +380,64 @@ pub fn new_table(kind: UploaderKind) -> Table {
         UploaderKind::Shortener => {
             t.insert("service".into(), Value::String("is.gd".into()));
         }
+        UploaderKind::Sftp => {
+            t.insert("host".into(), Value::String(String::new()));
+            t.insert("username".into(), Value::String(String::new()));
+        }
+        UploaderKind::Ftp => {
+            t.insert("host".into(), Value::String(String::new()));
+        }
         UploaderKind::Imgur | UploaderKind::Local => {}
     }
     t
+}
+
+/// A boolean key, or `default` when unset or not a boolean.
+pub fn get_bool(t: &Table, key: &str, default: bool) -> bool {
+    t.get(key).and_then(Value::as_bool).unwrap_or(default)
+}
+
+/// Sets a boolean key; the default value removes the key.
+pub fn set_bool(t: &mut Table, key: &str, value: bool, default: bool) {
+    if value == default {
+        t.remove(key);
+    } else {
+        t.insert(key.to_owned(), Value::Boolean(value));
+    }
+}
+
+/// A port key as text for editing (empty when unset).
+pub fn get_port(t: &Table, key: &str) -> String {
+    match t.get(key) {
+        Some(Value::Integer(n)) => n.to_string(),
+        Some(Value::String(s)) => s.clone(),
+        _ => String::new(),
+    }
+}
+
+/// Sets a port key from typed text: digits only (anything else is dropped), at most five;
+/// empty removes the key. Out-of-range numbers are kept so the builder can name the problem.
+pub fn set_port(t: &mut Table, key: &str, text: &str) {
+    let digits: String = text.chars().filter(char::is_ascii_digit).take(5).collect();
+    match digits.parse::<i64>() {
+        Ok(n) => {
+            t.insert(key.to_owned(), Value::Integer(n));
+        }
+        Err(_) => {
+            t.remove(key);
+        }
+    }
+}
+
+/// The fingerprint to offer for trust after a failed test of an SFTP destination: the
+/// server's key when the error says it is not trusted yet (never for a changed key).
+pub fn host_key_to_trust(kind: Option<UploaderKind>, error: &str) -> Option<String> {
+    (kind == Some(UploaderKind::Sftp)).then(|| upload::remote::untrusted_host_key(error)).flatten()
+}
+
+/// Pins `fingerprint` as the trusted host key of an SFTP table.
+pub fn trust_host_key(t: &mut Table, fingerprint: &str) {
+    t.insert("host_key".to_owned(), Value::String(fingerprint.to_owned()));
 }
 
 /// The string value at `key` (empty if unset or not a string).
@@ -440,7 +577,11 @@ mod tests {
                     [("X-A".to_owned(), Value::String("b".into()))].into_iter().collect(),
                 ),
                 Folder => Value::String("/tmp/ssx-out".into()),
+                Bool(default) => Value::Boolean(!default),
+                Port => Value::Integer(2222),
                 Text => Value::String(match (kind, spec.key) {
+                    (_, "host_key") => "SHA256:nThbg6kXUpJWGl7E1IGOCspRomTxdCARLviKw6E5SY8".to_owned(),
+                    (_, "host") => "files.example.com".to_owned(),
                     (UploaderKind::S3, "endpoint") => "https://s3.example.com".to_owned(),
                     (UploaderKind::Http, "url") => "https://example.com/up".to_owned(),
                     (UploaderKind::Shortener, "endpoint") => "https://s.example.com/api".to_owned(),
@@ -538,6 +679,14 @@ mod tests {
                                     );
                                 }
                             }
+                            UploaderKind::Sftp => {
+                                t.insert("host".into(), Value::String("h".into()));
+                                t.insert("username".into(), Value::String("me".into()));
+                                t.insert("password".into(), Value::String("keyring:p".into()));
+                            }
+                            UploaderKind::Ftp => {
+                                t.insert("host".into(), Value::String("h".into()));
+                            }
                             UploaderKind::Local => {}
                         }
                         if let Err(e) = check("c", &t, &dir()) {
@@ -561,6 +710,43 @@ mod tests {
         assert_eq!(t.get("custom_future_key").and_then(Value::as_integer), Some(5));
         set_text(&mut t, "method", "");
         assert!(t.get("method").is_none());
+    }
+
+    #[test]
+    fn bools_and_ports_round_trip() {
+        let mut t = Table::new();
+        assert!(get_bool(&t, "passive", true));
+        set_bool(&mut t, "passive", false, true);
+        assert_eq!(t.get("passive").and_then(Value::as_bool), Some(false));
+        set_bool(&mut t, "passive", true, true);
+        assert!(t.get("passive").is_none(), "the default is not written");
+        set_port(&mut t, "port", "22a2");
+        assert_eq!(t.get("port").and_then(Value::as_integer), Some(222));
+        assert_eq!(get_port(&t, "port"), "222");
+        set_port(&mut t, "port", "");
+        assert!(t.get("port").is_none());
+        set_port(&mut t, "port", "9999999");
+        assert_eq!(get_port(&t, "port"), "99999", "at most five digits");
+        let mut t = new_table(UploaderKind::Sftp);
+        t.insert("username".into(), Value::String("me".into()));
+        t.insert("password".into(), Value::String("keyring:p".into()));
+        t.insert("host".into(), Value::String("h".into()));
+        set_port(&mut t, "port", "99999");
+        let e = check("s", &t, &dir()).unwrap_err();
+        assert!(e.contains("99999"), "the builder names the bad port: {e}");
+    }
+
+    #[test]
+    fn only_an_untrusted_sftp_key_is_offered_for_trust() {
+        let fp = "SHA256:nThbg6kXUpJWGl7E1IGOCspRomTxdCARLviKw6E5SY8";
+        let untrusted = upload::remote::untrusted_host_key_message("h", 22, "ssh-ed25519", fp);
+        let changed = upload::remote::host_key_mismatch_message("h", 22, "ssh-ed25519", fp, fp);
+        assert_eq!(host_key_to_trust(Some(UploaderKind::Sftp), &untrusted).as_deref(), Some(fp));
+        assert_eq!(host_key_to_trust(Some(UploaderKind::Sftp), &changed), None);
+        assert_eq!(host_key_to_trust(Some(UploaderKind::Ftp), &untrusted), None);
+        let mut t = new_table(UploaderKind::Sftp);
+        trust_host_key(&mut t, fp);
+        assert_eq!(get_text(&t, "host_key"), fp);
     }
 
     #[test]
