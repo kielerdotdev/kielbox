@@ -112,6 +112,7 @@ fn lines_and_arrows() {
             a: PointF::new(a.0, a.1),
             b: PointF::new(b.0, b.1),
             heads: h,
+            control: None,
         })
     };
     add(
@@ -898,4 +899,91 @@ fn guides_option_draws_something() {
     let plain = shot(&d);
     let guided = render(&d, &RenderOptions { include_guides: true, ..RenderOptions::default() });
     assert_ne!(plain, guided);
+}
+
+#[test]
+fn curved_lines_and_arrows() {
+    let mut d = doc(W, H);
+    add(
+        &mut d,
+        stroke(Color::RED, 4.0),
+        ObjectKind::Line(LineShape {
+            a: PointF::new(20.0, 40.0),
+            b: PointF::new(220.0, 40.0),
+            control: Some(PointF::new(120.0, -10.0)),
+        }),
+    );
+    let heads = ArrowHeads { start: HeadStyle::Round, end: HeadStyle::Filled, size: 4.0, angle: 25.0 };
+    add(
+        &mut d,
+        stroke(Color::rgb(0, 255, 255), 3.0),
+        ObjectKind::Arrow(ArrowShape {
+            a: PointF::new(20.0, 140.0),
+            b: PointF::new(220.0, 100.0),
+            heads,
+            control: Some(PointF::new(60.0, 40.0)),
+        }),
+    );
+    let f = shot(&d);
+    // Ink on the bent path, none on the straight chord it replaced.
+    let red = |x: i32, y: i32| {
+        let p = image_effects::get_pixel(&f, x, y);
+        p[0] > 200 && p[1] < 80
+    };
+    assert!(red(120, 15), "apex of the curve");
+    assert!(!red(120, 40), "the chord stays clear");
+    assert_golden("curved_lines_and_arrows", &f);
+}
+
+#[test]
+fn smart_erase_blends_into_the_background() {
+    let bg = [235, 235, 220, 255];
+    let mut base = image_effects::solid_frame(W, H, bg);
+    // Dark "text" that the eraser should hide, and a gradient band for the stretch mode.
+    for y in 30..50u32 {
+        for x in 40..200u32 {
+            if (x / 4 + y / 5) % 2 == 0 {
+                let i = (y * W + x) as usize * 4;
+                base.data_mut()[i..i + 4].copy_from_slice(&[20, 20, 20, 255]);
+            }
+        }
+    }
+    for y in 90..140u32 {
+        for x in 0..W {
+            let i = (y * W + x) as usize * 4;
+            let v = (x * 255 / W) as u8;
+            base.data_mut()[i..i + 4].copy_from_slice(&[v, 100, 255 - v, 255]);
+        }
+    }
+    let mut d = image_editor::Document::new(base).unwrap();
+    add(
+        &mut d,
+        Style::default(),
+        ObjectKind::SmartErase(SmartEraseShape {
+            rect: RectF::new(36.0, 26.0, 168.0, 28.0),
+            mode: image_effects::SmartFill::Median,
+        }),
+    );
+    add(
+        &mut d,
+        Style::default(),
+        ObjectKind::SmartErase(SmartEraseShape {
+            rect: RectF::new(80.0, 100.0, 80.0, 30.0),
+            mode: image_effects::SmartFill::Stretch,
+        }),
+    );
+    let f = shot(&d);
+    for x in (40..200).step_by(7) {
+        assert_eq!(image_effects::get_pixel(&f, x, 40), bg, "x={x}");
+    }
+    // Stretch keeps the horizontal gradient running through the covered area.
+    let r: Vec<u8> = (82..158).step_by(8).map(|x| image_effects::get_pixel(&f, x, 115)[0]).collect();
+    assert!(r.windows(2).all(|w| w[0] <= w[1]), "{r:?}");
+    assert_golden("smart_erase", &f);
+    // Tiled/zoomed previews agree with the export inside the erased area.
+    let tile = render(
+        &d,
+        &RenderOptions { viewport: Some(Rect::new(100, 20, 60, 40)), ..RenderOptions::default() },
+    );
+    assert_eq!(image_effects::get_pixel(&tile, 10, 20), image_effects::get_pixel(&f, 110, 40));
 }

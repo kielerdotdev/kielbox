@@ -317,6 +317,12 @@ impl Document {
                             dirty = dirty.union(&o.render_bounds());
                         }
                     }
+                    // The fill is sampled from the 1-px ring around the rectangle.
+                    ObjectKind::SmartErase(_) => {
+                        if o.bounds().inflate(1.5).intersects(&dirty) {
+                            dirty = dirty.union(&o.render_bounds());
+                        }
+                    }
                     ObjectKind::Magnify(m) => {
                         if m.source_rect().intersects(&dirty) || o.bounds().intersects(&dirty) {
                             dirty = dirty.union(&o.render_bounds());
@@ -525,6 +531,19 @@ impl Document {
         Ok(())
     }
 
+    /// Applies every effect of `preset` in order to the base image (see
+    /// [`Document::apply_effect`]); `res` supplies watermark pixels.
+    pub fn apply_preset(
+        &mut self,
+        preset: &image_effects::EffectPreset,
+        res: &dyn image_effects::EffectResources,
+    ) -> Result<(), DocError> {
+        let Placed { frame, origin } = preset.apply(&self.base, res)?;
+        self.set_base(frame);
+        self.translate_all(origin.x as f32, origin.y as f32);
+        Ok(())
+    }
+
     /// Replaces the base image with `frame` of the same size (used by tools that bake
     /// pixels, such as flattening). Increments the base revision.
     pub fn replace_base(&mut self, frame: Frame) -> Result<(), DocError> {
@@ -661,7 +680,7 @@ mod tests {
             Object::new(
                 line,
                 Style::default(),
-                ObjectKind::Line(LineShape { a: PointF::new(2.0, 1.0), b: PointF::new(18.0, 1.0) }),
+                ObjectKind::Line(LineShape { a: PointF::new(2.0, 1.0), b: PointF::new(18.0, 1.0), control: None }),
             ),
         );
         d.cut_out(Axis::X, 5, 10).unwrap();

@@ -164,7 +164,7 @@ pub struct BoxShape {
     pub rotation: f32,
 }
 
-/// Two-point line.
+/// Two-point line, optionally bent into a quadratic curve.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LineShape {
@@ -172,9 +172,13 @@ pub struct LineShape {
     pub a: PointF,
     /// End.
     pub b: PointF,
+    /// Quadratic Bézier control point; `None` is a straight line. Absent in projects written
+    /// before curves existed, which therefore load as straight lines.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub control: Option<PointF>,
 }
 
-/// Arrow between two points.
+/// Arrow between two points, optionally bent into a quadratic curve.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ArrowShape {
@@ -184,6 +188,52 @@ pub struct ArrowShape {
     pub b: PointF,
     /// Heads.
     pub heads: ArrowHeads,
+    /// Quadratic Bézier control point; `None` is a straight arrow.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub control: Option<PointF>,
+}
+
+/// Number of segments a curve is flattened into for hit-testing and bounds.
+const CURVE_SEGMENTS: usize = 32;
+
+/// Point at `t` (0–1) on the quadratic Bézier `a`–`c`–`b`.
+pub fn quad_point(a: PointF, c: PointF, b: PointF, t: f32) -> PointF {
+    let u = 1.0 - t;
+    a * (u * u) + c * (2.0 * u * t) + b * (t * t)
+}
+
+/// The control point that makes the curve from `a` to `b` pass through `mid` at `t = 0.5`
+/// (what dragging the middle handle of a line sets).
+pub fn control_through(a: PointF, b: PointF, mid: PointF) -> PointF {
+    mid * 2.0 - (a + b) * 0.5
+}
+
+/// The on-curve midpoint (`t = 0.5`) of a possibly curved segment: where its bend handle is.
+pub fn curve_mid(a: PointF, control: Option<PointF>, b: PointF) -> PointF {
+    match control {
+        Some(c) => quad_point(a, c, b, 0.5),
+        None => a.lerp(b, 0.5),
+    }
+}
+
+/// The segment as a polyline: just the two ends when straight, else a flattened curve.
+pub fn curve_polyline(a: PointF, control: Option<PointF>, b: PointF) -> Vec<PointF> {
+    match control {
+        None => vec![a, b],
+        Some(c) => (0..=CURVE_SEGMENTS)
+            .map(|i| quad_point(a, c, b, i as f32 / CURVE_SEGMENTS as f32))
+            .collect(),
+    }
+}
+
+/// Region the smart eraser covers, filled from the pixels around it.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SmartEraseShape {
+    /// Covered region (image space).
+    pub rect: RectF,
+    /// How the fill is derived from the surrounding pixels.
+    pub mode: image_effects::SmartFill,
 }
 
 /// Freehand stroke; with `arrow` set it is the "freehand arrow" tool.
@@ -592,6 +642,8 @@ pub enum ObjectKind {
     Cursor(CursorShape),
     /// Grid / hatch fill.
     Grid(GridShape),
+    /// Smart eraser: covers a region with colour sampled around it.
+    SmartErase(SmartEraseShape),
     /// An object kind written by a newer version of ssx; preserved verbatim so saving the
     /// document again does not destroy it. Never rendered.
     #[serde(untagged)]
@@ -754,6 +806,7 @@ impl ObjectKind {
             ObjectKind::Sticker(_) => "sticker",
             ObjectKind::Cursor(_) => "cursor",
             ObjectKind::Grid(_) => "grid",
+            ObjectKind::SmartErase(_) => "smart_erase",
             ObjectKind::Unknown(_) => "unknown",
         }
     }
@@ -770,6 +823,7 @@ impl ObjectKind {
             ObjectKind::Spotlight(s) => Some((s.rect, 0.0)),
             ObjectKind::Blur(e) | ObjectKind::Pixelate(e) => Some((e.rect, 0.0)),
             ObjectKind::Grid(g) => Some((g.rect, 0.0)),
+            ObjectKind::SmartErase(e) => Some((e.rect, 0.0)),
             ObjectKind::Highlight(h) if h.points.is_empty() => Some((h.rect, 0.0)),
             _ => None,
         }
@@ -787,6 +841,7 @@ impl ObjectKind {
             ObjectKind::Spotlight(s) => Some(&mut s.rect),
             ObjectKind::Blur(e) | ObjectKind::Pixelate(e) => Some(&mut e.rect),
             ObjectKind::Grid(g) => Some(&mut g.rect),
+            ObjectKind::SmartErase(e) => Some(&mut e.rect),
             ObjectKind::Highlight(h) if h.points.is_empty() => Some(&mut h.rect),
             _ => None,
         }
@@ -834,6 +889,7 @@ impl ObjectKind {
                 | ObjectKind::Pixelate(_)
                 | ObjectKind::Magnify(_)
                 | ObjectKind::Spotlight(_)
+                | ObjectKind::SmartErase(_)
         )
     }
 
@@ -865,6 +921,7 @@ impl ObjectKind {
             ObjectKind::Arrow(a) => {
                 a.a = PointF::default();
                 a.b = PointF::default();
+                a.control = None;
             }
             ObjectKind::Freehand(f) => f.points.clear(),
             ObjectKind::Text(t) => {
@@ -902,6 +959,7 @@ impl ObjectKind {
             }
             ObjectKind::Cursor(c) => c.pos = PointF::default(),
             ObjectKind::Grid(g) => g.rect = RectF::default(),
+            ObjectKind::SmartErase(e) => e.rect = RectF::default(),
             ObjectKind::Unknown(_) => {}
         }
         k
@@ -918,8 +976,8 @@ impl Object {
     pub fn bounds(&self) -> RectF {
         let pts_bounds = |pts: &[PointF]| RectF::bounding(pts).unwrap_or_default();
         match &self.kind {
-            ObjectKind::Line(l) => pts_bounds(&[l.a, l.b]),
-            ObjectKind::Arrow(a) => pts_bounds(&[a.a, a.b]),
+            ObjectKind::Line(l) => pts_bounds(&curve_polyline(l.a, l.control, l.b)),
+            ObjectKind::Arrow(a) => pts_bounds(&curve_polyline(a.a, a.control, a.b)),
             ObjectKind::Freehand(f) => pts_bounds(&f.points),
             ObjectKind::Highlight(h) if !h.points.is_empty() => pts_bounds(&h.points),
             ObjectKind::Step(s) => RectF::from_center_size(s.center, s.diameter, s.diameter),
@@ -968,7 +1026,9 @@ impl Object {
             ObjectKind::Magnify(_) => grow += 2.0,
             ObjectKind::Spotlight(_) => return RectF::new(-1e6, -1e6, 2e6, 2e6),
             // Region effects paint only inside their own rectangle.
-            ObjectKind::Blur(_) | ObjectKind::Pixelate(_) => return self.bounds().inflate(1.0),
+            ObjectKind::Blur(_) | ObjectKind::Pixelate(_) | ObjectKind::SmartErase(_) => {
+                return self.bounds().inflate(1.0);
+            }
             _ => {}
         }
         r = r.inflate(grow);
@@ -1051,6 +1111,12 @@ impl Object {
                 fix(&mut c.scale, 1.0);
                 c.scale = c.scale.clamp(0.05, 50.0);
             }
+            ObjectKind::Line(LineShape { control, .. })
+            | ObjectKind::Arrow(ArrowShape { control, .. }) => {
+                if control.is_some_and(|c| !c.is_finite()) {
+                    *control = None;
+                }
+            }
             ObjectKind::Rectangle(b) | ObjectKind::Ellipse(b) => fix(&mut b.rotation, 0.0),
             ObjectKind::Image(i) => fix(&mut i.rotation, 0.0),
             ObjectKind::Sticker(s) => fix(&mut s.rotation, 0.0),
@@ -1068,10 +1134,12 @@ impl Object {
             ObjectKind::Line(l) => {
                 mv(&mut l.a);
                 mv(&mut l.b);
+                l.control.iter_mut().for_each(mv);
             }
             ObjectKind::Arrow(a) => {
                 mv(&mut a.a);
                 mv(&mut a.b);
+                a.control.iter_mut().for_each(mv);
             }
             ObjectKind::Freehand(f) => f.points.iter_mut().for_each(mv),
             ObjectKind::Highlight(h) => {
@@ -1117,10 +1185,12 @@ impl Object {
             ObjectKind::Line(l) => {
                 sc(&mut l.a);
                 sc(&mut l.b);
+                l.control.iter_mut().for_each(sc);
             }
             ObjectKind::Arrow(a) => {
                 sc(&mut a.a);
                 sc(&mut a.b);
+                a.control.iter_mut().for_each(sc);
             }
             ObjectKind::Freehand(f) => f.points.iter_mut().for_each(sc),
             ObjectKind::Highlight(h) => {
@@ -1212,10 +1282,12 @@ impl Object {
             ObjectKind::Line(l) => {
                 map(&mut l.a);
                 map(&mut l.b);
+                l.control.iter_mut().for_each(map);
             }
             ObjectKind::Arrow(a) => {
                 map(&mut a.a);
                 map(&mut a.b);
+                a.control.iter_mut().for_each(map);
             }
             ObjectKind::Freehand(f) => f.points.iter_mut().for_each(map),
             ObjectKind::Highlight(hl) => {
@@ -1244,6 +1316,9 @@ impl Object {
             ObjectKind::Grid(g) => {
                 remap_box(&mut g.rect, None);
             }
+            ObjectKind::SmartErase(e) => {
+                remap_box(&mut e.rect, None);
+            }
             ObjectKind::Rectangle(b) | ObjectKind::Ellipse(b) => {
                 remap_box(&mut b.rect, Some(&mut b.rotation));
             }
@@ -1261,10 +1336,12 @@ impl Object {
             ObjectKind::Line(l) => {
                 cp(&mut l.a);
                 cp(&mut l.b);
+                l.control.iter_mut().for_each(cp);
             }
             ObjectKind::Arrow(ar) => {
                 cp(&mut ar.a);
                 cp(&mut ar.b);
+                ar.control.iter_mut().for_each(cp);
             }
             ObjectKind::Freehand(f) => f.points.iter_mut().for_each(cp),
             ObjectKind::Highlight(h) => {
@@ -1342,10 +1419,12 @@ impl Object {
                 }
                 n >= 1.0 - slack / rx.min(ry)
             }
-            ObjectKind::Line(l) => dist_to_segment(p, l.a, l.b) <= sw / 2.0 + tol + 1.0,
+            ObjectKind::Line(l) => {
+                dist_to_polyline(p, &curve_polyline(l.a, l.control, l.b)) <= sw / 2.0 + tol + 1.0
+            }
             ObjectKind::Arrow(a) => {
                 let head = a.heads.length(self.style.stroke_width);
-                dist_to_segment(p, a.a, a.b) <= sw / 2.0 + tol + 1.0
+                dist_to_polyline(p, &curve_polyline(a.a, a.control, a.b)) <= sw / 2.0 + tol + 1.0
                     || (a.heads.end != HeadStyle::None && p.distance(a.b) <= head * 0.5 + tol)
                     || (a.heads.start != HeadStyle::None && p.distance(a.a) <= head * 0.5 + tol)
             }
@@ -1522,7 +1601,7 @@ mod tests {
         let mut o = Object::new(
             ObjectId(2),
             Style { stroke_width: 4.0, ..Style::default() },
-            ObjectKind::Line(LineShape { a: PointF::new(0.0, 0.0), b: PointF::new(100.0, 0.0) }),
+            ObjectKind::Line(LineShape { a: PointF::new(0.0, 0.0), b: PointF::new(100.0, 0.0), control: None }),
         );
         assert!(o.hit_test(PointF::new(50.0, 2.5), 0.0));
         assert!(!o.hit_test(PointF::new(50.0, 10.0), 2.0));
@@ -1531,6 +1610,7 @@ mod tests {
             a: PointF::new(0.0, 0.0),
             b: PointF::new(100.0, 0.0),
             heads: ArrowHeads::default(),
+            control: None,
         });
         assert!(o.hit_test(PointF::new(100.0, 6.0), 0.0), "arrow head widens the target");
     }
@@ -1574,7 +1654,7 @@ mod tests {
         let mut l = Object::new(
             ObjectId(4),
             Style::default(),
-            ObjectKind::Line(LineShape { a: PointF::new(3.0, 4.0), b: PointF::new(90.0, 40.0) }),
+            ObjectKind::Line(LineShape { a: PointF::new(3.0, 4.0), b: PointF::new(90.0, 40.0), control: None }),
         );
         let orig = l.clone();
         let (mut w, mut h) = (100.0, 50.0);
@@ -1593,7 +1673,7 @@ mod tests {
         let mut o = Object::new(
             ObjectId(5),
             Style::default(),
-            ObjectKind::Line(LineShape { a: PointF::new(10.0, 0.0), b: PointF::new(100.0, 0.0) }),
+            ObjectKind::Line(LineShape { a: PointF::new(10.0, 0.0), b: PointF::new(100.0, 0.0), control: None }),
         );
         o.cut(Axis::X, 40.0, 60.0);
         match &o.kind {

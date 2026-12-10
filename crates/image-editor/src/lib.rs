@@ -10,6 +10,7 @@
 //! | [`history`] | Command-pattern undo/redo with coalescing and bounded memory |
 //! | [`session`] | [`EditorSession`]: the interactive state machine a GUI drives |
 //! | [`project`] | The versioned `.ssxe` JSON project format |
+//! | [`preset`] | Effect presets and watermarks rendered with the editor's text engine |
 //!
 //! ```
 //! use image_editor::{EditorSession, Modifiers, PointF, RenderOptions, Tool};
@@ -33,6 +34,7 @@ pub mod geom;
 pub mod history;
 pub mod input;
 pub mod object;
+pub mod preset;
 pub mod project;
 pub mod render;
 pub mod session;
@@ -47,6 +49,7 @@ pub use history::{Command, History, HistoryLimits};
 pub use input::{CursorHint, Handle, HandleKind, Key, Modifiers, Overlay, SessionEvent};
 pub use object::{Object, ObjectId, ObjectKind};
 pub use render::{BaseFilter, RenderOptions, Renderer, render};
-pub use session::EditorSession;
+pub use preset::{EditorResources, apply_preset};
+pub use session::{AutoExpand, EditorSession};
 pub use style::{DashStyle, Fill, Style};
 pub use tool::{Preset, StyleMemory, Tool};
