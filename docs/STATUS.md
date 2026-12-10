@@ -14,7 +14,7 @@ recording, project, settings and installation formats.
 | Screencast | Existing WGC/FFmpeg worker, desktop recording, pause, stop and finalization |
 | Screenshots | Full desktop and active window save straight to the library. Region capture freezes the monitor under the pointer in a Rune overlay: drag to select, move/resize it, annotate with the toolbar under the selection, then copy, save or open in the editor |
 | Video editor | Load/validate existing edits, preview/playback, frame seeking, split/delete, drag-to-trim grips with ripple (one undo step), audio mute, undo/redo, autosave and MP4 export |
-| Images | Existing annotation actor, all tool choices, drag input, text labels, crop, rotate, undo/redo, image/project save |
+| Images | Existing annotation actor, all tool choices, drag input, text labels, crop, rotate, undo/redo, image/project save. Curved lines/arrows (drag the middle handle), smart eraser, canvas growth past the edges (switchable), smart padding and saved effect presets with text/logo watermarks |
 | Disk | Existing cancellable directory/NTFS scanner, progress, directory navigation and size bars |
 | Utilities | 17 task-specific forms, capture handoff, result-bound copy/save/reveal and format selection |
 | Settings | Capture folder, resolution/FPS, audio flags, replay microphone cleanup, tray behavior, shortcuts and updates |
