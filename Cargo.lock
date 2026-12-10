@@ -5681,6 +5681,7 @@ dependencies = [
  "screenshot-wayland",
  "screenshot-windows",
  "screenshot-x11",
+ "session",
  "thiserror 2.0.21",
  "tracing",
 ]

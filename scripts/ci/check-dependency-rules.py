@@ -22,6 +22,7 @@ CAPTURE_CRATES = [
     "screenshot-portal",
     "hdr",
     "platform",
+    "session",
 ]
 
 # Resolved separately: a target-specific edge (wgpu's wasm-only tokio, say) counts only

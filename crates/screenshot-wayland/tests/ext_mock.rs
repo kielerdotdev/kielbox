@@ -458,3 +458,13 @@ fn window_capture_uses_the_toplevel_source_when_unambiguous() {
     assert_eq!(f.rect(), Rect::new(100, 50, 210, 110));
     assert_eq!(first_pattern_mismatch(&f, 1, (100, 50)), None);
 }
+
+#[test]
+fn advertised_globals_lists_the_mock_protocols() {
+    let mock = MockServer::start(MockCfg::new(one_output()));
+    let globals =
+        screenshot_wayland::advertised_globals(&mock.config().target, Duration::from_secs(5)).unwrap();
+    assert!(globals.iter().any(|g| g == "wl_shm"), "{globals:?}");
+    assert!(globals.iter().any(|g| g == "ext_image_copy_capture_manager_v1"), "{globals:?}");
+    assert!(globals.windows(2).all(|w| w[0] < w[1]), "sorted and unique: {globals:?}");
+}

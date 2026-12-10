@@ -43,7 +43,7 @@ Linux and macOS. Keep the script's lists in step with this table.
 
 | Crates | Must not depend on |
 | --- | --- |
-| `image-types`, `screenshot`, `screenshot-windows`, `screenshot-x11`, `screenshot-wayland`, `screenshot-portal`, `hdr`, `platform` | `rune` (UI framework); `tokio`, `async-std`, `smol`, `actix-rt` (async runtimes); `reqwest`, `hyper`, `ureq`, `isahc`, `surf`, `attohttpc`, `curl` (HTTP) |
+| `image-types`, `screenshot`, `screenshot-windows`, `screenshot-x11`, `screenshot-wayland`, `screenshot-portal`, `hdr`, `platform`, `session` | `rune` (UI framework); `tokio`, `async-std`, `smol`, `actix-rt` (async runtimes); `reqwest`, `hyper`, `ureq`, `isahc`, `surf`, `attohttpc`, `curl` (HTTP) |
 
 `async-io` and `futures-lite` are allowed: `zbus` needs a reactor for the portal
 backends, which drive it without a runtime.

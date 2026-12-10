@@ -49,3 +49,15 @@ pub use ipc::Ipc;
 pub use transform::Transform;
 #[cfg(target_os = "linux")]
 pub use wl::Target;
+
+/// The interface names the compositor at `target` advertises, sorted and deduplicated
+/// (session diagnostics). Connects, lists the globals and disconnects; binds nothing that
+/// changes compositor state.
+#[cfg(target_os = "linux")]
+pub fn advertised_globals(target: &Target, timeout: std::time::Duration) -> screenshot::Result<Vec<String>> {
+    let s = wl::Session::open(target, timeout)?;
+    let mut names: Vec<String> = s.state.globals.iter().map(|g| g.interface.clone()).collect();
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
