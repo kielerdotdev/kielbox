@@ -38,8 +38,8 @@ desktop app does not use it. Nothing has been built or run on macOS.
 | Desktop app (Rune shell, library, settings) | Preview | Not started | Builds; capture, tray and shortcuts are Windows-only | Same as X11 |
 | Game/desktop recording, instant replay | NVIDIA AV1 (NVENC) | Not started | Backend only (MIT-SHM source) | Backend only (wlroots and portal/PipeWire sources) |
 | Screencast | WGC + FFmpeg | Not started | Backend only | Backend only |
-| Screenshots (screen, window, region) | Yes | Not started | Backend only | Backend only (wlr-screencopy; portal fallback) |
-| Region overlay | Rune overlay | Not started | Backend only (`screenshot-overlay`) | Backend only (`screenshot-overlay`, wlroots compositors) |
+| Screenshots (screen, window, region) | Yes | Not started | Backend only | Backend only (wlroots screencopy protocols; portal for other compositors) |
+| Region overlay | Yes | Not started | Backend only (`screenshot-overlay`) | Backend only (`screenshot-overlay`, wlroots compositors) |
 | Global shortcuts | Yes | Not started | Backend only (X11 grabs; GNOME/KDE bindings) | Backend only (GlobalShortcuts portal; GNOME/KDE bindings) |
 | Tray | Yes | Not started | Backend only (StatusNotifierItem) | Backend only (StatusNotifierItem) |
 | Image annotation editor | Rune | Not started | Not wired | Not wired |
