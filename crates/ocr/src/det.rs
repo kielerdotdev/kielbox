@@ -12,7 +12,9 @@ const STD: [f32; 3] = [0.229, 0.224, 0.225];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DetConfig {
-    /// Images whose short side is smaller are scaled up to it (small screenshot text).
+    /// Images whose short side is smaller are scaled up to it. Screenshots are kept at
+    /// their own scale: upscaling (RapidOCR's 736 default) splits words of small UI
+    /// text into separate boxes.
     pub min_side: usize,
     /// The long side is capped to bound memory and time.
     pub max_side: usize,
@@ -30,7 +32,7 @@ pub struct DetConfig {
 impl Default for DetConfig {
     fn default() -> Self {
         Self {
-            min_side: 736,
+            min_side: 32,
             max_side: 2400,
             thresh: 0.3,
             box_thresh: 0.5,
@@ -221,8 +223,9 @@ mod tests {
     fn input_size_is_a_multiple_of_32_and_bounded() {
         let cfg = DetConfig::default();
         assert_eq!(input_size(1920, 1080, &cfg), (1920, 1088));
-        // Small images are scaled up so their short side reaches 736.
-        assert_eq!(input_size(200, 100, &cfg), (1472, 736));
+        // Screenshot-sized images keep their scale; tiny ones are scaled up.
+        assert_eq!(input_size(900, 260, &cfg), (896, 256));
+        assert_eq!(input_size(40, 16, &cfg), (96, 32));
         // Long side is capped.
         let (w, h) = input_size(10_000, 800, &cfg);
         assert!(w <= 2400 + 16 && h >= 32 && w % 32 == 0 && h % 32 == 0);
