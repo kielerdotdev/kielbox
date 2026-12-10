@@ -35,13 +35,6 @@ __pycache__/
 /crates/toolkit-settings-ui/docs/*.png
 /crates/toolkit-settings-ui/tests/snapshots/*.png
 
-# Kielbox Cloud (cloud/): dependencies, build output and local secrets.
-/cloud/node_modules/
-/cloud/.wrangler/
-/cloud/dist/
-/cloud/.tanstack/
-/cloud/.dev.vars
-
 # Standalone Astro marketing site.
 /site/node_modules/
 /site/dist/
