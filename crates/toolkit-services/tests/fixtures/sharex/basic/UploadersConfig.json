@@ -1,0 +1,65 @@
+{
+  "ImgurAccountType": "Anonymous",
+  "ImgurOAuth2Info": {
+    "Client_ID": "synthetic-imgur-client",
+    "Client_Secret": "synthetic-imgur-secret"
+  },
+  "ImgurThumbnailType": "Large_Thumbnail",
+  "ImgurUploadSelectedAlbum": false,
+  "ImgurSelectedAlbum": null,
+  "AmazonS3Settings": {
+    "AccessKeyID": "AKIASYNTHETIC0000000",
+    "SecretAccessKey": "$DPAPIEncrypted$eWVrLXRlcmNlcy1jaXRlaHRueXM=",
+    "Endpoint": "s3.amazonaws.com",
+    "Region": "eu-central-1",
+    "UsePathStyle": false,
+    "Bucket": "synthetic-shots",
+    "ObjectPrefix": "ShareX/%y/%mo",
+    "UseCustomCNAME": true,
+    "CustomDomain": "cdn.example.com",
+    "StorageClass": "STANDARD",
+    "SetPublicACL": true,
+    "SignedPayload": false,
+    "RemoveExtensionImage": false
+  },
+  "DropboxOAuth2Info": null,
+  "CustomUploadersList": [
+    {
+      "Version": "15.0.0",
+      "Name": "Example Paste",
+      "DestinationType": "TextUploader",
+      "RequestMethod": "POST",
+      "RequestURL": "https://paste.example.com/api",
+      "Headers": {
+        "Authorization": "Bearer synthetic-paste-token"
+      },
+      "Body": "MultipartFormData",
+      "Arguments": {
+        "content": "{input}"
+      },
+      "URL": "{json:url}"
+    },
+    {
+      "Version": "15.0.0",
+      "Name": "Example Host",
+      "DestinationType": "ImageUploader, FileUploader",
+      "RequestMethod": "POST",
+      "RequestURL": "https://img.example.com/upload",
+      "Body": "MultipartFormData",
+      "FileFormName": "file",
+      "URL": "{json:data.link}"
+    },
+    {
+      "Version": "15.0.0",
+      "Name": "Broken",
+      "DestinationType": "ImageUploader",
+      "RequestMethod": "POST",
+      "RequestURL": "",
+      "Body": "MultipartFormData"
+    }
+  ],
+  "CustomImageUploaderSelected": 1,
+  "CustomTextUploaderSelected": 0,
+  "CustomFileUploaderSelected": 1,
+  "CustomURLShortenerSelected": 0
+}

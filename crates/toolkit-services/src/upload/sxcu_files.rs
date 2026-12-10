@@ -219,7 +219,7 @@ pub fn import_sxcu(
     import_with_store(config_dir, source, name, overwrite, LayeredSecretStore::open)
 }
 
-fn import_with_store(
+pub(crate) fn import_with_store(
     config_dir: &Path,
     source: &Path,
     name: Option<&str>,

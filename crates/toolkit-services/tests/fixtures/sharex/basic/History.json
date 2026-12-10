@@ -1,0 +1,37 @@
+{
+  "FileName": "shot1.png",
+  "FilePath": "C:\\Users\\example\\Documents\\ShareX\\Screenshots\\2024-03\\shot1.png",
+  "DateTime": "2024-03-01T10:15:30.1234567+01:00",
+  "Type": "Image",
+  "Host": "Amazon S3",
+  "URL": "https://cdn.example.com/ShareX/2024/03/shot1.png",
+  "ThumbnailURL": "",
+  "DeletionURL": "",
+  "ShortenedURL": "https://is.gd/synthetic",
+  "Tags": {
+    "WindowTitle": "Example window",
+    "ProcessName": "notepad"
+  }
+},
+{
+  "FileName": "note.txt",
+  "FilePath": "",
+  "DateTime": "2024-03-01T11:00:00Z",
+  "Type": "Text",
+  "Host": "Example Paste",
+  "URL": "https://paste.example.com/abc"
+},
+{
+  "FileName": "clip.mp4",
+  "FilePath": "C:\\Users\\example\\Documents\\ShareX\\Screenshots\\2024-03\\clip.mp4",
+  "DateTime": "2024-03-02T08:30:00",
+  "Type": "File",
+  "Host": "",
+  "URL": ""
+},
+{
+  "FileName": "",
+  "FilePath": "",
+  "DateTime": "2024-03-03T00:00:00Z",
+  "Type": "Image"
+},
