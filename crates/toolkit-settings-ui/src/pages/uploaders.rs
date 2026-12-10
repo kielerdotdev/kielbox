@@ -30,7 +30,7 @@ use crate::{
     ui_kit::{self, Answer, Field},
     uploader_forms::{
         FieldKind, FieldSpec, UploaderKind, check, fields, free_name, get_map, get_text,
-        name_problem, new_table, set_map, set_required_text, set_text,
+        name_problem, new_table, secret_value, set_map, set_required_text, set_text,
     },
     uploader_registry::{
         Collision, ImportPreview, Registry, Source, TestJob, import, import_collision,
@@ -810,10 +810,16 @@ fn secret_field(
             if ui_kit::button_if(ui, "Store secret", can, "Type the value first").clicked() {
                 let name =
                     secret_name.clone().unwrap_or_else(|| default_secret_name(uploader, spec.key));
-                let (v, value) = (vault.clone(), std::mem::take(input));
+                let (v, typed) = (vault.clone(), std::mem::take(input));
                 let (u, f) = (uploader.to_owned(), spec.key.to_owned());
+                let kind = UploaderKind::of(table);
                 st.secret_slot.start(cx.wake, move || {
-                    let result = v.set(&name, &value);
+                    // An Immich share link pasted whole is reduced to its key or slug here.
+                    let value = kind.map_or_else(
+                        || Ok(typed.clone()),
+                        |kind| secret_value(kind, &f, &typed),
+                    );
+                    let result = value.and_then(|value| v.set(&name, &value));
                     SecretMsg::Stored { uploader: u, field: f, name, result }
                 });
             }
