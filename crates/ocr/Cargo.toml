@@ -1,0 +1,21 @@
+[package]
+name = "ocr"
+description = "Offline OCR with PaddleOCR (PP-OCR) ONNX models: detection, recognition and reading order."
+version.workspace = true
+edition = "2024"
+rust-version.workspace = true
+license = "GPL-3.0-or-later"
+repository.workspace = true
+publish = false
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# The ONNX Runtime engine (added in the next commit).
+onnx = []
