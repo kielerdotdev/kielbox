@@ -427,7 +427,10 @@ pub(crate) fn finalized(s: &mut App, path: PathBuf, consent: CaptureConsent) {
 }
 
 fn configure(preferences: &Preferences) -> Command {
-    Command::Configure(preferences.uploads.active().cloned())
+    Command::Configure {
+        destination: preferences.uploads.active().cloned(),
+        proxy: preferences.proxy.clone(),
+    }
 }
 
 /// The destination changed: captures already running no longer have consent, and what the UI

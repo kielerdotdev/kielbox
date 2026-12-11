@@ -1,50 +1,10 @@
 //! Choosing a capture backend for the current session.
 
-use std::fmt;
-
 use screenshot::{CaptureBackend, CaptureError};
+use session::SessionProfile;
 
-/// The capture backends ssx knows about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum BackendKind {
-    /// Windows Graphics Capture / DXGI / GDI.
-    Windows,
-    /// Direct Wayland screencopy protocols (sway, Hyprland, other wlroots compositors).
-    Wayland,
-    /// `xdg-desktop-portal` and KWin `ScreenShot2` (GNOME, KDE Plasma).
-    Portal,
-    /// X11 (`GetImage` + MIT-SHM).
-    X11,
-}
-
-impl BackendKind {
-    /// Stable lowercase name, as accepted by `SSX_BACKEND`.
-    pub const fn name(self) -> &'static str {
-        match self {
-            BackendKind::Windows => "windows",
-            BackendKind::Wayland => "wayland",
-            BackendKind::Portal => "portal",
-            BackendKind::X11 => "x11",
-        }
-    }
-
-    /// Parses an `SSX_BACKEND` value.
-    pub fn from_name(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "windows" | "win" => Some(BackendKind::Windows),
-            "wayland" | "wlr" => Some(BackendKind::Wayland),
-            "portal" | "gnome" | "kde" => Some(BackendKind::Portal),
-            "x11" | "xorg" => Some(BackendKind::X11),
-            _ => None,
-        }
-    }
-}
-
-impl fmt::Display for BackendKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
-    }
-}
+/// The capture backends, defined in `session` so the planner can name them.
+pub use session::CaptureBackendKind as BackendKind;
 
 /// One backend that was tried during detection.
 #[derive(Debug)]
@@ -63,66 +23,35 @@ pub struct Detected {
     pub attempts: Vec<Attempt>,
 }
 
-/// Session facts that decide the candidate order. Split out so it can be tested without
-/// touching the real environment.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct SessionEnv {
-    pub ssx_backend: Option<String>,
-    pub xdg_session_type: Option<String>,
-    pub wayland_display: bool,
-    pub display: bool,
-}
-
-impl SessionEnv {
-    pub(crate) fn from_process() -> Self {
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-        Self {
-            ssx_backend: var("SSX_BACKEND"),
-            xdg_session_type: var("XDG_SESSION_TYPE"),
-            wayland_display: var("WAYLAND_DISPLAY").is_some(),
-            display: var("DISPLAY").is_some(),
-        }
+/// Candidate order for a session (see [`session::plan_capture`]), with planning errors as
+/// [`CaptureError::NoBackend`] and planner notes logged as warnings.
+pub(crate) fn candidates(
+    profile: &SessionProfile,
+    preferred: Option<BackendKind>,
+) -> Result<Vec<BackendKind>, CaptureError> {
+    let plan = session::plan_capture(profile, preferred);
+    for note in &plan.notes {
+        tracing::warn!("{note}");
     }
-}
-
-/// Candidate order for a session. A Wayland session never falls back to X11: XWayland only
-/// shows X clients, so an X11 "screenshot" there would silently miss native windows.
-pub(crate) fn candidates(env: &SessionEnv) -> Result<Vec<BackendKind>, CaptureError> {
-    if let Some(forced) = &env.ssx_backend {
-        return BackendKind::from_name(forced).map(|k| vec![k]).ok_or_else(|| {
-            CaptureError::NoBackend(format!(
-                "SSX_BACKEND={forced:?} is not one of: windows, wayland, portal, x11"
-            ))
-        });
-    }
-    if cfg!(windows) {
-        return Ok(vec![BackendKind::Windows]);
-    }
-    let wayland = env.wayland_display
-        || env.xdg_session_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("wayland"));
-    if wayland {
-        // wlroots compositors first (silent, no prompt); otherwise GNOME/KDE via portal.
-        return Ok(vec![BackendKind::Wayland, BackendKind::Portal]);
-    }
-    if env.display {
-        return Ok(vec![BackendKind::X11]);
-    }
-    Err(CaptureError::NoBackend(
-        "no graphical session found: neither WAYLAND_DISPLAY nor DISPLAY is set".into(),
-    ))
+    plan.result().map(<[_]>::to_vec).map_err(|e| CaptureError::NoBackend(e.to_owned()))
 }
 
 /// Picks and initialises the capture backend for this session.
 ///
-/// `SSX_BACKEND=windows|wayland|portal|x11` forces one. Otherwise: Windows uses the Windows
+/// `KIELBOX_BACKEND_CAPTURE=windows|wayland|portal|x11` (or a comma-separated order) forces
+/// the candidates; `SSX_BACKEND` is a deprecated alias. Otherwise: Windows uses the Windows
 /// backend; a Wayland session tries direct wlroots protocols and then the desktop portal
-/// (GNOME/KDE); an X11 session uses X11. `preferred` overrides the environment variable.
+/// (GNOME/KDE); an X11 session uses X11. `preferred` overrides the environment variables.
 pub fn detect_backend(preferred: Option<BackendKind>) -> Result<Detected, CaptureError> {
-    let mut env = SessionEnv::from_process();
-    if let Some(p) = preferred {
-        env.ssx_backend = Some(p.name().to_owned());
-    }
-    let order = candidates(&env)?;
+    detect_backend_for(&SessionProfile::detect(), preferred)
+}
+
+/// [`detect_backend`] for an already detected profile.
+pub fn detect_backend_for(
+    profile: &SessionProfile,
+    preferred: Option<BackendKind>,
+) -> Result<Detected, CaptureError> {
+    let order = candidates(profile, preferred)?;
     let mut attempts = Vec::new();
     for kind in order {
         match init(kind) {
@@ -143,6 +72,24 @@ pub fn detect_backend(preferred: Option<BackendKind>) -> Result<Detected, Captur
         .collect::<Vec<_>>()
         .join("; ");
     Err(CaptureError::NoBackend(why))
+}
+
+/// Fills in the capabilities only a live session can tell: on Linux with `WAYLAND_DISPLAY`
+/// set, the interfaces the compositor advertises. Connects and disconnects; changes nothing.
+/// Failures leave the field unset (not probed). Portal interfaces are not probed yet.
+pub fn probe_capabilities(profile: &mut SessionProfile) {
+    #[cfg(target_os = "linux")]
+    if profile.env.wayland_display.is_some() {
+        match screenshot_wayland::advertised_globals(
+            &screenshot_wayland::Target::Env,
+            std::time::Duration::from_secs(2),
+        ) {
+            Ok(globals) => profile.capabilities.wayland_globals = Some(globals),
+            Err(e) => tracing::debug!(error = %e, "could not list Wayland globals"),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = profile;
 }
 
 fn init(kind: BackendKind) -> Result<Box<dyn CaptureBackend>, CaptureError> {
@@ -166,49 +113,46 @@ fn init(kind: BackendKind) -> Result<Box<dyn CaptureBackend>, CaptureError> {
 
 #[cfg(test)]
 mod tests {
+    // The planning rules (and their former tables) live in `session::plan`; these check that
+    // platform maps them onto `CaptureError` unchanged.
     use super::*;
+    use session::{Env, Os};
 
-    fn env(f: impl FnOnce(&mut SessionEnv)) -> SessionEnv {
-        let mut e = SessionEnv::default();
-        f(&mut e);
-        e
+    fn linux(pairs: &[(&str, &str)]) -> SessionProfile {
+        SessionProfile::from_env(Os::Linux, Env::from_pairs(pairs.iter().copied()))
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn wayland_session_prefers_wlroots_then_portal_and_never_x11() {
-        let e = env(|e| {
-            e.wayland_display = true;
-            e.display = true; // XWayland is always present alongside
-        });
-        assert_eq!(candidates(&e).unwrap(), [BackendKind::Wayland, BackendKind::Portal]);
-        let e = env(|e| e.xdg_session_type = Some("Wayland".into()));
-        assert_eq!(candidates(&e).unwrap(), [BackendKind::Wayland, BackendKind::Portal]);
+        let p = linux(&[("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0")]);
+        assert_eq!(candidates(&p, None).unwrap(), [BackendKind::Wayland, BackendKind::Portal]);
+        let p = linux(&[("XDG_SESSION_TYPE", "Wayland")]);
+        assert_eq!(candidates(&p, None).unwrap(), [BackendKind::Wayland, BackendKind::Portal]);
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn x11_session_uses_x11() {
-        let e = env(|e| e.display = true);
-        assert_eq!(candidates(&e).unwrap(), [BackendKind::X11]);
+        assert_eq!(candidates(&linux(&[("DISPLAY", ":0")]), None).unwrap(), [BackendKind::X11]);
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn no_session_is_a_helpful_error() {
-        let err = candidates(&SessionEnv::default()).unwrap_err().to_string();
+        let err = candidates(&linux(&[]), None).unwrap_err();
+        assert!(matches!(err, CaptureError::NoBackend(_)));
+        let err = err.to_string();
         assert!(err.contains("WAYLAND_DISPLAY") && err.contains("DISPLAY"), "{err}");
     }
 
     #[test]
     fn override_wins_and_is_validated() {
-        let e = env(|e| {
-            e.wayland_display = true;
-            e.ssx_backend = Some("X11".into());
-        });
-        assert_eq!(candidates(&e).unwrap(), [BackendKind::X11]);
-        let e = env(|e| e.ssx_backend = Some("nope".into()));
-        assert!(candidates(&e).unwrap_err().to_string().contains("SSX_BACKEND"));
+        let p = linux(&[("WAYLAND_DISPLAY", "w"), ("SSX_BACKEND", "X11")]);
+        assert_eq!(candidates(&p, None).unwrap(), [BackendKind::X11]);
+        let p = linux(&[("SSX_BACKEND", "nope")]);
+        assert!(candidates(&p, None).unwrap_err().to_string().contains("SSX_BACKEND"));
+        let p = linux(&[("KIELBOX_BACKEND_CAPTURE", "portal"), ("SSX_BACKEND", "x11")]);
+        assert_eq!(candidates(&p, None).unwrap(), [BackendKind::Portal]);
+        // `preferred` beats both variables.
+        assert_eq!(candidates(&p, Some(BackendKind::Wayland)).unwrap(), [BackendKind::Wayland]);
     }
 
     #[test]
@@ -220,9 +164,9 @@ mod tests {
         assert_eq!(BackendKind::from_name("  KDE "), Some(BackendKind::Portal));
     }
 
-    #[cfg(windows)]
     #[test]
     fn windows_always_uses_the_windows_backend() {
-        assert_eq!(candidates(&SessionEnv::default()).unwrap(), [BackendKind::Windows]);
+        let p = SessionProfile::from_env(Os::Windows, Env::default());
+        assert_eq!(candidates(&p, None).unwrap(), [BackendKind::Windows]);
     }
 }

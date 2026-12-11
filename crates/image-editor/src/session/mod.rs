@@ -15,6 +15,7 @@
 //!   image space with [`crate::Document::image_rect_to_output`] to map them to viewports.
 //! * **No hidden global state**: the text engine and renderer live in the session.
 
+mod canvas;
 mod ops;
 mod textedit;
 
@@ -30,13 +31,14 @@ use crate::{
     input::{
         CropOverlay, CursorHint, Guide, Handle, HandleKind, Key, Modifiers, Overlay, SessionEvent,
     },
-    object::{ArrowHeads, ImageData, Object, ObjectId, ObjectKind, StickerSource},
+    object::{ArrowHeads, ImageData, Object, ObjectId, ObjectKind, StickerSource, curve_mid},
     render::{RenderOptions, Renderer},
     shapes,
     style::Style,
     tool::{Preset, StyleMemory, Tool},
 };
 
+pub use canvas::{AUTO_EXPAND_MAX_PAD, AutoExpand, expanded_padding};
 pub use textedit::{TextEditState, sync_text_rect};
 
 /// Pixels of hit slack around thin objects and handles, in *screen* pixels.
@@ -99,6 +101,7 @@ pub struct EditorSession {
     pub(crate) dirty: Option<Rect>,
     pub(crate) guides: Vec<Guide>,
     pub(crate) crop: Option<CropPending>,
+    pub(crate) auto_expand: Option<canvas::AutoExpand>,
 }
 
 impl std::fmt::Debug for EditorSession {
@@ -136,6 +139,7 @@ impl EditorSession {
             dirty: None,
             guides: Vec::new(),
             crop: None,
+            auto_expand: None,
         }
     }
 
@@ -426,6 +430,12 @@ impl EditorSession {
             match &o.kind {
                 ObjectKind::Balloon(b) => extras.push((HandleKind::Tail, b.tail)),
                 ObjectKind::Magnify(m) => extras.push((HandleKind::Source, m.source)),
+                ObjectKind::Line(l) => {
+                    extras.push((HandleKind::Endpoint(2), curve_mid(l.a, l.control, l.b)));
+                }
+                ObjectKind::Arrow(a) => {
+                    extras.push((HandleKind::Endpoint(2), curve_mid(a.a, a.control, a.b)));
+                }
                 _ => {}
             }
         }
@@ -618,13 +628,19 @@ impl EditorSession {
         self.guides.clear();
         match d {
             Drag::Create { id, tool, start, .. } => self.end_create(id, tool, start),
-            Drag::Move { .. }
-            | Drag::ResizeBox { .. }
-            | Drag::ResizeGroup { .. }
-            | Drag::Rotate { .. }
-            | Drag::Endpoint { .. }
-            | Drag::Tail { .. }
-            | Drag::Source { .. } => self.history.seal(),
+            Drag::Move { originals, .. } | Drag::ResizeGroup { originals, .. } => {
+                let ids: Vec<ObjectId> = originals.iter().map(|o| o.id).collect();
+                self.auto_expand_objects(&ids);
+                self.history.seal();
+            }
+            Drag::ResizeBox { original, .. }
+            | Drag::Rotate { original, .. }
+            | Drag::Endpoint { original, .. }
+            | Drag::Tail { original, .. }
+            | Drag::Source { original, .. } => {
+                self.auto_expand_objects(&[original.id]);
+                self.history.seal();
+            }
             Drag::Marquee { start, cur, base } => {
                 let r = RectF::from_points(start, cur);
                 let mut ids = base;
@@ -907,6 +923,21 @@ impl EditorSession {
                     ObjectKind::Arrow(a) => (&mut a.a, &mut a.b),
                     _ => return Drag::Endpoint { original, which, key },
                 };
+                if which == 2 {
+                    let (a, b) = (*a, *b);
+                    // The bend handle sits on the curve: solve for the control point that
+                    // puts the curve's midpoint under the pointer; near the chord it snaps
+                    // back to a straight line.
+                    let straight = a.lerp(b, 0.5).distance(p) * self.view_scale < MIN_DRAG_PX;
+                    let control = (!straight).then(|| crate::object::control_through(a, b, p));
+                    match &mut n.kind {
+                        ObjectKind::Line(l) => l.control = control,
+                        ObjectKind::Arrow(ar) => ar.control = control,
+                        _ => {}
+                    }
+                    self.modify(vec![original.clone()], vec![n], Some(key));
+                    return Drag::Endpoint { original, which, key };
+                }
                 let (moving, fixed) = if which == 0 { (a, *b) } else { (b, *a) };
                 if mods.shift {
                     p = geometry::constrain_45(fixed, p);
@@ -1146,6 +1177,7 @@ impl EditorSession {
             | Tool::Highlight
             | Tool::Spotlight
             | Tool::Grid
+            | Tool::SmartEraser
             | Tool::Balloon
             | Tool::Magnify
                 if tiny =>
@@ -1156,6 +1188,7 @@ impl EditorSession {
             }
             _ => {}
         }
+        self.auto_expand_objects(&[id]);
         self.history.seal();
         let starts_editing = matches!(tool, Tool::Balloon);
         self.set_selection(vec![id]);

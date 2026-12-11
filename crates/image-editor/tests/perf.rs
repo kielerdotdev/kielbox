@@ -47,6 +47,7 @@ fn big_doc(w: u32, h: u32, objects: usize) -> Document {
                         a: PointF::new(x, y),
                         b: PointF::new(x + 250.0, y + 100.0),
                         heads: ArrowHeads::default(),
+                        control: None,
                     }),
                 );
             }

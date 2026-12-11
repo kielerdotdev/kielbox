@@ -1,0 +1,23 @@
+[package]
+name = "name-pattern"
+description = "ShareX-compatible %-token patterns for file names, folders and upload templates (%y-%mo-%d, %rn{8}, %guid...)."
+version.workspace = true
+edition = "2024"
+rust-version.workspace = true
+license = "GPL-3.0-or-later"
+repository.workspace = true
+publish = false
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+fs4 = "0.13"
+unicode-segmentation = "1"
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+tempfile = "3"
+
+[lints]
+workspace = true

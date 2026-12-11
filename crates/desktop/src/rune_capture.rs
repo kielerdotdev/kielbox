@@ -16,8 +16,10 @@ use std::{
         mpsc,
     },
     thread::JoinHandle,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use crate::screencast_hud::{self as hud, Phase};
+use crate::screencast_layout as layout;
 use windows_capture::pipeline::{self, PipelineEvent, RecorderCommand};
 type Finalized = (PathBuf, Option<CaptureConsent>);
 
@@ -26,6 +28,30 @@ pub(crate) enum NativeMode {
     #[default]
     Replay,
     Recording,
+}
+
+/// What a quick screencast records, and where its HUD goes.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct QuickTarget {
+    pub capture: recording_tools::source::CaptureTarget,
+    pub label: String,
+    pub placed: Option<hud::Placed>,
+}
+impl QuickTarget {
+    /// The primary display (the shortcut, tray and main button).
+    pub fn primary() -> Self {
+        Self {
+            capture: recording_tools::source::CaptureTarget::Desktop,
+            label: "Primary display".into(),
+            placed: None,
+        }
+    }
+}
+
+struct Countdown {
+    deadline: Instant,
+    options: quick_recording::Options,
+    consent: Option<CaptureConsent>,
 }
 
 #[derive(Default)]
@@ -48,6 +74,12 @@ pub struct State {
     quick_state: QuickState,
     quick_stats: recording_tools::stats::StatsSnapshot,
     quick_warnings: Vec<String>,
+    quick_countdown: Option<Countdown>,
+    quick_target: Option<QuickTarget>,
+    hud: Option<hud::Hud>,
+    hud_phase: Phase,
+    /// The target picker is open.
+    pub(crate) picking: bool,
     source_choices: Vec<(Option<crate::preferences::SavedDisplay>, String)>,
     source_events: Option<
         mpsc::Receiver<
@@ -246,6 +278,11 @@ impl State {
             _ => *notice = "Replay is busy. Try again after the current save finishes.".into(),
         }
     }
+    pub(crate) fn set_hud(&mut self, hud: Option<hud::Hud>) {
+        self.hud = hud;
+    }
+    /// The screencast shortcut, tray item and main button: cancel a countdown,
+    /// stop a running screencast, or record the primary display.
     #[tracing::instrument(skip_all, name = "desktop.quick")]
     pub fn quick(
         &mut self,
@@ -253,33 +290,139 @@ impl State {
         notice: &mut String,
         consent: Option<CaptureConsent>,
     ) {
+        if self.quick_countdown.is_some() {
+            self.cancel_countdown(notice);
+            return;
+        }
         if let Some(worker) = &self.quick {
             worker.stop();
             self.quick_state = QuickState::Finishing;
             *notice = "Finishing screencast…".into();
             return;
         }
+        self.start_quick(QuickTarget::primary(), prefs, notice, consent);
+    }
+    /// A quick screencast is counting down, starting, running or saving.
+    pub(crate) fn quick_busy(&self) -> bool {
+        self.quick.is_some() || self.quick_countdown.is_some()
+    }
+    /// Records `target` after the configured countdown.
+    pub(crate) fn start_quick(
+        &mut self,
+        target: QuickTarget,
+        prefs: &Preferences,
+        notice: &mut String,
+        consent: Option<CaptureConsent>,
+    ) {
+        if self.quick_busy() {
+            *notice = "Finish the current screencast first.".into();
+            return;
+        }
         let options = quick_recording::Options {
-            target: recording_tools::source::CaptureTarget::Desktop,
+            target: target.capture.clone(),
             cursor: true,
             system_audio: prefs.system_audio,
             microphone: prefs.microphone,
             fps: prefs.fps.min(60),
             folder: prefs.folder.clone(),
         };
+        let seconds = layout::normalize_countdown(prefs.screencast_countdown);
+        self.quick_target = Some(target);
+        self.quick_stats = Default::default();
+        self.quick_warnings.clear();
+        if seconds == 0 {
+            self.show_hud(Phase::Starting);
+            if let Err(error) = self.launch_quick(options, consent) {
+                *notice = error;
+            } else {
+                *notice = "Starting screencast…".into();
+            }
+            return;
+        }
+        self.quick_countdown = Some(Countdown {
+            deadline: Instant::now() + Duration::from_secs(u64::from(seconds)),
+            options,
+            consent,
+        });
+        self.quick_state = QuickState::Countdown;
+        self.show_hud(Phase::Countdown(seconds));
+        *notice = format!("Screencast starts in {seconds} s. Press Esc to cancel.");
+    }
+    pub(crate) fn cancel_countdown(&mut self, notice: &mut String) {
+        if self.quick_countdown.take().is_some() {
+            self.quick_state = QuickState::Idle;
+            self.quick_target = None;
+            self.hide_hud();
+            *notice = "Screencast cancelled.".into();
+        }
+    }
+    fn launch_quick(
+        &mut self,
+        options: quick_recording::Options,
+        consent: Option<CaptureConsent>,
+    ) -> Result<(), String> {
         match quick_recording::Worker::start(options) {
             Ok(w) => {
                 self.quick = Some(w);
                 self.quick_consent = consent;
                 self.quick_state = QuickState::Starting;
-                self.quick_stats = Default::default();
-                self.quick_warnings.clear();
-                *notice = "Starting screencast…".into();
+                self.update_hud();
+                Ok(())
             }
             Err(e) => {
                 self.quick_state = QuickState::Failed;
-                *notice = format!("{e:#}");
+                self.quick_target = None;
+                self.hide_hud();
+                Err(format!("{e:#}"))
             }
+        }
+    }
+    fn show_hud(&mut self, phase: Phase) {
+        if let Some(hud) = &mut self.hud {
+            hud.show(self.quick_target.as_ref().and_then(|t| t.placed.as_ref()), phase.clone());
+        }
+        self.hud_phase = phase;
+    }
+    fn hide_hud(&mut self) {
+        if self.hud_phase != Phase::Hidden
+            && let Some(hud) = &mut self.hud
+        {
+            hud.hide();
+        }
+        self.hud_phase = Phase::Hidden;
+    }
+    /// What the HUD should show for the current screencast phase.
+    fn hud_phase_now(&self) -> Phase {
+        match self.quick_state {
+            QuickState::Countdown => self.quick_countdown.as_ref().map_or(Phase::Hidden, |c| {
+                Phase::Countdown(layout::countdown_label(
+                    c.deadline.saturating_duration_since(Instant::now()),
+                ).max(1))
+            }),
+            QuickState::Starting => Phase::Starting,
+            QuickState::Recording | QuickState::Paused => Phase::Recording {
+                elapsed: ui::clock(self.quick_stats.recorded.as_secs_f64()),
+                paused: self.quick_state == QuickState::Paused,
+            },
+            QuickState::Finishing => Phase::Finishing,
+            QuickState::Idle | QuickState::Failed => Phase::Hidden,
+        }
+    }
+    /// Pushes a changed HUD phase; unchanged ones cost nothing.
+    fn update_hud(&mut self) {
+        let phase = self.hud_phase_now();
+        if phase == self.hud_phase {
+            return;
+        }
+        if phase == Phase::Hidden {
+            self.hide_hud();
+        } else if self.hud_phase == Phase::Hidden {
+            self.show_hud(phase);
+        } else {
+            if let Some(hud) = &mut self.hud {
+                hud.set_phase(phase.clone());
+            }
+            self.hud_phase = phase;
         }
     }
     fn refresh_sources(&mut self, notice: &mut String) {
@@ -321,6 +464,7 @@ impl State {
             if let Some(worker) = &self.quick {
                 worker.pause(self.quick_state == QuickState::Paused);
             }
+            self.update_hud();
         }
     }
     pub fn tray_state(&self) -> crate::tray::TrayState {
@@ -483,6 +627,17 @@ impl State {
                 i += 1;
             }
         }
+        if self
+            .quick_countdown
+            .as_ref()
+            .is_some_and(|c| Instant::now() >= c.deadline)
+        {
+            let Countdown { options, consent, .. } = self.quick_countdown.take().unwrap();
+            if let Err(error) = self.launch_quick(options, consent) {
+                notices.push((ui::NoticeKind::Error, error));
+            }
+            changed = true;
+        }
         let (events, retired) = self.quick.as_ref().map(|w| w.poll()).unwrap_or_default();
         let mut terminal = false;
         for event in events {
@@ -538,8 +693,12 @@ impl State {
             }
             self.quick = None;
             self.quick_consent = None;
+            self.quick_target = None;
             changed = true;
         }
+        let shown = self.hud_phase.clone();
+        self.update_hud();
+        changed |= shown != self.hud_phase;
         changed
     }
 }
@@ -569,6 +728,11 @@ impl State {
             (ui::Status::Starting, "Waiting for first frame".into())
         } else if self.active && self.mode == NativeMode::Recording {
             (ui::Status::Recording, ui::clock(self.stats.elapsed_seconds))
+        } else if self.quick_state == QuickState::Countdown {
+            let left = self.quick_countdown.as_ref().map_or(0, |c| {
+                layout::countdown_label(c.deadline.saturating_duration_since(Instant::now()))
+            });
+            (ui::Status::Starting, format!("Starting in {left}"))
         } else if self.quick_state == QuickState::Starting {
             (ui::Status::Starting, self.quick_state.label().into())
         } else if self.quick_state == QuickState::Paused {
@@ -579,6 +743,116 @@ impl State {
             (ui::Status::Off, String::new())
         }
     }
+}
+
+/// Builds the screencast target from the frozen-screen picker's answer.
+/// Regions are clipped to the one display the recorder can capture.
+pub(crate) fn target_from_outcome(
+    outcome: screenshot_overlay::OverlayOutcome,
+    monitors: &[toolkit::types::Monitor],
+    monitor_for: impl Fn(toolkit::types::Rect) -> isize,
+) -> Result<Option<QuickTarget>, String> {
+    use recording_tools::source::CaptureTarget;
+    use screenshot_overlay::OverlayOutcome;
+    let rects: Vec<_> = monitors.iter().map(|m| m.rect).collect();
+    let placed = |index: usize, target: toolkit::types::Rect, outline: bool| {
+        let m = &monitors[index];
+        hud::Placed {
+            monitor: monitor_for(m.rect),
+            display: layout::Display { rect: m.rect, scale: m.scale_factor as f32 },
+            target,
+            outline,
+        }
+    };
+    Ok(Some(match outcome {
+        OverlayOutcome::Selected(selection) => {
+            let Some((index, region)) = layout::clip_region(selection.rect, &rects) else {
+                return Err(format!(
+                    "Choose a region of at least {0} × {0} pixels on one display.",
+                    layout::MIN_REGION
+                ));
+            };
+            QuickTarget {
+                capture: CaptureTarget::Region(region),
+                label: format!("Region {} × {}", region.width, region.height),
+                placed: Some(placed(index, region, true)),
+            }
+        }
+        OverlayOutcome::Window(window) => {
+            let on = rects
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| r.intersect(window.rect).map(|part| (i, part)))
+                .max_by_key(|(_, p)| u64::from(p.width) * u64::from(p.height));
+            QuickTarget {
+                capture: CaptureTarget::Window(window.id),
+                label: format!("Window: {}", window.title.chars().take(80).collect::<String>()),
+                placed: on.map(|(index, part)| placed(index, part, false)),
+            }
+        }
+        OverlayOutcome::Monitor(monitor) => {
+            let index = monitors.iter().position(|m| m.id == monitor.id);
+            QuickTarget {
+                capture: CaptureTarget::Monitor(monitor.id.clone()),
+                label: monitor.name.clone(),
+                placed: index.map(|i| placed(i, monitor.rect, false)),
+            }
+        }
+        OverlayOutcome::ColorPicked(_)
+        | OverlayOutcome::Measured(_)
+        | OverlayOutcome::Cancelled => return Ok(None),
+    }))
+}
+
+/// Opens the frozen-screen picker (the screenshot region selector) to choose
+/// what the next quick screencast records, then starts it.
+pub(crate) fn pick_target(s: &mut AppState, mode: screenshot_overlay::SelectMode) {
+    use screenshot_overlay::SelectMode;
+    if s.capture.quick_busy() {
+        s.notice = "Finish the current screencast first.".into();
+        return;
+    }
+    if s.capture.picking
+        || s.screenshot_pending
+        || s.selected_region.is_some()
+        || crate::rune_shot::shutdown_blocked()
+    {
+        s.notice = "Finish or cancel the current capture first.".into();
+        return;
+    }
+    s.capture.picking = s.try_job(move || {
+        let result = (|| {
+            let capturer = toolkit::services::ScreenCapturer::detect(
+                None,
+                toolkit::services::LastRegionStore::none(),
+            );
+            let monitors = capturer.monitors().map_err(|e| e.to_string())?;
+            if mode == SelectMode::Monitor && monitors.len() <= 1 {
+                return Ok(Some(QuickTarget::primary()));
+            }
+            let frame = capturer
+                .with(|source| source.capture_desktop(&Default::default()))
+                .map_err(|e| e.to_string())?;
+            let windows = crate::rune_tools::capturable_windows(&capturer).unwrap_or_default();
+            let input = screenshot_overlay::OverlayInput {
+                desktop: frame,
+                monitors: monitors.clone(),
+                windows,
+                options: screenshot_overlay::OverlayOptions {
+                    show_loupe: false,
+                    dim: 0.35,
+                    mode,
+                    allow_color_pick: false,
+                    // A recording has one rectangle.
+                    multi_region: false,
+                    ..Default::default()
+                },
+            };
+            let outcome = screenshot_overlay::select(input).map_err(|e| e.to_string())?;
+            target_from_outcome(outcome, &monitors, hud::monitor_for)
+        })();
+        Ok(ui::JobResult::ScreencastTarget(result))
+    });
 }
 
 pub fn view(s: &AppState) -> rune::El {
@@ -679,14 +953,14 @@ pub fn view(s: &AppState) -> rune::El {
                         s.preferences.system_audio = !s.preferences.system_audio;
                         s.save_preferences();
                     })
-                    .disabled(c.active || c.quick.is_some()),
+                    .disabled(c.active || c.quick_busy()),
                 )
                 .child(
                     theme::switch_line("microphone", "Microphone", p.microphone, |s, _| {
                         s.preferences.microphone = !s.preferences.microphone;
                         s.save_preferences();
                     })
-                    .disabled(c.active || c.quick.is_some()),
+                    .disabled(c.active || c.quick_busy()),
                 )
                 .child(theme::spacer())
                 .child(theme::small(format!("{}p · {} fps · AV1", p.height, p.fps))),
@@ -992,11 +1266,49 @@ pub fn view(s: &AppState) -> rune::El {
                     &icons::DISPLAY,
                     CaptureTarget::Fullscreen,
                 )),
-        );
+        )
+        .child(
+            row().w_full().gap(8.0).child(shot(
+                "screenshot-last-region",
+                "Last region",
+                &icons::REGION,
+                CaptureTarget::LastRegion,
+            )),
+        )
+        .child(theme::small(match s.last_region {
+            Some(r) => format!(
+                "Last region repeats {} x {} at {}, {} without the overlay.",
+                r.width, r.height, r.x, r.y
+            ),
+            None => "Last region asks for a region until one has been captured.".into(),
+        }));
+    let quick_label = c
+        .quick_target
+        .as_ref()
+        .map_or_else(|| "Primary display".to_string(), |t| t.label.clone());
+    let pick_locked = c.quick_busy() || c.picking;
+    let pick = |key: &'static str, title: &'static str, i, mode| {
+        Btn::new(key, title)
+            .icon(i)
+            .wide()
+            .disabled(pick_locked)
+            .on(move |s, _| pick_target(s, mode))
+            .build()
+    };
+    use screenshot_overlay::SelectMode;
+    let countdown = layout::normalize_countdown(p.screencast_countdown);
     let quick = rune::col()
         .w_full()
         .gap(12.0)
         .child(theme::h2("Quick screencast"))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(pick("quick-region", "Region", &icons::REGION, SelectMode::Rect))
+                .child(pick("quick-window", "Window", &icons::WINDOW, SelectMode::Window))
+                .child(pick("quick-screen", "Screen", &icons::DISPLAY, SelectMode::Monitor)),
+        )
         .child(
             row()
                 .w_full()
@@ -1007,22 +1319,24 @@ pub fn view(s: &AppState) -> rune::El {
                         "quick-record",
                         if c.quick_state == QuickState::Finishing {
                             "Finishing screencast…"
+                        } else if c.quick_state == QuickState::Countdown {
+                            "Cancel countdown"
                         } else if c.quick_state == QuickState::Starting {
                             "Cancel starting screencast"
                         } else if c.quick.is_some() {
                             "Stop screencast"
                         } else {
-                            "Record screencast"
+                            "Record primary display"
                         },
                     )
-                    .variant(if c.quick.is_some() {
+                    .variant(if c.quick_busy() {
                         theme::Variant::Rec
                     } else {
                         theme::Variant::Neutral
                     })
                     .wide()
                     .hint(ui::keys(&keys[6]))
-                    .disabled(c.quick_state == QuickState::Finishing)
+                    .disabled(c.quick_state == QuickState::Finishing || c.picking)
                     .on(|s, _| s.toggle_screencast())
                     .build(),
                 )
@@ -1034,8 +1348,29 @@ pub fn view(s: &AppState) -> rune::El {
                 ).disabled(!c.quick_state.can_pause()))
                 .child(theme::small("Pause")),
         )
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(theme::small("Countdown").grow(1.0))
+                .child(theme::segmented(
+                    "quick-countdown",
+                    "Countdown before recording",
+                    layout::COUNTDOWN_CHOICES
+                        .iter()
+                        .map(|&n| {
+                            (if n == 0 { "Off".to_string() } else { format!("{n} s") }, n == countdown)
+                        })
+                        .collect(),
+                    |s, i| {
+                        s.preferences.screencast_countdown = layout::COUNTDOWN_CHOICES[i];
+                        s.save_preferences();
+                    },
+                )),
+        )
         .child(theme::small(format!("{} · {}", c.quick_state.label(), ui::clock(c.quick_stats.recorded.as_secs_f64()))))
-        .child(theme::small("FFmpeg MP4 · primary display with cursor · maximum 10 minutes (600 seconds).").wrap().w_full().min_w(0.0))
+        .child(theme::small(format!("FFmpeg MP4 · {quick_label} with cursor · maximum 10 minutes (600 seconds). Region, Window and Screen pick on a frozen screen; Esc cancels.")).wrap().w_full().min_w(0.0))
         .child(theme::small("Quick audio uses Windows default playback and microphone endpoints when enabled above. Native device selections do not apply.").wrap().w_full().min_w(0.0))
         .child(theme::small(c.quick_warnings.join("; ")));
     let _ = status;
@@ -1048,6 +1383,8 @@ pub fn view(s: &AppState) -> rune::El {
         .child(record)
         .child(theme::hr())
         .child(screenshots)
+        .child(theme::hr())
+        .child(crate::rune_scrolling::section(s))
         .child(theme::hr())
         .child(quick);
     ui::scroll(
@@ -1119,6 +1456,84 @@ mod tests {
             state.pause_quick();
             assert_eq!(state.quick_tray_state(), phase);
         }
+    }
+
+    #[test]
+    fn countdown_is_cancellable_and_blocks_a_second_start() {
+        let mut state = State::default();
+        let prefs = Preferences { screencast_countdown: 5, ..Preferences::default() };
+        let mut notice = String::new();
+        state.start_quick(QuickTarget::primary(), &prefs, &mut notice, None);
+        assert_eq!(state.quick_tray_state(), QuickState::Countdown);
+        assert!(state.quick_busy() && state.quick.is_none());
+        assert!(matches!(state.status(), (ui::Status::Starting, label) if label == "Starting in 5"));
+        assert_eq!(state.hud_phase, Phase::Countdown(5));
+        // Pausing does nothing before recording starts.
+        state.pause_quick();
+        assert_eq!(state.quick_tray_state(), QuickState::Countdown);
+        state.start_quick(QuickTarget::primary(), &prefs, &mut notice, None);
+        assert!(notice.contains("Finish the current screencast"));
+        // The shortcut, tray and main button cancel a countdown instead of starting.
+        state.quick(&prefs, &mut notice, None);
+        assert_eq!(notice, "Screencast cancelled.");
+        assert_eq!(state.quick_tray_state(), QuickState::Idle);
+        assert!(!state.quick_busy() && state.quick_target.is_none());
+        assert_eq!(state.hud_phase, Phase::Hidden);
+        let (mut notices, mut finalized) = (Vec::new(), Vec::new());
+        state.poll(&mut notices, &mut finalized);
+        assert!(state.quick.is_none() && notices.is_empty());
+    }
+
+    #[test]
+    fn picker_outcomes_become_clipped_targets() {
+        use recording_tools::source::CaptureTarget;
+        use screenshot_overlay::{OverlayOutcome, Selection, SelectionShape};
+        use toolkit::types::{Monitor, Rect, WindowInfo};
+        let monitor = |id: &str, rect, scale| Monitor {
+            id: id.into(),
+            name: id.into(),
+            rect,
+            scale_factor: scale,
+            primary: id == "A",
+            refresh_hz: None,
+            hdr: None,
+        };
+        let monitors = [
+            monitor("A", Rect::new(0, 0, 1920, 1080), 1.0),
+            monitor("B", Rect::new(1920, 0, 2560, 1440), 1.5),
+        ];
+        let target = |outcome| target_from_outcome(outcome, &monitors, |r| r.x as isize);
+        let region = target(OverlayOutcome::Selected(Selection {
+            rect: Rect::new(1800, 100, 400, 300),
+            shape: SelectionShape::Rect,
+            snapped_window: None,
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(region.capture, CaptureTarget::Region(Rect::new(1920, 100, 280, 300)));
+        let placed = region.placed.unwrap();
+        assert!(placed.outline && placed.monitor == 1920 && placed.display.scale == 1.5);
+        let window = target(OverlayOutcome::Window(WindowInfo {
+            id: "4242".into(),
+            title: "Notes".into(),
+            app_name: None,
+            rect: Rect::new(100, 100, 800, 600),
+            minimized: false,
+            focused: false,
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(window.capture, CaptureTarget::Window("4242".into()));
+        assert!(!window.placed.unwrap().outline);
+        let display = target(OverlayOutcome::Monitor(monitors[1].clone())).unwrap().unwrap();
+        assert_eq!(display.capture, CaptureTarget::Monitor("B".into()));
+        assert!(target(OverlayOutcome::Cancelled).unwrap().is_none());
+        assert!(target(OverlayOutcome::Selected(Selection {
+            rect: Rect::new(5000, 0, 100, 100),
+            shape: SelectionShape::Rect,
+            snapped_window: None,
+        }))
+        .is_err());
     }
 
     #[test]

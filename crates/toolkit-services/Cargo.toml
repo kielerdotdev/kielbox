@@ -47,6 +47,12 @@ notify-rust = "4"
 opener = "0.8"
 zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 rfd = { version = "0.17", optional = true, default-features = false, features = ["xdg-portal"] }
+# Reads the newer ShareX `History.db` (SQLite) during `import sharex`; same version as `workflows`.
+rusqlite = { version = "0.37", features = ["bundled"] }
+
+# DPAPI (`CryptUnprotectData`) to decrypt secrets ShareX stored encrypted for the current user.
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Security_Cryptography"] }
 
 [dev-dependencies]
 workflows = { workspace = true, features = ["testing"] }

@@ -488,8 +488,12 @@ impl Queue {
 // ---- messages ---------------------------------------------------------------------------
 
 pub enum Command {
-    /// Where to upload; `None` = uploads off.
-    Configure(Option<Destination>),
+    /// Where to upload (`None` = uploads off) and through which proxy. A changed proxy
+    /// applies to the next upload or check; a running upload keeps the client it started with.
+    Configure {
+        destination: Option<Destination>,
+        proxy: upload::ProxyConfig,
+    },
     /// Store a pasted share link of destination `id`; answered with [`Event::Saved`]. Nothing
     /// switches over yet: uploads wait until the UI answers with [`Command::FinishLink`].
     SaveLink {
@@ -607,7 +611,9 @@ impl Secrets {
 }
 
 type UploaderFactory = Arc<dyn Fn(&Destination) -> Result<Arc<dyn Uploader>, String> + Send + Sync>;
-type ContextFactory = Arc<dyn Fn() -> Result<UploadContext, String> + Send + Sync>;
+/// Builds the HTTP client and defaults of uploads and checks for the resolved proxy.
+type ContextFactory =
+    Arc<dyn Fn(&upload::ResolvedProxy) -> Result<UploadContext, String> + Send + Sync>;
 
 /// The uploader for `destination`, as the CLI builds it: the `[uploaders.<id>]` schema, wrapped
 /// in retries (idempotent ones for Immich, which deduplicates on the server).
@@ -629,7 +635,8 @@ pub struct WorkerConfig {
     /// Built on the worker thread.
     pub secrets: Box<dyn FnOnce() -> Secrets + Send>,
     pub make_uploader: UploaderFactory,
-    /// The HTTP client and defaults of every upload; built on first use.
+    /// The HTTP client and defaults of every upload, for the configured proxy; built on
+    /// first use and again after the proxy changes.
     pub make_context: ContextFactory,
     pub wake: rune::Waker,
     /// How long shutdown waits for the running upload to stop.
@@ -641,8 +648,8 @@ impl WorkerConfig {
             state_dir: PathBuf::from(STATE_DIR),
             secrets: Box::new(Secrets::open_default),
             make_uploader: Arc::new(build_uploader),
-            make_context: Arc::new(|| {
-                upload::build_http_client()
+            make_context: Arc::new(|proxy| {
+                upload::build_http_client_with(proxy)
                     .map(UploadContext::new)
                     .map_err(|e| e.to_string())
             }),
@@ -767,6 +774,9 @@ struct Worker {
     secrets: Arc<Secrets>,
     make_uploader: UploaderFactory,
     make_context: ContextFactory,
+    /// Proxy of the HTTP client; [`Command::Configure`] sets it.
+    proxy: upload::ProxyConfig,
+    /// Built for `proxy` on first use; dropped when the proxy changes.
     context: Option<UploadContext>,
     events: mpsc::Sender<Event>,
     wake: rune::Waker,
@@ -800,6 +810,7 @@ async fn run(
         secrets,
         make_uploader: config.make_uploader,
         make_context: config.make_context,
+        proxy: upload::ProxyConfig::default(),
         context: None,
         events,
         wake: config.wake,
@@ -936,7 +947,13 @@ impl Worker {
 
     fn command(&mut self, command: Command) {
         match command {
-            Command::Configure(destination) => {
+            Command::Configure { destination, proxy } => {
+                if proxy != self.proxy {
+                    // The next upload or check builds a client with the new proxy; a running
+                    // one keeps the client it started with.
+                    self.proxy = proxy;
+                    self.context = None;
+                }
                 let current = match &self.pending {
                     Some(pending) => pending.as_ref(),
                     None => self.active.as_ref().map(|a| &a.destination),
@@ -1085,7 +1102,13 @@ impl Worker {
         if let Some(context) = &self.context {
             return Ok(context.clone());
         }
-        let context = (self.make_context)()?.with_secrets(self.secrets.store.clone());
+        // A manual proxy's password is a keyring reference: a missing one fails the upload
+        // with a clear message instead of going out unauthenticated.
+        let proxy = self
+            .proxy
+            .resolve(Some(&*self.secrets.store))
+            .map_err(|e| e.to_string())?;
+        let context = (self.make_context)(&proxy)?.with_secrets(self.secrets.store.clone());
         self.context = Some(context.clone());
         Ok(context)
     }

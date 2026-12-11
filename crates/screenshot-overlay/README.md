@@ -94,13 +94,17 @@ possibly negative, exactly as `screenshot-wayland/docs/wayland-coordinates.md` d
 | `Shift` while dragging | square (create), aspect-locked (corner resize) |
 | `Space` or `Alt` while dragging | move the rectangle instead of resizing |
 | `Ctrl` | snap edges to window / monitor / desktop edges within 8 UI px |
-| arrows / `Shift`+arrows | nudge selection 1 px / 10 px; `Ctrl`+arrows resize the right/bottom edge |
+| arrows / `Shift`+arrows | with a selection: nudge it 1 px / 10 px, `Ctrl`+arrows resize the right/bottom edge. Before one exists: move the overlay's own cursor (guides, loupe) 1 px / 10 px; the OS pointer is not warped |
+| `Space` (or `Enter` after arrow keys), again to end | start a keyboard selection at the cursor, then end it where the arrows took the cursor (pixel-exact; Shift/Ctrl only change the step) |
+| `Shift` held at the press, or `M` to toggle multi-region mode (Rect mode, `OverlayOptions::multi_region`) | the press keeps the current selection as a region and adds a new one (drag, window click, or `Space` for a keyboard rectangle); `Delete`/`Backspace` removes the last region; `Enter` confirms them all as `SelectionShape::Regions`: the bounding box, where `Selection::mask` covers only the regions (callers make the rest transparent) |
 | `Enter`, double-click inside | confirm (Enter over a highlighted window confirms it) |
 | `Esc` | cancel |
 | right-click | clears the selection; on an empty overlay cancels (ShareX behaviour) |
 | wheel | loupe zoom 2..24 |
 | `Tab` / `Shift+Tab` | cycle windows in Window mode, or cycle monitors and select/highlight the monitor |
 | `C` | end with `OverlayOutcome::ColorPicked` (`allow_color_pick`) |
+| **Ruler mode** (`SelectMode::Ruler`) | drag/keyboard rectangle labelled `W x H px`, diagonal and angle (from the drag's start corner, counter-clockwise, screen up = positive); without a rectangle, the horizontal and vertical runs of similar colour through the pointer are measured; wheel changes their per-channel tolerance (`Ctrl`+wheel zooms); click on the runs, `Enter` or `C` ends with `OverlayOutcome::Measured` (`Measurement::summary` is the clipboard text). Windows are not highlighted |
+| **Colour-picker mode** (`SelectMode::ColorPicker`) | loupe always shown; click, `Enter` or `Space` ends with `OverlayOutcome::ColorPicked` at the cursor; arrows move the cursor; `Esc`/right-click cancel |
 
 Modes (`SelectMode`): `Rect`, `Ellipse` (bounding box + inscribed-ellipse mask), `Freeform`
 (press-drag-release, returns the polygon and its bounding rect), `Monitor`, `Window`.
@@ -116,7 +120,7 @@ with `--target x86_64-pc-windows-msvc` and `aarch64-apple-darwin`), `cargo fmt`.
 | Area | How it was verified |
 |---|---|
 | State machine, geometry, snapping, damage | unit + `proptest` (random event streams keep invariants; drag/nudge properties; `subtract`/`coalesce` exact) |
-| Renderer | 7 golden PNGs (`tests/golden`, tolerance 2 levels on <0.05% of values; `UPDATE_GOLDEN=1` regenerates); property: *incremental dirty-rect render == full render* for rect, ellipse (HiDPI), freeform, window and monitor sessions |
+| Renderer | 8 golden PNGs (`tests/golden`, tolerance 2 levels on <0.05% of values; `UPDATE_GOLDEN=1` regenerates); property: *incremental dirty-rect render == full render* for rect, ellipse (HiDPI), freeform, ruler (with edge runs), colour-picker, window and monitor sessions |
 | X11 | **live**: real helper process on private Xvfb driven by `xdotool`: exact rectangles for drags in every direction, double-click, Esc, right-click twice, nudge, Shift-square, hover snap, window/monitor/ellipse/freeform modes, colour pick, `initial`, frame origin offset, timeout, screenshot of the root window (dimmed exactly 50 %, selection pixel-exact, guides), crash/timeout/garbage helper handling, in-process `select()` |
 | Wayland layer-shell | **live**: headless sway (pixman) with `zwlr_virtual_pointer_v1` + `zwp_virtual_keyboard_v1` injected by a test client and `grim` as an independent check that *each output* shows its slice of the frozen desktop dimmed; two outputs with a gap, drag continuing across outputs, mixed-scale (S=2) layout from the coordinate doc, monitor mode + Tab, keys, colour pick, snap, timeout |
 | Wayland fullscreen (GNOME path) | **live** on sway (which implements `xdg_shell` fullscreen); Mutter itself not available |

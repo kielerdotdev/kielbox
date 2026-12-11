@@ -1,156 +1,21 @@
 //! Working out which hotkey mechanism suits the running desktop.
 //!
-//! Detection is a pure function of an [`Environment`] snapshot (so it is testable with
-//! fixtures) and answers with an *ordered list* of [`Strategy`] candidates, best first.
-//! It cannot know things only a running system can tell (does this GNOME's portal
-//! implement GlobalShortcuts? is `gsettings` installed?), so the in-process candidates are
-//! probed at runtime by [`crate::open_best_manager`], and the generator candidates are
-//! offered to the user as explicit actions.
+//! Detection is shared with capture: the `session` crate turns an environment snapshot into a
+//! [`SessionProfile`] and plans an *ordered list* of [`Strategy`] candidates, best first
+//! (see `session::plan_hotkeys` for the per-desktop reasoning). This module keeps the
+//! hotkey-facing names. Detection cannot know things only a running system can tell (does
+//! this GNOME's portal implement GlobalShortcuts? is `gsettings` installed?), so the
+//! in-process candidates are probed at runtime by [`crate::open_best_manager`], and the
+//! generator candidates are offered to the user as explicit actions.
 //!
-//! The choices, and why:
-//!
-//! * **Windows, macOS, X11**: `global-hotkey` grabs keys directly. Works on GNOME/KDE/etc.
-//!   *on X11* too.
-//! * **sway**: no in-app grabbing and `xdg-desktop-portal-wlr` has no GlobalShortcuts, so
-//!   only a `bindsym` include file works.
-//! * **Hyprland**: `xdg-desktop-portal-hyprland` implements GlobalShortcuts, but only as a
-//!   target for `bind = ..., global, appid:name` lines the user must write anyway, so a
-//!   generated `bind = ..., exec, ...` file is the more direct answer.
-//! * **GNOME (Wayland)**: GNOME 48+ implements the portal; older versions do not, and then
-//!   the `gsettings` custom-keybindings route works on every version.
-//! * **KDE Plasma (Wayland)**: Plasma implements the portal; the fallback is a KDE
-//!   "command shortcut" (`.desktop` file + `kglobalshortcutsrc`).
-//! * **Other Wayland desktops**: the portal if it exists, otherwise the user binds
-//!   `ssx capture ...` commands in their own compositor.
+//! `KIELBOX_BACKEND_HOTKEYS=<strategy>[,<strategy>...]` overrides the order (names:
+//! `global-hotkey`, `portal`, `sway-config`, `hyprland-config`, `gnome-gsettings`,
+//! `kde-shortcuts`, `cli-only`).
 
-use std::collections::HashMap;
-
-/// The operating system family, separate from `cfg!` so detection can be tested for any OS.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Platform {
-    /// Microsoft Windows.
-    Windows,
-    /// macOS.
-    MacOs,
-    /// Linux and other Unixes.
-    Linux,
-}
-
-impl Platform {
-    /// The platform this binary was compiled for.
-    pub const fn current() -> Platform {
-        if cfg!(windows) {
-            Platform::Windows
-        } else if cfg!(target_os = "macos") {
-            Platform::MacOs
-        } else {
-            Platform::Linux
-        }
-    }
-}
-
-/// The environment variables detection reads.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Environment {
-    /// `XDG_CURRENT_DESKTOP` (colon-separated, e.g. `ubuntu:GNOME`).
-    pub xdg_current_desktop: Option<String>,
-    /// `XDG_SESSION_TYPE` (`x11`, `wayland`, `tty`).
-    pub xdg_session_type: Option<String>,
-    /// `WAYLAND_DISPLAY`.
-    pub wayland_display: Option<String>,
-    /// `DISPLAY`.
-    pub display: Option<String>,
-    /// `SWAYSOCK`.
-    pub swaysock: Option<String>,
-    /// `HYPRLAND_INSTANCE_SIGNATURE`.
-    pub hyprland_instance_signature: Option<String>,
-}
-
-impl Environment {
-    /// Reads the real process environment.
-    pub fn from_env() -> Self {
-        Self::from_lookup(|k| std::env::var(k).ok())
-    }
-
-    /// Builds an environment from `(name, value)` pairs (test fixtures).
-    pub fn from_pairs<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
-        let map: HashMap<&str, &str> = pairs.into_iter().collect();
-        Self::from_lookup(|k| map.get(k).map(|v| (*v).to_owned()))
-    }
-
-    fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
-        let non_empty = |k: &str| get(k).filter(|v| !v.is_empty());
-        Self {
-            xdg_current_desktop: non_empty("XDG_CURRENT_DESKTOP"),
-            xdg_session_type: non_empty("XDG_SESSION_TYPE"),
-            wayland_display: non_empty("WAYLAND_DISPLAY"),
-            display: non_empty("DISPLAY"),
-            swaysock: non_empty("SWAYSOCK"),
-            hyprland_instance_signature: non_empty("HYPRLAND_INSTANCE_SIGNATURE"),
-        }
-    }
-}
-
-/// A desktop environment or compositor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Desktop {
-    /// GNOME Shell (Mutter).
-    Gnome,
-    /// KDE Plasma (KWin).
-    Kde,
-    /// sway.
-    Sway,
-    /// Hyprland.
-    Hyprland,
-    /// niri.
-    Niri,
-    /// COSMIC.
-    Cosmic,
-    /// Xfce.
-    Xfce,
-    /// Cinnamon, MATE, LXQt, Budgie or anything else.
-    Other,
-    /// Not a desktop session (Windows, macOS, or nothing set).
-    Unknown,
-}
-
-/// X11 or Wayland.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SessionType {
-    /// An X11 session.
-    X11,
-    /// A Wayland session.
-    Wayland,
-    /// Neither could be determined.
-    Unknown,
-}
-
-/// One way of getting global hotkeys.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Strategy {
-    /// Grab keys in-process with the `global-hotkey` crate.
-    GlobalHotkey,
-    /// The XDG GlobalShortcuts portal (in-process; needs a portal that implements it).
-    Portal,
-    /// Generate a sway `bindsym` include file.
-    SwayConfig,
-    /// Generate a Hyprland `bind = ` source file.
-    HyprlandConfig,
-    /// Register GNOME custom keybindings through `gsettings`.
-    GnomeGsettings,
-    /// Register KDE command shortcuts (`.desktop` + `kglobalshortcutsrc`).
-    KdeShortcuts,
-    /// Nothing can be automated; tell the user to bind `ssx` CLI commands themselves.
-    CliOnly,
-}
-
-impl Strategy {
-    /// `true` for strategies that grab keys inside the process, `false` for the ones that
-    /// produce desktop configuration.
-    pub const fn is_in_process(self) -> bool {
-        matches!(self, Strategy::GlobalHotkey | Strategy::Portal)
-    }
-}
+pub use session::{
+    Desktop, Env as Environment, HotkeyStrategy as Strategy, Os as Platform, SessionProfile,
+    SessionType, detect_desktop, detect_session,
+};
 
 /// The result of [`detect`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,6 +26,8 @@ pub struct Detection {
     pub session: SessionType,
     /// Strategies in order of preference.
     pub candidates: Vec<Strategy>,
+    /// Planner warnings (ignored override, sandbox caveats).
+    pub notes: Vec<String>,
 }
 
 impl Detection {
@@ -170,85 +37,20 @@ impl Detection {
     }
 }
 
-/// Identifies the desktop from the environment.
-pub fn detect_desktop(env: &Environment) -> Desktop {
-    let tokens: Vec<String> = env
-        .xdg_current_desktop
-        .as_deref()
-        .unwrap_or("")
-        .split(':')
-        .map(str::to_ascii_lowercase)
-        .collect();
-    let has = |name: &str| tokens.iter().any(|t| t == name);
-    if env.swaysock.is_some() || has("sway") {
-        Desktop::Sway
-    } else if env.hyprland_instance_signature.is_some() || has("hyprland") {
-        Desktop::Hyprland
-    } else if has("kde") || has("plasma") {
-        Desktop::Kde
-    } else if has("gnome") || has("gnome-classic") || has("ubuntu") || has("unity") {
-        Desktop::Gnome
-    } else if has("niri") {
-        Desktop::Niri
-    } else if has("cosmic") {
-        Desktop::Cosmic
-    } else if has("xfce") {
-        Desktop::Xfce
-    } else if tokens.iter().all(String::is_empty) {
-        Desktop::Unknown
-    } else {
-        Desktop::Other
-    }
-}
-
-/// Identifies the session type from the environment.
-pub fn detect_session(env: &Environment) -> SessionType {
-    match env.xdg_session_type.as_deref().map(str::to_ascii_lowercase).as_deref() {
-        Some("x11") => SessionType::X11,
-        Some("wayland") => SessionType::Wayland,
-        _ if env.wayland_display.is_some() => SessionType::Wayland,
-        _ if env.display.is_some() => SessionType::X11,
-        _ => SessionType::Unknown,
-    }
-}
-
 /// Chooses hotkey strategies for `env` on `platform`.
 pub fn detect(env: &Environment, platform: Platform) -> Detection {
-    if platform != Platform::Linux {
-        return Detection {
-            desktop: Desktop::Unknown,
-            session: SessionType::Unknown,
-            candidates: vec![Strategy::GlobalHotkey],
-        };
+    detect_profile(&SessionProfile::from_env(platform, env.clone()))
+}
+
+/// Chooses hotkey strategies for an already detected profile.
+pub fn detect_profile(profile: &SessionProfile) -> Detection {
+    let plan = session::plan_hotkeys(profile);
+    Detection {
+        desktop: profile.desktop,
+        session: profile.session_type,
+        candidates: plan.backends,
+        notes: plan.notes,
     }
-    let desktop = detect_desktop(env);
-    let session = detect_session(env);
-    let mut candidates = match session {
-        SessionType::X11 => vec![Strategy::GlobalHotkey],
-        SessionType::Wayland => match desktop {
-            Desktop::Sway => vec![Strategy::SwayConfig],
-            Desktop::Hyprland => vec![Strategy::HyprlandConfig],
-            Desktop::Gnome => vec![Strategy::Portal, Strategy::GnomeGsettings],
-            Desktop::Kde => vec![Strategy::Portal, Strategy::KdeShortcuts],
-            _ => vec![Strategy::Portal, Strategy::CliOnly],
-        },
-        SessionType::Unknown => match desktop {
-            // A compositor's own variables are proof enough even without session vars.
-            Desktop::Sway => vec![Strategy::SwayConfig],
-            Desktop::Hyprland => vec![Strategy::HyprlandConfig],
-            _ => vec![Strategy::CliOnly],
-        },
-    };
-    // Config-based fallbacks are also useful on X11 GNOME/KDE, e.g. when the user prefers
-    // the desktop's own shortcut settings page over an app grabbing keys.
-    if session == SessionType::X11 {
-        match desktop {
-            Desktop::Gnome => candidates.push(Strategy::GnomeGsettings),
-            Desktop::Kde => candidates.push(Strategy::KdeShortcuts),
-            _ => {}
-        }
-    }
-    Detection { desktop, session, candidates }
 }
 
 #[cfg(test)]

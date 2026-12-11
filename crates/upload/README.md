@@ -1,9 +1,10 @@
 # upload
 
-Async uploaders for ssx: ShareX `.sxcu` custom uploaders, Immich shared links, Imgur, S3-compatible object
-stores, generic HTTP PUT/POST, URL shorteners, a local/no-op uploader, and an OAuth2 helper.
-Pure Rust TLS (rustls with the **ring** provider and the platform certificate verifier); no
-OpenSSL, no aws-lc, no system libraries.
+Async uploaders for ssx: ShareX `.sxcu` custom uploaders, Immich shared links, Imgur,
+S3-compatible object stores, generic HTTP PUT/POST, SFTP, FTP/FTPS, URL shorteners, a
+local/no-op uploader, and an OAuth2 helper. Pure Rust TLS (rustls with the **ring** provider
+and the platform certificate verifier) and SSH (`russh`, also on ring); no OpenSSL, no
+aws-lc, no libssh2, no system libraries.
 
 ## Public API
 
@@ -56,6 +57,9 @@ Design notes:
 | `local` | always | `LocalUploader`: no-op (`file://` / `local://` URLs) or copy into a folder, for tests and "shared folder" destinations. |
 | `oauth` | `oauth` (default) | Loopback + PKCE authorization-code flow, refresh, persistence. |
 | `nameparser` | always | ShareX `%y-%mo-%d`, `%rn{8}` codes. |
+| `sftp` | `sftp` (default) | `SftpUploader`: `russh` + `russh-sftp`, password and/or private key, host-key pinning. |
+| `ftp` | `ftp` (default) | `FtpUploader`: `suppaftp`, plain FTP or FTPS (explicit `AUTH TLS` or implicit), passive or active. |
+| `remote` | always | Shared by both: remote paths, public URL templates, host-key messages. |
 
 ### Immich notes
 
@@ -118,13 +122,45 @@ stores tokens under `oauth.<name>.tokens`. `access_token()` refreshes at most on
 concurrency (single flight) and keeps the old refresh token when the provider does not rotate
 it. `OAuthConfig::imgur` disables PKCE (Imgur ignores it).
 
-### SFTP / FTP (not implemented, TODO)
+### SFTP / FTP notes
 
-SFTP needs either libssh2 (C) or a large pure-Rust stack (`russh` + `russh-sftp`); FTP(S) is
-small but needs TLS session reuse for many servers. Decision pending. The design already fits:
-implement `Uploader` (stream the `UploadSource` through `BodyPlan`-style chunking, report to
-`ctx.progress`, honour `ctx.cancel`, resolve passwords through `ctx.secrets`). The 64 KiB chunk
-helpers in `body.rs` are reusable for that.
+**Library choice.** SFTP uses `russh` + `russh-sftp` (Apache-2.0, pure Rust) with russh's
+`ring` crypto backend: libssh2 (`ssh2`) is C and wants OpenSSL on Linux, and russh's default
+aws-lc-rs needs CMake/NASM, both of which complicate the cargo-xwin Windows cross build. FTP uses
+`suppaftp` (MIT OR Apache-2.0) on tokio with rustls; the TLS configuration is the one the HTTP
+client uses (`http::tls_client_config`), so FTPS checks certificates against the platform store.
+
+**Paths and URLs** (`remote`). `remote_dir` may contain name-pattern codes
+(`/var/www/shots/%y/%mo`), expanded once per upload; `..` is refused and `\` counts as `/`.
+The file name is sanitised like the local uploader's. `public_url_template` takes
+`{filename}`, `{dir}` (remote directory without the leading `/`), `{path}` (`{dir}/{filename}`)
+and `%` codes rendered with the same clock as the directory, every component percent-encoded.
+Without a template the result is `sftp://host/abs/path` (`/~/rel/path` for login-relative
+paths) or `ftp://host/rel/path` (`%2F` for absolute ones, RFC 1738).
+
+**Host keys** (SFTP). `SftpConfig::host_key` is an OpenSSH `SHA256:` fingerprint. Without it
+the connection is refused before authentication and the `Auth` error carries the offered key
+(`remote::untrusted_host_key_message`; `remote::untrusted_host_key` reads it back so a UI can
+ask). A different key fails with a "has CHANGED" message that is never parsed as trustable.
+
+**Authentication.** SFTP tries the private key file first (OpenSSH or PuTTY, optional
+passphrase from the secret store; RSA keys use the best `rsa-sha2-*` the server supports), then
+the password. FTP sends `USER`/`PASS` only after TLS is up unless `tls = none`.
+
+**Errors and retries.** Not reaching the server (TCP, timeout, SSH handshake, FTP greeting)
+is `Connect` and therefore retried by `RetryingUploader`. A connection lost mid-transfer and FTP
+4xx replies are `Network`. Login, host-key and passphrase failures are `Auth`; refused paths,
+TLS failures and FTP 5xx replies are `Config`. Both uploaders write the same remote path again
+on a retry (`STOR` / open with truncate), so callers may use `with_idempotent_requests()`
+(`toolkit-services` does). Cancellation drops the connection; progress is reported per 64 KiB.
+
+**Tests.** `tests/sftp_server.rs` runs against an in-process russh server with a russh-sftp
+handler over a temporary directory (password, key, encrypted key, trust on first use, changed
+key, directories, permissions, unreachable server, cancellation). `tests/ftp_server.rs` runs
+against a small scripted FTP server (passive and active, binary mode, directories, refused
+login, explicit TLS refused by a plain server). FTPS against a real TLS server is **not**
+covered by automated tests; check it by hand, e.g. with vsftpd (`ssl_enable=YES`,
+`require_ssl_reuse=YES`) and a certificate your OS trusts.
 
 ## `.sxcu` compatibility
 

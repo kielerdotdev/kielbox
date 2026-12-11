@@ -31,7 +31,8 @@ use std::{
 use image_types::{Point, Rect, Size};
 use windows::{
     Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
+        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, TRUE, WPARAM},
+        Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute},
         Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GetDC, HBRUSH, ReleaseDC,
             SetDIBitsToDevice,
@@ -334,6 +335,7 @@ pub(super) fn run(app: &mut OverlayApp) -> Result<(), Failure> {
     // SAFETY: `mailbox` lives until after the window is destroyed below, and the window
     // procedure only ever takes a shared reference to it.
     unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, std::ptr::addr_of!(mailbox) as isize) };
+    disable_transitions(hwnd);
 
     let result = message_loop(app, &mailbox, hwnd, origin, size);
 
@@ -346,6 +348,25 @@ pub(super) fn run(app: &mut OverlayApp) -> Result<(), Failure> {
         let _ = UnregisterClassW(class, Some(hinst));
     }
     result
+}
+
+/// Turns off the DWM show/hide animation: a frozen-screen overlay must appear at once, not fade
+/// or zoom in over the live desktop it is pretending to be. Failure (no composition) is fine.
+fn disable_transitions(hwnd: HWND) {
+    let disabled = TRUE;
+    // SAFETY: `disabled` is a valid 4-byte BOOL matching `cbAttribute`, alive for the call;
+    // `hwnd` is our own, not yet shown, window.
+    let result = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&raw const disabled).cast::<c_void>(),
+            std::mem::size_of_val(&disabled) as u32,
+        )
+    };
+    if let Err(e) = result {
+        tracing::debug!("DWMWA_TRANSITIONS_FORCEDISABLED not applied: {e}");
+    }
 }
 
 fn message_loop(

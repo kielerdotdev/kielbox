@@ -121,6 +121,27 @@ fn golden_ellipse_selection() {
 }
 
 #[test]
+fn golden_ruler_measurement_and_edge_runs() {
+    let mut r = renderer(320, 200);
+    let mut s = base_scene(320, 200);
+    let sel = Rect::new(40, 30, 120, 80);
+    s.selection = Some(sel);
+    s.handles = true;
+    s.measure_line = Some((Point::new(40, 109), Point::new(159, 30)));
+    // On a grid row: the horizontal run spans the image, the vertical one is a pixel.
+    let at = Point::new(250, 140);
+    s.edges = crate::model::geometry::similar_runs(at, 12, s.bounds, |p| r.pixel(p));
+    s.crosshair = Some(at);
+    s.label = crate::model::scene::place_label(
+        sel,
+        vec!["120 x 80 px".into(), "diag 144.2 px".into(), "angle 33.7 deg".into()],
+        1.0,
+        s.bounds,
+    );
+    assert_golden("ruler_measurement_edges", &r.render_to_frame(&s));
+}
+
+#[test]
 fn golden_freeform_in_progress() {
     let mut r = renderer(320, 200);
     let mut s = base_scene(320, 200);
@@ -307,7 +328,7 @@ fn arb_op() -> impl Strategy<Value = Op> {
         6 => (-5i32..215, -5i32..135).prop_map(|(x, y)| Op::Move(x, y)),
         2 => (0i32..200, 0i32..120, any::<bool>()).prop_map(|(x, y, r)| Op::Down(x, y, r)),
         2 => (0i32..200, 0i32..120).prop_map(|(x, y)| Op::Up(x, y)),
-        2 => (0u8..8, any::<bool>()).prop_map(|(k, p)| Op::Key(k, p)),
+        2 => (0u8..10, any::<bool>()).prop_map(|(k, p)| Op::Key(k, p)),
         1 => (-2i32..3).prop_map(Op::Wheel),
     ]
 }
@@ -334,7 +355,9 @@ fn apply(m: &mut SelectionModel, op: &Op, t: u64) {
                 Key::Left,
                 Key::Down,
                 Key::Tab,
-                Key::Other,
+                Key::Enter,
+                Key::Char('m'),
+                Key::Delete,
             ][usize::from(k)],
             pressed,
         }),
@@ -383,6 +406,10 @@ fn soundness_run(mode: SelectMode, ui: f32, ops: &[Op]) -> Result<(), TestCaseEr
     let mut prev: Option<Scene> = None;
     for (i, op) in ops.iter().enumerate() {
         apply(&mut m, op, i as u64 * 40);
+        if let Some((at, tol)) = m.edge_probe() {
+            let spans = crate::model::geometry::similar_runs(at, tol, bounds, |p| r.pixel(p));
+            m.set_edge_spans(spans);
+        }
         let scene = m.scene();
         let dirty = damage::between(prev.as_ref(), &scene);
         for d in &dirty {
@@ -431,6 +458,16 @@ proptest! {
     }
 
     #[test]
+    fn incremental_render_equals_full_render_ruler(ops in proptest::collection::vec(arb_op(), 1..60), hidpi in any::<bool>()) {
+        soundness_run(SelectMode::Ruler, if hidpi { 2.0 } else { 1.0 }, &ops)?;
+    }
+
+    #[test]
+    fn incremental_render_equals_full_render_colour_picker(ops in proptest::collection::vec(arb_op(), 1..40)) {
+        soundness_run(SelectMode::ColorPicker, 1.0, &ops)?;
+    }
+
+    #[test]
     fn incremental_render_equals_full_render_window_and_monitor(ops in proptest::collection::vec(arb_op(), 1..40), mon in any::<bool>()) {
         soundness_run(if mon { SelectMode::Monitor } else { SelectMode::Window }, 1.0, &ops)?;
     }
@@ -452,4 +489,21 @@ fn undersized_or_misstrided_buffers_are_rejected_not_panicked_on() {
     assert!(Renderer::from_view(view(8, 4, 2), 0.5).is_err(), "stride smaller than a row");
     assert!(Renderer::from_view(view(usize::MAX, 4, 3), 0.5).is_err(), "overflowing stride");
     assert!(Renderer::from_view(view(16, 4, 6), 0.5).is_ok(), "exactly enough");
+}
+
+#[test]
+fn multi_region_cutouts_are_bright_and_the_gap_between_them_is_dimmed() {
+    let mut r = renderer(200, 120);
+    let mut s = base_scene(200, 120);
+    s.regions = vec![Rect::new(10, 10, 40, 30)];
+    s.selection = Some(Rect::new(120, 60, 50, 40));
+    let frame = r.render_to_frame(&s);
+    let at = |x: u32, y: u32| {
+        let o = (y as usize * 200 + x as usize) * 4;
+        [frame.data()[o], frame.data()[o + 1], frame.data()[o + 2]]
+    };
+    let base = |x: i32, y: i32| r.pixel(Point::new(x, y)).unwrap();
+    assert_eq!(at(30, 25), base(30, 25), "committed region is bright");
+    assert_eq!(at(140, 80), base(140, 80), "current selection is bright");
+    assert_ne!(at(90, 50), base(90, 50), "between the regions stays dimmed");
 }

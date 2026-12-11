@@ -20,7 +20,8 @@ use self::paint::{ACCENT, Canvas, HIGHLIGHT, PANEL, Rgba, TEXT};
 use crate::error::OverlayError;
 use crate::model::geometry::{ellipse_span, handle_rect, polygon_spans, visible_handles};
 use crate::model::scene::{
-    Cutout, LabelScene, LoupeScene, Scene, handle_size, loupe_info, text_scale,
+    Cutout, EdgeSpans, LabelScene, LoupeScene, Scene, edge_tick, handle_size, loupe_info,
+    text_scale,
 };
 
 /// A BGRA pixel buffer the renderer draws into. `data` is tightly packed
@@ -279,6 +280,11 @@ impl Renderer {
                 .copy_from_slice(&self.dimmed[src..src + row_bytes]);
         }
         let rows = |r: Rect| i64::from(r.y).max(i64::from(a.y))..r.bottom().min(a.bottom());
+        for r in &scene.regions {
+            for y in rows(*r) {
+                self.copy_bright(buf, a, y, i64::from(r.x), r.right());
+            }
+        }
         // Bright polygon of a freeform stroke.
         if scene.freeform.len() >= 3 {
             let Some(bb) = crate::model::geometry::bounding_points(&scene.freeform) else {
@@ -337,6 +343,13 @@ impl Renderer {
             );
         }
 
+        // Committed multi-region borders, like the selection's but without handles.
+        for r in &scene.regions {
+            let (x, y) = (i64::from(r.x) - ax, i64::from(r.y) - ay);
+            let (w, h) = (i64::from(r.width), i64::from(r.height));
+            cv.stroke_inside(x - s, y - s, w + 2 * s, h + 2 * s, s, ACCENT);
+        }
+
         // Selection border (outside the selected pixels) and handles.
         if let Some(sel) = scene.selection {
             let (x, y, w, h) = (
@@ -378,6 +391,21 @@ impl Renderer {
             cv.fill_rect(cx, by, s, i64::from(b.height), line);
         }
 
+        // Ruler guides: dark halo under a light line, like the crosshair.
+        if let Some((p, q)) = scene.measure_line {
+            let (x0, y0, x1, y1) = (
+                i64::from(p.x) - ax,
+                i64::from(p.y) - ay,
+                i64::from(q.x) - ax,
+                i64::from(q.y) - ay,
+            );
+            cv.thick_line(x0, y0, x1, y1, 3 * s, Rgba(0, 0, 0, 140));
+            cv.thick_line(x0, y0, x1, y1, s, ACCENT);
+        }
+        if let Some(e) = &scene.edges {
+            Self::draw_edges(cv, a, e, scene.ui_scale);
+        }
+
         if let Some(l) = &scene.label {
             Self::draw_label(cv, a, l, scene.ui_scale);
         }
@@ -410,6 +438,27 @@ impl Renderer {
                 }
                 None => run(l, r),
             }
+        }
+    }
+
+    /// The two runs of an edge measurement, each ended by perpendicular ticks.
+    fn draw_edges(cv: &mut Canvas<'_>, a: Rect, e: &EdgeSpans, ui: f32) {
+        let s = i64::from(text_scale(ui));
+        let t = i64::from(edge_tick(ui));
+        let (ax, ay) = (i64::from(a.x), i64::from(a.y));
+        let (px, py) = (i64::from(e.at.x) - ax, i64::from(e.at.y) - ay);
+        let (l, r) = (i64::from(e.left) - ax, i64::from(e.right) - ax);
+        let (top, bot) = (i64::from(e.top) - ay, i64::from(e.bottom) - ay);
+        let halo = Rgba(0, 0, 0, 140);
+        for (c, grow) in [(halo, s), (ACCENT, 0)] {
+            // Horizontal run with ticks just outside its first and last pixel.
+            cv.fill_rect(l - grow, py - grow, r - l + 2 * grow, s + 2 * grow, c);
+            cv.fill_rect(l - s - grow, py - t - grow, s + 2 * grow, 2 * t + s + 2 * grow, c);
+            cv.fill_rect(r - grow, py - t - grow, s + 2 * grow, 2 * t + s + 2 * grow, c);
+            // Vertical run.
+            cv.fill_rect(px - grow, top - grow, s + 2 * grow, bot - top + 2 * grow, c);
+            cv.fill_rect(px - t - grow, top - s - grow, 2 * t + s + 2 * grow, s + 2 * grow, c);
+            cv.fill_rect(px - t - grow, bot - grow, 2 * t + s + 2 * grow, s + 2 * grow, c);
         }
     }
 

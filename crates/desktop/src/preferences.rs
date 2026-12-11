@@ -110,6 +110,17 @@ pub struct Preferences {
     pub hotkeys: [String; 7],
     /// Optional OTLP/HTTP collector; empty disables export. Applied on restart.
     pub otel_url: String,
+    /// Seconds counted down before a quick screencast starts: 0, 3, 5 or 10.
+    pub screencast_countdown: u32,
+    /// Image editor: grow the canvas when an annotation is drawn past the image edge.
+    pub annotation_auto_expand: bool,
+    /// Image editor: saved effect chains (borders, watermarks, ...), applied in order.
+    pub effect_presets: Vec<toolkit::effects::EffectPreset>,
+    /// Proxy for uploads and update checks. A password is only a `keyring:<name>`
+    /// reference into the OS credential store.
+    pub proxy: upload::ProxyConfig,
+    /// Scrolling capture limits and scroll input.
+    pub scrolling: ScrollingPreferences,
     /// Upload destinations and when to use them. Secrets are never stored here: settings hold
     /// `keyring:<name>` references into the OS credential store.
     pub uploads: Uploads,
@@ -145,6 +156,39 @@ impl Uploads {
     /// The destination uploads go to.
     pub fn active(&self) -> Option<&Destination> {
         self.destinations.first()
+    }
+}
+
+/// Scrolling capture settings (Capture page).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScrollingPreferences {
+    /// Captures taken at most, including the first.
+    pub max_frames: u32,
+    /// Wait after each scroll before capturing, in milliseconds.
+    pub settle_ms: u32,
+    /// `wheel`, `message` or `page-down` (see `ScrollMethod::key`). Unknown keys mean wheel.
+    pub method: String,
+    /// Scroll the region to the top before the first capture.
+    pub scroll_to_top: bool,
+    /// Open the stitched image in the editor after saving it.
+    pub open_editor: bool,
+}
+
+impl ScrollingPreferences {
+    pub const FRAME_CHOICES: [u32; 4] = [10, 20, 40, 80];
+    pub const SETTLE_CHOICES: [u32; 4] = [100, 250, 500, 1000];
+}
+
+impl Default for ScrollingPreferences {
+    fn default() -> Self {
+        Self {
+            max_frames: 40,
+            settle_ms: 250,
+            method: "wheel".into(),
+            scroll_to_top: false,
+            open_editor: true,
+        }
     }
 }
 pub fn default_hotkeys() -> [String; 7] {
@@ -197,6 +241,11 @@ impl Default for Preferences {
             close_to_tray: true,
             hotkeys: default_hotkeys(),
             otel_url: String::new(),
+            screencast_countdown: crate::screencast_layout::DEFAULT_COUNTDOWN_SECONDS,
+            annotation_auto_expand: true,
+            effect_presets: Vec::new(),
+            proxy: upload::ProxyConfig::default(),
+            scrolling: ScrollingPreferences::default(),
             uploads: Uploads::default(),
             legacy_cloud_url: String::new(),
         }
@@ -448,6 +497,11 @@ mod tests {
         let path = dir.path().join("preferences.json");
         let mut p = Preferences::default();
         p.otel_url = "http://localhost:4318".into();
+        p.proxy = upload::ProxyConfig {
+            mode: upload::ProxyMode::Manual,
+            url: "http://proxy.example:3128".into(),
+            ..Default::default()
+        };
         p.uploads = Uploads {
             destinations: vec![Destination {
                 id: "immich".into(),
@@ -466,6 +520,7 @@ mod tests {
         let loaded: Preferences = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(loaded.otel_url, "http://localhost:4318");
         assert_eq!(loaded.uploads, p.uploads);
+        assert_eq!(loaded.proxy, p.proxy);
         let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(json["uploads"]["destinations"][0]["settings"]["server"], "https://photos.example.com");
         assert_eq!(json["uploads"]["auto_upload_recordings"], false);
@@ -763,5 +818,27 @@ mod tests {
         smaller.save_to(&path).unwrap();
         assert_eq!(recovery::load(&path).preferences.fps, 30);
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+    #[test]
+    fn screencast_countdown_defaults_for_older_settings_and_round_trips() {
+        let older: Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(older.screencast_countdown, crate::screencast_layout::DEFAULT_COUNTDOWN_SECONDS);
+        let saved = Preferences { screencast_countdown: 10, ..Preferences::default() };
+        let loaded: Preferences = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert_eq!(loaded.screencast_countdown, 10);
+    }
+    #[test]
+    fn scrolling_settings_default_for_older_settings_and_round_trip() {
+        let older: Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(older.scrolling, ScrollingPreferences::default());
+        let partial: Preferences = serde_json::from_str(r#"{"scrolling":{"settle_ms":500}}"#).unwrap();
+        assert_eq!(partial.scrolling.settle_ms, 500);
+        assert_eq!(partial.scrolling.max_frames, 40);
+        let saved = Preferences {
+            scrolling: ScrollingPreferences { method: "page-down".into(), scroll_to_top: true, ..Default::default() },
+            ..Preferences::default()
+        };
+        let loaded: Preferences = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert_eq!(loaded.scrolling, saved.scrolling);
     }
 }

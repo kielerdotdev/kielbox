@@ -38,9 +38,10 @@ use workflows::{
     },
 };
 use upload::{
-    CheckReport, ProgressSink, RetryPolicy, RetryingUploader, SecretStore, UploadContext, UploadError,
-    UploadKind, UploadRequest as NetRequest, Uploader, UrlShortener as NetShortener,
-    build_http_client, local::LocalUploader, shorten::HttpShortener,
+    CheckReport, ProgressSink, ProxyConfig, ProxyMode, RetryPolicy, RetryingUploader,
+    SecretStore, UploadContext, UploadError, UploadKind, UploadRequest as NetRequest, Uploader,
+    UrlShortener as NetShortener, build_http_client_with, local::LocalUploader,
+    shorten::HttpShortener,
 };
 
 use crate::runtime::SharedRuntime;
@@ -74,7 +75,7 @@ impl std::fmt::Display for Origin {
 pub struct UploaderInfo {
     /// Name used in settings, workflows and `--to`.
     pub name: String,
-    /// `immich`, `imgur`, `s3`, `http`, `local`, `sxcu`, `shortener`, or `broken`.
+    /// `immich`, `imgur`, `s3`, `http`, `local`, `sftp`, `ftp`, `sxcu`, `shortener`, or `broken`.
     pub kind: String,
     /// Where it was defined.
     pub origin: String,
@@ -98,6 +99,23 @@ pub struct UploadService {
     secrets: Arc<dyn SecretStore>,
     context: Arc<OnceLock<Result<UploadContext, String>>>,
     retry: RetryPolicy,
+    proxy: ProxyConfig,
+}
+
+/// `settings.network.proxy` in the upload crate's terms.
+pub fn proxy_config(settings: &Settings) -> ProxyConfig {
+    let p = &settings.network.proxy;
+    ProxyConfig {
+        mode: match p.mode {
+            workflows::settings::ProxyMode::System => ProxyMode::System,
+            workflows::settings::ProxyMode::None => ProxyMode::None,
+            workflows::settings::ProxyMode::Manual => ProxyMode::Manual,
+        },
+        url: p.url.clone(),
+        username: p.username.clone(),
+        password: p.password.clone(),
+        bypass: p.bypass.clone(),
+    }
 }
 
 impl std::fmt::Debug for UploadService {
@@ -108,9 +126,10 @@ impl std::fmt::Debug for UploadService {
     }
 }
 
-/// Kinds whose server deduplicates uploads, so replaying a request whose response was lost
-/// cannot create a second copy (Immich dedupes by checksum).
-const IDEMPOTENT_KINDS: &[&str] = &["immich"];
+/// Kinds that are safe to replay after the body was sent: Immich deduplicates uploads by
+/// checksum, so a request whose response was lost cannot create a second copy; SFTP and FTP
+/// write the same remote path again, replacing the partial file.
+const IDEMPOTENT_KINDS: &[&str] = &["immich", "sftp", "ftp"];
 
 /// Wraps the uploader of `built` in a [`RetryingUploader`] with `policy`, opting into
 /// retries after the body was sent ([`RetryingUploader::with_idempotent_requests`]) for the
@@ -196,14 +215,18 @@ impl UploadService {
             secrets,
             context: Arc::default(),
             retry: policy.clone(),
+            proxy: proxy_config(settings),
         }
     }
 
-    /// Rebuilds the destination registry from current files while retaining the transport.
+    /// Rebuilds the destination registry from current files while retaining the transport
+    /// (unless the proxy settings changed).
     pub fn refreshed(&self, settings: &Settings, config_dir: &Path) -> Self {
         let mut service = Self::new(settings, config_dir, self.secrets.clone(), &self.retry);
         service.runtime = self.runtime.clone();
-        service.context = self.context.clone();
+        if service.proxy == self.proxy {
+            service.context = self.context.clone();
+        }
         service
     }
 
@@ -272,11 +295,13 @@ impl UploadService {
         }
     }
 
-    /// The template context: HTTP client (created on first use) and secret store.
+    /// The template context: HTTP client (created on first use, with the configured proxy)
+    /// and secret store.
     fn context(&self) -> Result<UploadContext, ServiceError> {
         self.context
             .get_or_init(|| {
-                build_http_client()
+                let proxy = self.proxy.resolve(Some(&*self.secrets)).map_err(|e| e.to_string())?;
+                build_http_client_with(&proxy)
                     .map(|http| UploadContext::new(http).with_secrets(self.secrets.clone()))
                     .map_err(|e| format!("cannot set up HTTPS: {e}"))
             })

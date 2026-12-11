@@ -52,7 +52,7 @@ pub fn rect_kind(x: f32, y: f32, w: f32, h: f32) -> ObjectKind {
 }
 
 pub fn line_kind(a: (f32, f32), b: (f32, f32)) -> ObjectKind {
-    ObjectKind::Line(LineShape { a: PointF::new(a.0, a.1), b: PointF::new(b.0, b.1) })
+    ObjectKind::Line(LineShape { a: PointF::new(a.0, a.1), b: PointF::new(b.0, b.1), control: None })
 }
 
 pub fn stroke(c: Color, w: f32) -> Style {

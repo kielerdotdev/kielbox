@@ -44,7 +44,7 @@ enum Op {
     Redo,
 }
 
-const TOOLS: [Tool; 20] = [
+const TOOLS: [Tool; 21] = [
     Tool::Rectangle,
     Tool::Ellipse,
     Tool::Line,
@@ -63,6 +63,7 @@ const TOOLS: [Tool; 20] = [
     Tool::Sticker,
     Tool::Cursor,
     Tool::Grid,
+    Tool::SmartEraser,
     Tool::Rectangle,
     Tool::Ellipse,
 ];

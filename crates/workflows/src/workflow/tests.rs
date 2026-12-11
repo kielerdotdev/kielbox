@@ -332,6 +332,89 @@ fn folders_formats_and_names_follow_settings() {
 }
 
 #[test]
+fn workflow_overrides_replace_global_format_naming_and_capture() {
+    let world = TestWorld::new();
+    let mut s = world.settings();
+    s.general.use_type_subfolders = false;
+    s.general.folder_pattern = String::new();
+    s.capture.show_cursor = true;
+    s.capture.delay_ms = 60_000;
+    let mut w = wf(InputKind::CaptureRegion, vec![C::SaveToFile, C::Upload], vec![]);
+    w.overrides = crate::settings::WorkflowOverrides {
+        image_format: Some(crate::settings::ImageFormatKind::Jpg),
+        image_quality: Some(40),
+        save_dir: Some(PathBuf::from("/bugs")),
+        file_name_pattern: Some("bug_%y".into()),
+        show_cursor: Some(false),
+        delay_ms: Some(0),
+    };
+    let start = std::time::Instant::now();
+    let Ran { report, .. } = shot_with(&world, s.clone(), &w);
+    assert!(start.elapsed() < Duration::from_secs(30), "the override removed the delay");
+    assert_eq!(report.outcome, Outcome::Success, "{}", report.summary());
+    assert_eq!(
+        report.items[0].local_path.as_deref(),
+        Some(Path::new("/bugs").join("bug_2024.jpg").as_path())
+    );
+    assert!(!world.capturer.requests.lock().unwrap().last().unwrap().include_cursor);
+    assert_eq!(world.uploaders.uploads.lock().unwrap()[0].mime, "image/jpeg");
+
+    // Another workflow in the same settings still uses the globals.
+    s.capture.delay_ms = 0;
+    let plain = wf(InputKind::CaptureRegion, vec![C::SaveToFile], vec![]);
+    let Ran { report, .. } = shot_with(&world, s, &plain);
+    let p = report.items[0].local_path.clone().unwrap();
+    assert_eq!(p.extension().unwrap(), "png");
+    assert!(p.starts_with("/shots"));
+    assert!(world.capturer.requests.lock().unwrap().last().unwrap().include_cursor);
+}
+
+#[test]
+fn copy_text_expands_the_template_per_item() {
+    let world = TestWorld::new();
+    let w = wf(
+        InputKind::CaptureRegion,
+        vec![C::SaveToFile, C::Upload],
+        vec![
+            U::CopyText { template: "![{file_name}]({url})".into() },
+            U::CopyText { template: "{short_url}".into() },
+        ],
+    );
+    let Ran { report, .. } = shot(&world, &w);
+    assert_eq!(report.outcome, Outcome::Success, "{}", report.summary());
+    let copied = world.log.with_prefix("clipboard.text");
+    assert_eq!(copied, vec![format!("clipboard.text:![{SHOT_NAME}]({})", url_of("test", SHOT_NAME))]);
+    let skipped = report.steps.iter().filter(|s| s.kind == StepKind::CopyText).nth(1).unwrap();
+    assert!(matches!(skipped.status, StepStatus::Skipped(_)), "no short URL: {skipped:?}");
+}
+
+#[test]
+fn copy_text_with_a_broken_template_is_an_optional_failure() {
+    let world = TestWorld::new();
+    let w = wf(
+        InputKind::CaptureRegion,
+        vec![C::SaveToFile, C::Upload],
+        vec![U::CopyText { template: "{nope}".into() }, U::CopyUrl],
+    );
+    let Ran { report, .. } = shot(&world, &w);
+    let step = run_step(&report, StepKind::CopyText);
+    assert!(failure(step).message.contains("unknown variable"));
+    assert!(run_step(&report, StepKind::CopyUrl).status.is_success(), "later steps still run");
+}
+
+#[test]
+fn copy_text_without_upload_can_use_local_variables() {
+    let world = TestWorld::new();
+    let w = wf(
+        InputKind::CaptureRegion,
+        vec![C::SaveToFile],
+        vec![U::CopyText { template: "saved {file_name}".into() }],
+    );
+    shot(&world, &w);
+    assert_eq!(world.log.with_prefix("clipboard.text"), vec![format!("clipboard.text:saved {SHOT_NAME}")]);
+}
+
+#[test]
 fn saved_png_is_a_valid_image() {
     let world = TestWorld::new();
     shot(&world, &wf(InputKind::CaptureRegion, vec![C::SaveToFile], vec![]));
@@ -458,6 +541,86 @@ fn editor_failure_aborts_the_item_and_reports() {
     assert_eq!(n.len(), 1);
     assert_eq!(n[0].level, NotificationLevel::Error);
     assert!(n[0].body.contains("GPU device lost"));
+}
+
+// ---- apply_effects ---------------------------------------------------------------------
+
+fn with_preset(world: &TestWorld, preset: image_effects::EffectPreset) -> Settings {
+    let mut s = world.settings();
+    s.effect_presets = vec![preset];
+    s
+}
+
+#[test]
+fn apply_effects_processes_the_image_before_save_copy_and_upload() {
+    let world = TestWorld::new();
+    let preset = image_effects::EffectPreset::new(
+        "Framed",
+        vec![
+            image_effects::Effect::Border { width: 3, color: [255, 0, 0, 255] },
+            image_effects::Effect::TextWatermark(image_effects::TextWatermark {
+                text: "WM".into(),
+                ..Default::default()
+            }),
+        ],
+    );
+    let mut w = wf(
+        InputKind::CaptureRegion,
+        vec![C::ApplyEffects, C::SaveToFile, C::CopyImageToClipboard, C::Upload],
+        vec![],
+    );
+    w.effect_preset = Some("framed".into());
+    let Ran { report, .. } = shot_with(&world, with_preset(&world, preset), &w);
+    assert_eq!(report.outcome, Outcome::Success, "{:?}", report.errors());
+    let step = step_of(&report, 0, StepKind::ApplyEffects);
+    assert!(step.status.is_success());
+    let saved =
+        image::load_from_memory(&world.fs.contents(shot_path()).unwrap()).unwrap().to_rgba8();
+    assert_eq!(saved.dimensions(), (70, 54), "64x48 plus a 3 px border");
+    assert_eq!(saved.get_pixel(0, 0).0, [255, 0, 0, 255]);
+    let clip = world.clipboard.image.lock().unwrap().clone().unwrap();
+    assert_eq!((clip.width(), clip.height()), (70, 54), "the clipboard gets it too");
+    assert_eq!(world.uploaders.uploads.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn apply_effects_failure_stops_the_item_so_nothing_unprocessed_is_uploaded() {
+    let world = TestWorld::new();
+    let preset = image_effects::EffectPreset::new(
+        "Logo",
+        vec![image_effects::Effect::ImageWatermark(image_effects::ImageWatermark {
+            path: "/definitely/missing/logo.png".into(),
+            ..Default::default()
+        })],
+    );
+    let mut w = wf(InputKind::CaptureRegion, vec![C::ApplyEffects, C::SaveToFile, C::Upload], vec![]);
+    w.effect_preset = Some("Logo".into());
+    let Ran { report, .. } = shot_with(&world, with_preset(&world, preset.clone()), &w);
+    assert_eq!(report.outcome, Outcome::Failed);
+    assert!(failure(step_of(&report, 0, StepKind::ApplyEffects)).message.contains("logo.png"));
+    assert_eq!(skip_reason(step_of(&report, 0, StepKind::Upload)), &SkipReason::ItemFailed);
+    assert!(world.uploaders.uploads.lock().unwrap().is_empty());
+    assert!(world.fs.contents(shot_path()).is_none());
+
+    // An unknown preset name fails the same way.
+    let world = TestWorld::new();
+    w.effect_preset = Some("Nope".into());
+    let Ran { report, .. } = shot_with(&world, with_preset(&world, preset), &w);
+    assert_eq!(report.outcome, Outcome::Failed);
+    assert!(failure(step_of(&report, 0, StepKind::ApplyEffects)).message.contains("Nope"));
+}
+
+#[test]
+fn apply_effects_without_a_preset_is_skipped() {
+    let world = TestWorld::new();
+    let w = wf(InputKind::CaptureRegion, vec![C::ApplyEffects, C::SaveToFile], vec![]);
+    let Ran { report, .. } = shot(&world, &w);
+    assert_eq!(report.outcome, Outcome::Success);
+    assert!(matches!(
+        skip_reason(step_of(&report, 0, StepKind::ApplyEffects)),
+        SkipReason::NotApplicable(_)
+    ));
+    assert!(world.fs.contents(shot_path()).is_some());
 }
 
 // ---- capture failures ------------------------------------------------------------------
@@ -2320,6 +2483,7 @@ mod property {
                 C::SaveToFile => StepKind::SaveToFile, C::SaveAsDialog => StepKind::SaveAsDialog,
                 C::PinToScreen => StepKind::PinToScreen, C::Ocr => StepKind::Ocr,
                 C::Upload => StepKind::Upload, C::DeleteLocalFile => StepKind::DeleteLocalFile,
+                C::ApplyEffects => StepKind::ApplyEffects,
             }).collect();
             let non_prep: Vec<StepKind> = item_kinds.iter().copied().filter(|k| !matches!(k, StepKind::LoadFile | StepKind::Zip)).collect();
             prop_assert!(non_prep.len() >= listed.len());

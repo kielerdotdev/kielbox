@@ -346,11 +346,18 @@ impl ScreenCapturer {
             ));
         };
         // Capture first, select second: the overlay shows exactly what will be saved.
+        // Region modes snap to nested targets (client areas, controls); window picking
+        // offers whole windows only.
+        let nested = !matches!(
+            region_mode.map(crate::overlay::PickMode::from),
+            Some(crate::overlay::PickMode::Window | crate::overlay::PickMode::Monitor)
+        );
         let (desktop, monitors, windows) = self.with(|s| {
             s.set_tonemap(tonemap);
             let desktop = s.capture_desktop(&opts)?;
             // Not every backend can enumerate (the portal cannot): the overlay copes.
-            Ok((desktop, s.monitors().unwrap_or_default(), s.windows().unwrap_or_default()))
+            let windows = if nested { s.snap_targets() } else { s.windows() };
+            Ok((desktop, s.monitors().unwrap_or_default(), windows.unwrap_or_default()))
         })?;
         cancel.check().map_err(|_| ServiceError::Cancelled)?;
         let req = PickRequest {

@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "comment": "Placeholder: nothing has been built or run on macOS; this records today's plan",
+  "profile": {
+    "os": "macos",
+    "session_type": "unknown",
+    "desktop": "unknown",
+    "sandbox": "none",
+    "env": {},
+    "capabilities": {}
+  },
+  "plan": {
+    "capture": {
+      "backends": [],
+      "error": "no graphical session found: neither WAYLAND_DISPLAY nor DISPLAY is set"
+    },
+    "hotkeys": {
+      "backends": [
+        "global-hotkey"
+      ]
+    }
+  }
+}

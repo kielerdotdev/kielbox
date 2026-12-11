@@ -87,6 +87,12 @@ pub enum JobResult {
     RegionDeliveryFailed(String),
     #[cfg(windows)]
     ScreenshotFinished(Result<ScreenshotResult, String>),
+    /// The quick screencast target picker closed (`None`: cancelled).
+    #[cfg(windows)]
+    ScreencastTarget(Result<Option<crate::rune_capture::QuickTarget>, String>),
+    /// A scrolling capture finished, was cancelled or failed.
+    #[cfg(windows)]
+    ScrollingFinished(Result<crate::rune_scrolling::Outcome, String>),
     /// Work that reports elsewhere (the screenshot overlay).
     Quiet,
 }
@@ -180,9 +186,14 @@ pub struct State {
     pub library_width: f32,
     pub settings_tab: usize,
     diagnostics: Diagnostics,
+    pub sharex: crate::rune_sharex::SharexImport,
     pub palette: Option<crate::rune_palette::Palette>,
     pub preferences: Preferences,
     pub otel_url: TextEdit,
+    /// Manual proxy address being edited (applied with "Save proxy settings").
+    pub proxy_url: TextEdit,
+    /// Proxy mode chosen on the page; Manual applies only once its address is saved.
+    pub proxy_mode: upload::ProxyMode,
     pub notice: String,
     notice_kind: NoticeKind,
     notice_explicit: String,
@@ -212,6 +223,9 @@ pub struct State {
     window_picker_revision: u64,
     #[cfg(windows)]
     window_picker_open: bool,
+    /// The last delivered region screenshot in desktop pixels, for "Last region". Kept for
+    /// this session only.
+    pub(crate) last_region: Option<toolkit::types::Rect>,
     #[cfg(windows)]
     pub(crate) selected_region: Option<(
         std::sync::Arc<toolkit::types::Frame>,
@@ -226,6 +240,8 @@ pub struct State {
     region_save_dialog: bool,
     #[cfg(windows)]
     pub(crate) screenshot_pending: bool,
+    #[cfg(windows)]
+    pub(crate) scrolling: crate::rune_scrolling::Scrolling,
     pub handle: Option<AppHandle<State>>,
     pub wake: rune::Waker,
     pub headless: bool,
@@ -278,8 +294,11 @@ impl State {
             library_width: 0.0,
             settings_tab: 0,
             diagnostics: Diagnostics::default(),
+            sharex: Default::default(),
             palette: None,
             otel_url: TextEdit::new(&preferences.otel_url),
+            proxy_url: TextEdit::new(&preferences.proxy.url),
+            proxy_mode: preferences.proxy.mode,
             preferences,
             notice: String::new(),
             notice_kind: NoticeKind::Error,
@@ -309,6 +328,7 @@ impl State {
             window_picker_revision: 0,
             #[cfg(windows)]
             window_picker_open: false,
+            last_region: None,
             #[cfg(windows)]
             selected_region: None,
             #[cfg(windows)]
@@ -319,6 +339,8 @@ impl State {
             region_save_dialog: false,
             #[cfg(windows)]
             screenshot_pending: false,
+            #[cfg(windows)]
+            scrolling: Default::default(),
             handle: None,
             wake: std::sync::Arc::new(|| {}),
             headless,
@@ -405,6 +427,10 @@ impl State {
         let consent = crate::rune_uploads::capture_consent(self);
         self.capture
             .quick(&self.preferences, &mut self.notice, consent);
+    }
+    #[cfg(windows)]
+    pub(crate) fn cancel_screencast_countdown(&mut self) {
+        self.capture.cancel_countdown(&mut self.notice);
     }
     #[cfg(windows)]
     pub(crate) fn begin_window_picker(&mut self) -> u64 {
@@ -764,6 +790,7 @@ pub fn setup(s: &mut State, wake: rune::Waker) {
     {
         let mut updates = crate::updates::Updates::new(std::time::Instant::now());
         updates.settings = s.preferences.updates.clone();
+        updates.set_proxy(s.preferences.proxy.clone());
         s.updates = Some(updates);
         match crate::hotkeys::Hotkeys::start_with(&s.preferences.hotkeys) {
             Ok(keys) => {
@@ -790,6 +817,7 @@ pub fn setup(s: &mut State, wake: rune::Waker) {
 }
 pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     let mut changed = s.diagnostics.poll();
+    changed |= s.sharex.poll();
     changed |= s.poll_trash();
     if let Some(scanner) = &mut s.scanner {
         if let Some(mut result) = scanner.poll() {
@@ -877,7 +905,9 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
             }
             #[cfg(windows)]
             Ok(JobResult::RegionDelivered(output)) => {
-                s.selected_region = None;
+                if let Some((frame, ..)) = s.selected_region.take() {
+                    s.last_region = Some(frame.rect());
+                }
                 s.region_delivery_pending = false;
                 if let Some((path, consent, open)) = output {
                     s.finalized_capture(path.clone(), consent);
@@ -920,6 +950,23 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
                     Err(error) => s.notify(NoticeKind::Error, error),
                 }
             }
+            #[cfg(windows)]
+            Ok(JobResult::ScreencastTarget(outcome)) => {
+                s.capture.picking = false;
+                match outcome {
+                    Ok(Some(target)) => {
+                        let consent = crate::rune_uploads::capture_consent(s);
+                        s.capture
+                            .start_quick(target, &s.preferences, &mut s.notice, consent);
+                    }
+                    Ok(None) => s.notify(NoticeKind::Success, "Screencast cancelled."),
+                    Err(error) => s.notify(NoticeKind::Error, error),
+                }
+            }
+            #[cfg(windows)]
+            Ok(JobResult::ScrollingFinished(outcome)) => {
+                crate::rune_scrolling::finished(s, outcome);
+            }
             Ok(JobResult::Quiet) => {}
             Err(e) => s.notify(NoticeKind::Error, e),
         }
@@ -938,12 +985,25 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     #[cfg(windows)]
+    if s.jobs.is_empty() && crate::rune_scrolling::job_lost(s) {
+        s.notify(NoticeKind::Error, "Scrolling capture stopped unexpectedly.");
+        changed = true;
+    }
+    #[cfg(windows)]
+    if s.jobs.is_empty() && s.capture.picking {
+        s.capture.picking = false;
+        changed = true;
+    }
+    #[cfg(windows)]
     if s.jobs.is_empty() && s.window_picker_open && s.window_picker.is_none() {
         s.window_picker = Some(Err("Could not list windows. Refresh to try again.".into()));
         changed = true;
     }
     changed |= crate::rune_uploads::poll(s, tx);
     changed |= s.editor.poll();
+    if let Some(a) = &mut s.editor.annotation {
+        a.sync_auto_expand(s.preferences.annotation_auto_expand);
+    }
     if let Some((path, consent)) = s.editor.take_exported() {
         s.finalized_capture(path, consent);
     }
@@ -2733,7 +2793,7 @@ fn settings_storage(s: &State) -> El {
                     }
                 })).build(), true));
     }
-    content
+    content.child(theme::hr()).child(crate::rune_sharex::view(s))
 }
 
 fn settings_app(s: &State) -> El {
@@ -2773,7 +2833,10 @@ fn settings_app(s: &State) -> El {
                         s.notify(NoticeKind::Success, "Tracing settings saved. Restart Kielbox to apply.");
                     }
                 }).build())
-            ));
+            ))
+        .child(el().h(36.0))
+        .child(settings_header("Network proxy", None))
+        .child(proxy_settings(s));
     #[cfg(windows)]
     if let Some(updates) = &s.updates {
         section = section
@@ -2787,6 +2850,60 @@ fn settings_app(s: &State) -> El {
             ));
     }
     section
+}
+
+/// Proxy for uploads and update checks. Credentials are not edited here: set
+/// `proxy.username` and a `keyring:<name>` `proxy.password` in the preferences file.
+fn proxy_settings(s: &State) -> El {
+    use upload::ProxyMode;
+    const MODES: [(ProxyMode, &str); 3] =
+        [(ProxyMode::System, "System"), (ProxyMode::None, "None"), (ProxyMode::Manual, "Manual")];
+    let mode = s.proxy_mode;
+    let options = MODES.iter().map(|(m, t)| ((*t).to_owned(), *m == mode)).collect();
+    let mut section = col().w_full().gap(10.0).py(12.0)
+        .child(theme::small("Used for uploads and update checks. System follows Windows and the HTTPS_PROXY / NO_PROXY variables. NTLM and Kerberos proxies are not supported.").max_w(560.0))
+        .child(theme::segmented("proxy-mode", "Proxy", options, |s, i| {
+            s.proxy_mode = MODES[i].0;
+            if MODES[i].0 != ProxyMode::Manual {
+                let mut proxy = s.preferences.proxy.clone();
+                proxy.mode = MODES[i].0;
+                apply_proxy(s, proxy);
+            }
+        }));
+    if mode == ProxyMode::Manual {
+        section = section.child(
+            col().gap(8.0).w(320.0)
+                .child(theme::small("http://, https://, socks5:// or socks5h:// with host and port"))
+                .child(theme::field_shell(None, theme::input(
+                    "proxy-url", "Proxy address", &s.proxy_url, |s| &mut s.proxy_url)))
+                .child(Btn::new("proxy-save", "Save proxy settings").on(|s, _| {
+                    let mut proxy = s.preferences.proxy.clone();
+                    proxy.mode = ProxyMode::Manual;
+                    proxy.url = s.proxy_url.text.trim().to_owned();
+                    apply_proxy(s, proxy);
+                }).build()),
+        );
+    }
+    section
+}
+
+/// Validates, saves and hands the proxy to the uploads worker and the updater.
+fn apply_proxy(s: &mut State, proxy: upload::ProxyConfig) {
+    if let Err(message) = proxy.validate() {
+        s.notify(NoticeKind::Error, format!("Proxy not saved: {message}"));
+        return;
+    }
+    s.preferences.proxy = proxy;
+    if !s.save_preferences() {
+        s.proxy_mode = s.preferences.proxy.mode;
+        return;
+    }
+    s.uploads.configure(&s.preferences);
+    #[cfg(windows)]
+    if let Some(updates) = &s.updates {
+        updates.set_proxy(s.preferences.proxy.clone());
+    }
+    s.notify(NoticeKind::Success, "Proxy settings saved.");
 }
 
 #[cfg(windows)]
@@ -3023,6 +3140,35 @@ mod rune_tests {
         assert!(rt.state.tools.open_tool().is_none());
     }
     #[test]
+    fn ocr_result_lists_lines_with_confidence() {
+        use toolkit::utilities::{OcrEngine, OcrLine, OcrQuad, Output, Recognized};
+        let mut rt = runtime();
+        click(&mut rt, "nav-tools");
+        click(&mut rt, "tools-Ocr");
+        let line = |text: &str, row| OcrLine {
+            text: text.into(),
+            bbox: OcrQuad::from_rect(10., 20. + row as f32 * 30., 120., 24.),
+            confidence: Some(0.97),
+            row,
+        };
+        rt.state.tools.set_result_for_test(Output {
+            text: "Hello\nWorld".into(),
+            image: None,
+            preview: None,
+            files: vec![],
+            ocr: Some(Recognized {
+                engine: OcrEngine::Offline,
+                lines: vec![line("Hello", 0), line("World", 1)],
+                fallback_reason: None,
+            }),
+        });
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(rt.find("ocr-lines").is_some(), "OCR results list their lines");
+        assert!(rt.find("ocr-line-1").is_some());
+        assert!(rt.find("ocr-line-2").is_none());
+    }
+    #[test]
     fn search_palette_runs_page_commands() {
         let mut rt = runtime();
         click(&mut rt, "search");
@@ -3069,6 +3215,28 @@ mod rune_tests {
         rt.state.otel_url.text.clear();
         click(&mut rt, "otel-save");
         assert!(rt.state.preferences.otel_url.is_empty());
+    }
+
+    #[test]
+    fn proxy_settings_validate_before_saving() {
+        // Tall enough that the proxy section, last on the App tab, is on screen.
+        let mut rt =
+            Runtime::new(State::with_headless(true), view, (1200.0, 1600.0), Env::new(true, 1.0));
+        rt.state.page = Page::Settings;
+        rt.state.settings_tab = 4;
+        rt.frame(0.0);
+        assert!(rt.find("proxy-url").is_none(), "System needs no address");
+        click(&mut rt, "proxy-mode-2");
+        assert_eq!(rt.state.preferences.proxy.mode, upload::ProxyMode::System, "not before saving");
+        rt.state.proxy_url.text = "ftp://proxy".into();
+        click(&mut rt, "proxy-save");
+        assert_eq!(rt.state.preferences.proxy, upload::ProxyConfig::default(), "rejected");
+        rt.state.proxy_url.text = " socks5h://127.0.0.1:1080 ".into();
+        click(&mut rt, "proxy-save");
+        assert_eq!(rt.state.preferences.proxy.mode, upload::ProxyMode::Manual);
+        assert_eq!(rt.state.preferences.proxy.url, "socks5h://127.0.0.1:1080");
+        click(&mut rt, "proxy-mode-1");
+        assert_eq!(rt.state.preferences.proxy.mode, upload::ProxyMode::None);
     }
 
     #[test]

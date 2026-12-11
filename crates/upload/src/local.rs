@@ -62,7 +62,7 @@ impl LocalUploader {
 }
 
 /// Keep only the last path component and neutralise anything that could escape the folder.
-fn safe_name(name: &str) -> String {
+pub(crate) fn safe_name(name: &str) -> String {
     let last = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let cleaned: String = last
         .chars()

@@ -26,12 +26,20 @@ mod rune_gpu;
 static PENDING_UPDATE: std::sync::Mutex<Option<(updates::PreparedUpdate, std::path::PathBuf)>> =
     std::sync::Mutex::new(None);
 mod rune_palette;
+mod rune_screen_tools;
+#[cfg(windows)]
+mod rune_scrolling;
+mod rune_sharex;
 mod rune_shot;
 mod rune_theme;
 mod rune_thumbs;
 mod rune_tools;
 mod rune_ui;
 mod rune_uploads;
+#[cfg(windows)]
+mod screencast_hud;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod screencast_layout;
 mod setup_diagnostics;
 #[cfg(windows)]
 mod single_instance;
@@ -145,21 +153,42 @@ fn main() {
     }
     // Installation may change the workspace; load preferences only after that decision.
     let endpoint = if headless { String::new() } else { preferences::Preferences::load().otel_url };
-    let (telemetry_guard, telemetry_failed) = match telemetry::init(&endpoint) {
-        Ok(guard) => (guard, false),
-        Err(_) => (telemetry::init("").expect("Install local tracing"), true),
-    };
+    // The workspace is the current directory by now. Headless verification runs from
+    // arbitrary folders, and --diagnose promises not to create folders: both keep stderr only.
+    let file_logs = !headless && !args.iter().any(|a| a == "--diagnose");
+    let log_dir = file_logs.then(|| std::path::absolute("logs").ok()).flatten();
+    let (telemetry_guard, telemetry_failed) =
+        match telemetry::init_with_log_dir(&endpoint, log_dir.as_deref()) {
+            Ok(guard) => (guard, false),
+            Err(_) => (
+                telemetry::init_with_log_dir("", log_dir.as_deref()).expect("Install local tracing"),
+                true,
+            ),
+        };
+    telemetry::install_panic_hook(telemetry_guard.log_file().map(Into::into), |_| {});
     let session = tracing::info_span!("app.session");
     let entered = session.enter();
-    tracing::info!(elapsed_ms = startup_started.elapsed().as_millis() as u64, "startup initialized");
+    tracing::info!(
+        elapsed_ms = startup_started.elapsed().as_millis() as u64,
+        log_file = ?telemetry_guard.log_file(),
+        "startup initialized"
+    );
     if telemetry_failed {
         tracing::warn!("Tracing unavailable; check the OTEL collector URL in Settings");
+    }
+    if let Some(error) = telemetry_guard.log_file_error() {
+        tracing::warn!("{error}");
     }
     #[cfg(windows)]
     if let Some(notice) = &startup_notice {
         tracing::info!("{notice}");
     }
     if args.iter().any(|a| a == "--diagnose") {
+        if args.iter().any(|a| a == "--export-profile") {
+            // Every OS: the session profile needs no Windows-only checks.
+            print_profile();
+            return;
+        }
         #[cfg(windows)]
         {
             let report = setup_diagnostics::collect(
@@ -235,12 +264,15 @@ fn main() {
     let handle = app.handle();
     #[cfg(windows)]
     let shot = (!headless).then(|| rune_shot::install(&mut app));
+    #[cfg(windows)]
+    let recording_hud = (!headless).then(|| screencast_hud::install(&mut app));
     app.init(move || {
         let mut s = rune_ui::State::new();
         s.handle = Some(handle);
         #[cfg(windows)]
         {
             s.shot = shot;
+            s.capture.set_hud(recording_hud);
             if let Some(notice) = startup_notice {
                 s.notify(rune_ui::NoticeKind::Error, notice);
             }
@@ -374,6 +406,15 @@ fn startup_recovery(error: String, allow_workspace: bool) -> Option<Option<std::
 #[allow(clippy::print_stdout, reason = "--diagnose writes a requested report, not a log")]
 fn print_report(report: impl std::fmt::Display) {
     println!("{report}");
+}
+
+/// `--diagnose --export-profile`: the detected desktop-session profile and backend plan as
+/// redacted JSON (see docs/SETUP_DIAGNOSTICS.md). Probes Wayland globals; captures nothing.
+#[allow(clippy::print_stdout, reason = "--diagnose writes a requested report, not a log")]
+fn print_profile() {
+    let mut profile = platform::session::SessionProfile::detect();
+    platform::probe_capabilities(&mut profile);
+    println!("{}", platform::session::ProfileExport::new(&profile).to_json());
 }
 
 struct DesktopCompositor {

@@ -445,6 +445,25 @@ fn destination() -> Destination {
 /// A worker with a saved share key and the fake uploader, keeping state in `state_dir` (or a
 /// fresh folder of its own).
 fn rig_at(grace: Duration, state_dir: Option<&Path>, store: Option<Arc<InMemorySecretStore>>) -> Rig {
+    rig_with(
+        grace,
+        state_dir,
+        store,
+        Arc::new(|_| {
+            upload::build_http_client()
+                .map(UploadContext::new)
+                .map_err(|e| e.to_string())
+        }),
+    )
+}
+
+/// [`rig_at`] with its own HTTP context factory.
+fn rig_with(
+    grace: Duration,
+    state_dir: Option<&Path>,
+    store: Option<Arc<InMemorySecretStore>>,
+    make_context: ContextFactory,
+) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let state_dir = state_dir.map_or_else(|| dir.path().join("projects"), Path::to_path_buf);
     let store = store.unwrap_or_else(|| {
@@ -461,16 +480,12 @@ fn rig_at(grace: Duration, state_dir: Option<&Path>, store: Option<Arc<InMemoryS
             location: "test store".into(),
         }),
         make_uploader: Arc::new(move |_| Ok(uploader.clone() as Arc<dyn Uploader>)),
-        make_context: Arc::new(|| {
-            upload::build_http_client()
-                .map(UploadContext::new)
-                .map_err(|e| e.to_string())
-        }),
+        make_context,
         wake: Arc::new(|| {}),
         grace,
     })
     .unwrap();
-    assert!(handle.send(Command::Configure(Some(destination()))));
+    assert!(handle.send(Command::Configure { destination: Some(destination()), proxy: Default::default() }));
     Rig {
         handle,
         fake,
@@ -894,7 +909,7 @@ async fn check_reports_the_album_and_remove_forgets_secrets_and_history() {
     rig.uploaded(&shot).await;
     assert!(rig.state_dir().read_dir().unwrap().next().is_some());
 
-    rig.handle.send(Command::Configure(None));
+    rig.handle.send(Command::Configure { destination: None, proxy: Default::default() });
     rig.handle.send(Command::Remove(DEFAULT_ID.into()));
     rig.wait("disconnected", |e| matches!(e, Event::Credentials { saved_in: None }))
         .await;
@@ -926,7 +941,7 @@ async fn unsupported_formats_and_missing_destinations_fail_without_uploading() {
     };
     assert!(message.contains("the server said no"), "{message}");
 
-    rig.handle.send(Command::Configure(None));
+    rig.handle.send(Command::Configure { destination: None, proxy: Default::default() });
     rig.wait("disconnected", |e| matches!(e, Event::Credentials { saved_in: None }))
         .await;
     let clip = rig.file("clip.mp4", 10);
@@ -973,7 +988,7 @@ async fn the_production_uploader_sends_the_key_from_the_keyring_as_a_header() {
             location: "test store".into(),
         }),
         make_uploader: Arc::new(build_uploader),
-        make_context: Arc::new(|| {
+        make_context: Arc::new(|_| {
             upload::http::client_builder()
                 .map_err(|e| e.to_string())?
                 .no_proxy()
@@ -987,7 +1002,7 @@ async fn the_production_uploader_sends_the_key_from_the_keyring_as_a_header() {
     .unwrap();
     let destination =
         immich_destination(DEFAULT_ID, &server.uri(), &Credential::Key(KEY.into()));
-    handle.send(Command::Configure(Some(destination)));
+    handle.send(Command::Configure { destination: Some(destination), proxy: Default::default() });
     let shot = dir.path().join("shot.png");
     std::fs::write(&shot, b"\x89PNG fake").unwrap();
     handle.send(Command::Upload(shot.clone()));
@@ -1012,5 +1027,169 @@ async fn the_production_uploader_sends_the_key_from_the_keyring_as_a_header() {
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 2, "the link, then the upload");
     assert!(requests.iter().all(|r| !r.url.as_str().contains(KEY)), "never in the URL");
+    handle.shutdown();
+}
+
+// ---- proxy ------------------------------------------------------------------------------
+
+fn manual_proxy(url: &str) -> upload::ProxyConfig {
+    upload::ProxyConfig {
+        mode: upload::ProxyMode::Manual,
+        url: url.to_owned(),
+        ..upload::ProxyConfig::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proxy_change_applies_to_the_next_upload_and_spares_the_running_one() {
+    let built = Arc::new(Mutex::new(Vec::<upload::ProxyMode>::new()));
+    let seen = built.clone();
+    let mut rig = rig_with(
+        SHUTDOWN_GRACE,
+        None,
+        None,
+        Arc::new(move |proxy| {
+            seen.lock().unwrap().push(proxy.mode());
+            upload::build_http_client_with(proxy)
+                .map(UploadContext::new)
+                .map_err(|e| e.to_string())
+        }),
+    );
+    rig.loaded().await;
+    let first = rig.file("first.png", 10);
+    rig.handle.send(Command::Upload(first.clone()));
+    rig.uploaded(&first).await;
+    // The same proxy again is not a change: the client is reused.
+    rig.handle.send(Command::Configure {
+        destination: Some(destination()),
+        proxy: Default::default(),
+    });
+    rig.fake.set("slow.mp4", Behaviour::Stall);
+    let slow = rig.file("slow.mp4", 10);
+    rig.handle.send(Command::Upload(slow.clone()));
+    let fake = rig.fake.clone();
+    until("the slow upload to start", || fake.calls().len() == 2).await;
+    assert_eq!(*built.lock().unwrap(), [upload::ProxyMode::System]);
+
+    // A new proxy neither cancels the running upload nor touches the destination.
+    rig.handle.send(Command::Configure {
+        destination: Some(destination()),
+        proxy: manual_proxy("http://127.0.0.1:9"),
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    rig.seen.extend(rig.handle.poll());
+    assert!(
+        !rig.seen.iter().any(|e| matches!(e, Event::Cancelled { .. } | Event::Loaded { .. })),
+        "the running upload keeps going"
+    );
+    assert_eq!(rig.fake.running.load(Ordering::SeqCst), 1);
+    rig.handle.send(Command::Cancel(slow.clone()));
+    rig.wait("cancelled", |e| matches!(e, Event::Cancelled { .. })).await;
+
+    // The next upload builds a client for the new proxy.
+    let next = rig.file("next.png", 10);
+    rig.handle.send(Command::Upload(next.clone()));
+    rig.uploaded(&next).await;
+    assert_eq!(
+        *built.lock().unwrap(),
+        [upload::ProxyMode::System, upload::ProxyMode::Manual]
+    );
+}
+
+/// Upload a new file `name` in `dir` and wait for the asset id or the failure message.
+async fn outcome(handle: &Handle, dir: &Path, name: &str) -> Result<String, String> {
+    let shot = dir.join(name);
+    std::fs::write(&shot, b"\x89PNG fake").unwrap();
+    handle.send(Command::Upload(shot));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let found = handle.poll().into_iter().find_map(|e| match e {
+            Event::Uploaded { asset_id, .. } => Some(Ok(asset_id)),
+            Event::Failed { message, .. } => Some(Err(message)),
+            _ => None,
+        });
+        if let Some(found) = found {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "timed out");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn immich_uploads_go_through_the_configured_proxy_with_its_keyring_password() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    // The mock plays the proxy; the Immich server's own name does not resolve.
+    let proxy = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/shared-links/me"))
+        .and(header("x-immich-share-key", KEY))
+        // base64("me:pw")
+        .and(header("proxy-authorization", "Basic bWU6cHc="))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"type": "ALBUM", "allowUpload": true})),
+        )
+        .mount(&proxy)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/assets"))
+        .and(header("proxy-authorization", "Basic bWU6cHc="))
+        .respond_with(
+            ResponseTemplate::new(201)
+                .set_body_json(serde_json::json!({"id": "asset-9", "status": "created"})),
+        )
+        .mount(&proxy)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(InMemorySecretStore::new());
+    store.set("kielbox-uploader-immich-share-key", KEY).unwrap();
+    store.set("corp-proxy", "pw").unwrap();
+    let secrets = store.clone();
+    // The production client factory, so the proxy goes the way the app sends it; the state
+    // lives in a temporary folder.
+    let mut handle = Handle::spawn(WorkerConfig {
+        state_dir: dir.path().join("projects"),
+        secrets: Box::new(move || Secrets {
+            store: secrets,
+            location: "test store".into(),
+        }),
+        ..WorkerConfig::production(Arc::new(|| {}))
+    })
+    .unwrap();
+    let destination = immich_destination(
+        DEFAULT_ID,
+        "http://immich.invalid:2283",
+        &Credential::Key(KEY.into()),
+    );
+    let through = upload::ProxyConfig {
+        username: "me".into(),
+        password: "keyring:corp-proxy".into(),
+        ..manual_proxy(&proxy.uri())
+    };
+    let configure = |proxy: &upload::ProxyConfig| Command::Configure {
+        destination: Some(destination.clone()),
+        proxy: proxy.clone(),
+    };
+    handle.send(configure(&through));
+    assert_eq!(outcome(&handle, dir.path(), "a.png").await.unwrap(), "asset-9");
+    let posts = |reqs: Vec<wiremock::Request>| {
+        reqs.iter().filter(|r| r.method.as_str() == "POST").count()
+    };
+    assert_eq!(posts(proxy.received_requests().await.unwrap()), 1);
+
+    // Direct: the same destination, a new client; the name does not resolve.
+    let direct = upload::ProxyConfig { mode: upload::ProxyMode::None, ..Default::default() };
+    handle.send(configure(&direct));
+    assert!(outcome(&handle, dir.path(), "b.png").await.is_err(), "no proxy, no host");
+    assert_eq!(posts(proxy.received_requests().await.unwrap()), 1);
+
+    // A missing proxy password fails clearly instead of going out unauthenticated.
+    store.delete("corp-proxy").unwrap();
+    handle.send(configure(&through));
+    let message = outcome(&handle, dir.path(), "c.png").await.unwrap_err();
+    assert!(message.contains("not in the credential store"), "{message}");
+    assert_eq!(posts(proxy.received_requests().await.unwrap()), 1);
     handle.shutdown();
 }

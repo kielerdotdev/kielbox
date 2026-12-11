@@ -1,0 +1,49 @@
+{
+  "schema": 1,
+  "comment": "Fedora Workstation 42, GNOME 48 on Wayland (hand-written from a typical session; globals are representative)",
+  "profile": {
+    "os": "linux",
+    "session_type": "wayland",
+    "desktop": "gnome",
+    "sandbox": "none",
+    "env": {
+      "XDG_CURRENT_DESKTOP": "GNOME",
+      "XDG_SESSION_TYPE": "wayland",
+      "WAYLAND_DISPLAY": "<redacted>",
+      "DISPLAY": "<redacted>"
+    },
+    "capabilities": {
+      "wayland_globals": [
+        "wl_compositor",
+        "wl_subcompositor",
+        "wl_shm",
+        "wl_output",
+        "wl_seat",
+        "wl_data_device_manager",
+        "xdg_wm_base",
+        "zxdg_output_manager_v1",
+        "wp_viewporter",
+        "wp_fractional_scale_manager_v1",
+        "zwp_linux_dmabuf_v1",
+        "xdg_activation_v1"
+      ]
+    }
+  },
+  "plan": {
+    "capture": {
+      "backends": [
+        "wayland",
+        "portal"
+      ],
+      "notes": [
+        "the compositor advertises no screencopy protocol; the wayland backend will fail and the portal is used"
+      ]
+    },
+    "hotkeys": {
+      "backends": [
+        "portal",
+        "gnome-gsettings"
+      ]
+    }
+  }
+}

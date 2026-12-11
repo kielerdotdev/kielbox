@@ -2,12 +2,21 @@
 //! the tools sit right under the selection. Annotate, then copy, save or open in the editor
 //! without leaving the overlay. The annotation actor works on the whole frozen desktop, so
 //! the selection can still move or resize after drawing; accepting crops to it.
+//!
+//! Hovering highlights the window, client area or child control under the pointer (the
+//! platform's snap targets) and a click selects it. Before a selection exists the arrow keys
+//! move a keyboard cursor (Shift: 10 px) and Space/Enter start and end a pixel-exact rectangle.
+//! Shift at the press (or the toolbar's add-regions toggle) keeps the current selection and
+//! adds another region; Delete/Backspace removes the last one. A multi-region capture is the
+//! bounding box with everything outside the regions transparent ([`regions::REGION_FILL`]).
+//! Geometry is shared with the multi-display overlay through `screenshot_overlay::model::regions`.
 #![cfg_attr(not(windows), allow(dead_code))]
 use crate::{
     rune_annotation::{Annotation, tool_icon, tool_name},
     rune_theme::{self as theme, c, icons},
     rune_ui::State as AppState,
 };
+use screenshot_overlay::model::regions::{self, CursorToggle, KeyboardCursor};
 use rune::{
     Align, AppHandle, Cursor, Cx, DisplayTarget, El, Key, KeyEvent, KeyPolicy, OverlayHandle,
     OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec, ScreenEdge, Tx, col, el, row,
@@ -27,11 +36,14 @@ pub fn shutdown_blocked() -> bool {
 use toolkit::{
     annotation as a,
     image_editor::Command,
-    types::{Frame, Monitor, Rect},
+    types::{Frame, Monitor, PixelFormat, Point, Rect, WindowInfo},
 };
 
-/// Tools offered under the selection, in toolbar order.
-const TOOLS: [a::Tool; 9] = [
+/// Tools offered under the selection, in toolbar order. `Select` edits drawn annotations
+/// (an arrow's or line's middle handle curves it). Canvas growth stays off here: the crop is
+/// in canvas coordinates.
+const TOOLS: [a::Tool; 11] = [
+    a::Tool::Select,
     a::Tool::Rectangle,
     a::Tool::Ellipse,
     a::Tool::Arrow,
@@ -40,12 +52,16 @@ const TOOLS: [a::Tool; 9] = [
     a::Tool::Step,
     a::Tool::Highlight,
     a::Tool::Blur,
+    a::Tool::SmartEraser,
     a::Tool::Magnify,
 ];
 const BAR_H: f32 = 44.0;
 const GAP: f32 = 10.0;
 /// Grab distance for selection edges and corners, in points.
 const GRAB: f32 = 8.0;
+/// A new-selection press that moves less than this (desktop pixels) each way is a click: it
+/// selects the snap target under the pointer.
+const CLICK: f32 = 4.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Finish {
@@ -57,8 +73,14 @@ enum Finish {
 
 #[derive(Clone, Copy)]
 enum Gesture {
-    /// Dragging out a new selection from this corner (desktop-local pixels).
-    New(f32, f32),
+    /// Dragging out a new selection from this corner (desktop-local pixels). `target` is the
+    /// snap target a click selects; `added` says the previous selection became a region.
+    New {
+        x: f32,
+        y: f32,
+        target: Option<Rect>,
+        added: bool,
+    },
     /// Moving the selection; the grab point and the selection when it started.
     Move(f32, f32, [f32; 4]),
     /// Resizing: which edges move (left, top, right, bottom) and the starting selection.
@@ -77,6 +99,18 @@ struct Session {
     view: (f32, f32),
     /// Selection in desktop-local pixels: x, y, width, height.
     selection: Option<[f32; 4]>,
+    /// Multi-region capture: regions kept before the current selection, oldest first.
+    regions: Vec<[f32; 4]>,
+    /// Every new selection adds a region (toolbar toggle); Shift at the press does it once.
+    multi: bool,
+    /// Windows, client areas and child controls (desktop-local), innermost first.
+    targets: Vec<Rect>,
+    /// The snap target under the pointer, highlighted until a click selects it.
+    hover: Option<Rect>,
+    /// The arrow-key cursor used before a selection exists.
+    cursor: KeyboardCursor,
+    /// Regions of the accepted capture relative to its bounding box (multi-region only).
+    accepted_parts: Option<Vec<Rect>>,
     desktop: Option<Rect>,
     displays: Vec<Rect>,
     accepted_region: Option<Rect>,
@@ -183,6 +217,7 @@ pub fn begin(
     frame: Frame,
     folder: PathBuf,
     monitors: Vec<Monitor>,
+    windows: Vec<WindowInfo>,
     consent: Option<crate::rune_uploads::CaptureConsent>,
 ) {
     begin_with_destination(
@@ -190,6 +225,7 @@ pub fn begin(
         frame,
         folder,
         monitors,
+        windows,
         CaptureDestination::Library,
         consent,
     );
@@ -200,6 +236,7 @@ pub fn begin_for_utility(
     frame: Frame,
     folder: PathBuf,
     monitors: Vec<Monitor>,
+    windows: Vec<WindowInfo>,
     complete: impl FnOnce(&mut AppState, PathBuf) -> Result<(), String> + Send + 'static,
 ) {
     begin_with_destination(
@@ -207,6 +244,7 @@ pub fn begin_for_utility(
         frame,
         folder,
         monitors,
+        windows,
         CaptureDestination::Utility(Box::new(complete)),
         None,
     );
@@ -217,6 +255,7 @@ fn begin_with_destination(
     frame: Frame,
     folder: PathBuf,
     mut monitors: Vec<Monitor>,
+    windows: Vec<WindowInfo>,
     destination: CaptureDestination,
     consent: Option<crate::rune_uploads::CaptureConsent>,
 ) {
@@ -236,6 +275,7 @@ fn begin_with_destination(
             session.destination = destination;
             session.consent = consent;
             session.displays = monitors.into_iter().map(|monitor| monitor.rect).collect();
+            session.targets = regions::local_snap_targets(&windows, desktop);
             #[cfg(windows)]
             {
                 s.escape_down = escape_pressed();
@@ -294,6 +334,12 @@ fn start(
                 size,
                 view: (0.0, 0.0),
                 selection: recalled_selection(s.last_region.as_ref(), desktop, size),
+                regions: Vec::new(),
+                multi: false,
+                targets: Vec::new(),
+                hover: None,
+                cursor: KeyboardCursor::default(),
+                accepted_parts: None,
                 desktop,
                 displays: Vec::new(),
                 accepted_region: None,
@@ -360,6 +406,52 @@ fn clamp_selection(r: [f32; 4], size: (f32, f32)) -> [f32; 4] {
         w,
         h,
     ]
+}
+
+/// A selection in whole desktop pixels (at least one pixel each way).
+fn px_rect([x, y, w, h]: [f32; 4]) -> Rect {
+    Rect::new(
+        x.round() as i32,
+        y.round() as i32,
+        w.round().max(1.0) as u32,
+        h.round().max(1.0) as u32,
+    )
+}
+
+fn rect_px(r: Rect) -> [f32; 4] {
+    [r.x as f32, r.y as f32, r.width as f32, r.height as f32]
+}
+
+fn px_point(x: f32, y: f32) -> Point {
+    Point::new(x.floor() as i32, y.floor() as i32)
+}
+
+/// A multi-region capture keeps only its regions (`parts`, relative to the bounding box);
+/// the rest of the box becomes [`regions::REGION_FILL`]. Single regions pass through.
+fn mask_regions(frame: Frame, parts: Option<&[Rect]>) -> Result<Frame, String> {
+    let Some(parts) = parts else {
+        return Ok(frame);
+    };
+    let Some(bbox) = regions::bounding(parts) else {
+        return Ok(frame);
+    };
+    let mut frame = match frame.format() {
+        PixelFormat::Rgba8 | PixelFormat::Bgra8 => frame,
+        PixelFormat::Rgba16F => frame.into_rgba8().map_err(|e| format!("Could not combine regions: {e}"))?,
+    };
+    let fill = match frame.format() {
+        PixelFormat::Bgra8 => {
+            let [r, g, b, a] = regions::REGION_FILL;
+            [b, g, r, a]
+        }
+        _ => regions::REGION_FILL,
+    };
+    let (w, h, stride) = (frame.width(), frame.height(), frame.stride());
+    let mask = regions::coverage_mask(parts, bbox, (w, h));
+    if !regions::apply_coverage_rgba8(frame.data_mut(), w, h, stride, &mask, fill) {
+        return Err("Could not combine the selected regions; try selecting them again.".into());
+    }
+    Ok(frame)
 }
 
 fn recalled_selection(
@@ -443,15 +535,111 @@ impl Session {
     fn clamp(&self, r: [f32; 4]) -> [f32; 4] {
         clamp_selection(r, self.size)
     }
+    /// The current selection in whole pixels, if it is large enough to capture.
+    fn current(&self) -> Option<Rect> {
+        self.selection.map(px_rect).filter(|r| r.width >= 2 && r.height >= 2)
+    }
+    /// Every region of the capture (kept regions, then the current selection).
+    fn parts(&self) -> Vec<Rect> {
+        self.regions.iter().copied().chain(self.selection).map(px_rect).collect()
+    }
+    /// What accepting captures: the selection, or the bounding box of all regions.
     fn region(&self) -> Option<Rect> {
-        let [x, y, w, h] = self.selection?;
-        let r = Rect::new(
-            x.round() as i32,
-            y.round() as i32,
-            w.round().max(1.0) as u32,
-            h.round().max(1.0) as u32,
-        );
-        (r.width >= 2 && r.height >= 2).then_some(r)
+        if self.regions.is_empty() {
+            return self.current();
+        }
+        regions::bounding(&self.parts()).filter(|r| r.width >= 2 && r.height >= 2)
+    }
+    fn bounds(&self) -> Rect {
+        Rect::new(0, 0, self.size.0 as u32, self.size.1 as u32)
+    }
+    /// The snap target a press or Enter at this pixel would select: none over the selection.
+    fn snap_at(&self, x: f32, y: f32) -> Option<Rect> {
+        if self.contains(x, y) || self.edges(x, y).is_some() {
+            return None;
+        }
+        regions::snap_target_at(&self.targets, px_point(x, y))
+    }
+    /// Keeps the current selection as a region (if it is big enough to capture).
+    fn commit(&mut self) {
+        if let Some(sel) = self.selection.take()
+            && self.current_of(sel)
+        {
+            self.regions.push(sel);
+        }
+    }
+    fn current_of(&self, r: [f32; 4]) -> bool {
+        let r = px_rect(r);
+        r.width >= 2 && r.height >= 2
+    }
+    /// Delete/Backspace: drop the current selection; the previous region becomes current.
+    fn remove_last(&mut self) {
+        self.selection = self.regions.pop();
+    }
+    /// The kept region under a pixel, newest first.
+    fn region_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.regions
+            .iter()
+            .rposition(|&[rx, ry, w, h]| x >= rx && y >= ry && x <= rx + w && y <= ry + h)
+    }
+    /// A press outside the selection starts a new one. With `add` the old selection is kept
+    /// as a region; otherwise every region is dropped.
+    fn begin_new(&mut self, x: f32, y: f32, add: bool) -> Gesture {
+        let target = self.snap_at(x, y);
+        let added = add && self.selection.is_some_and(|r| self.current_of(r));
+        if added {
+            self.commit();
+        } else {
+            self.regions.clear();
+        }
+        self.selection = None;
+        self.hover = None;
+        Gesture::New { x, y, target, added }
+    }
+    /// The release of a new-selection press: a click selects the snap target under it; a
+    /// press that added nothing gives the previous region back.
+    fn end_new(&mut self, target: Option<Rect>, added: bool) {
+        let click = self.selection.is_none_or(|[_, _, w, h]| w < CLICK && h < CLICK);
+        if click && let Some(t) = target {
+            self.selection = Some(rect_px(t));
+        } else if added && self.current().is_none() {
+            self.selection = self.regions.pop();
+        }
+    }
+    /// Space/Enter on the keyboard cursor: start a rectangle (keeping the selection as a
+    /// region when `add`), or end the one being made.
+    fn keyboard_toggle(&mut self, add: bool) {
+        if self.cursor.position().is_none() {
+            self.cursor.nudge(0, 0, self.bounds());
+        }
+        let adding = self.selection.is_some();
+        match self.cursor.toggle() {
+            CursorToggle::Started => {
+                if adding && add {
+                    self.commit();
+                } else {
+                    self.regions.clear();
+                }
+                self.selection = None;
+                self.hover = None;
+            }
+            CursorToggle::Finished(r) => {
+                self.selection = if r.width >= 2 && r.height >= 2 {
+                    Some(rect_px(r))
+                } else {
+                    self.regions.pop()
+                };
+            }
+            CursorToggle::Ignored => {}
+        }
+    }
+    /// Arrow keys before a selection exists (or while the keyboard makes one).
+    fn keyboard_nudge(&mut self, dx: i32, dy: i32) {
+        self.cursor.nudge(dx, dy, self.bounds());
+        self.hover = None;
+        if self.cursor.dragging() {
+            self.selection = self.cursor.rect().filter(|r| !r.is_empty()).map(rect_px);
+        }
     }
     fn choose(&mut self, tool: Option<a::Tool>) {
         self.tool = if self.tool == tool { None } else { tool };
@@ -501,6 +689,14 @@ fn finish(s: &mut Shot, how: Finish) {
         session.error.clear();
         session.finishing = Some(how);
         session.accepted_region = Some(region);
+        session.accepted_parts = (!session.regions.is_empty()).then(|| {
+            session
+                .parts()
+                .into_iter()
+                .filter_map(|part| part.intersect(region))
+                .map(|part| part.translate(-region.x, -region.y))
+                .collect()
+        });
         session.annotation.send(Command::AcceptRegion(region));
     }
 }
@@ -540,8 +736,14 @@ fn poll(s: &mut Shot, _: f64, tx: &mut Tx) -> bool {
                 let destination =
                     std::mem::replace(&mut session.destination, CaptureDestination::Library);
                 let consent = session.consent.take();
+                let recalled = s
+                    .last_region
+                    .map(|(desktop, region)| region.translate(desktop.x, desktop.y));
                 if let Some(app) = &s.app {
                     app.update(move |s, _| {
+                        if recalled.is_some() {
+                            s.last_region = recalled;
+                        }
                         if let Some(path) = path {
                             s.finalized_capture(path.clone(), consent);
                             match destination {
@@ -597,9 +799,12 @@ fn poll(s: &mut Shot, _: f64, tx: &mut Tx) -> bool {
         if let (Some(how), Some(frame)) = (session.finishing, session.annotation.take_accepted()) {
             let folder = session.folder.clone();
             let path = session.output_path.clone();
+            let parts = session.accepted_parts.clone();
             match std::thread::Builder::new()
                 .name("kielbox-screenshot-delivery".into())
-                .spawn_traced(move || deliver(frame, how, folder, path))
+                .spawn_traced(move || {
+                    deliver(mask_regions(frame, parts.as_deref())?, how, folder, path)
+                })
             {
                 Ok(worker) => s.worker = Some(DeliveryWorker(worker)),
                 Err(e) => {
@@ -708,6 +913,43 @@ fn on_key(s: &mut Shot, event: &KeyEvent, tx: &mut Tx) -> bool {
     {
         return session.annotation.key(event);
     }
+    if session.tool.is_none() {
+        let add = session.multi || event.mods.shift;
+        match &event.key {
+            Key::Left | Key::Right | Key::Up | Key::Down
+                if session.selection.is_none() || session.cursor.dragging() =>
+            {
+                let step = KeyboardCursor::step(event.mods.shift);
+                let (dx, dy) = match event.key {
+                    Key::Left => (-step, 0),
+                    Key::Right => (step, 0),
+                    Key::Up => (0, -step),
+                    _ => (0, step),
+                };
+                session.keyboard_nudge(dx, dy);
+                return true;
+            }
+            Key::Text(t)
+                if t == " "
+                    && (session.cursor.dragging() || session.selection.is_none() || add) =>
+            {
+                session.keyboard_toggle(add);
+                return true;
+            }
+            Key::Enter
+                if session.cursor.dragging()
+                    || (session.selection.is_none() && session.cursor.is_keyboard()) =>
+            {
+                session.keyboard_toggle(add);
+                return true;
+            }
+            Key::Delete | Key::Backspace if session.selection.is_some() => {
+                session.remove_last();
+                return true;
+            }
+            _ => {}
+        }
+    }
     if let Key::Text(text) = &event.key {
         if matches!(text.as_str(), "[" | "]") {
             session.tool = Some(a::Tool::Select);
@@ -741,6 +983,8 @@ fn on_key(s: &mut Shot, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Command('s') => finish(s, Finish::Save),
         Key::Command('e') => finish(s, Finish::Edit),
         Key::Command('a') => {
+            session.regions.clear();
+            session.cursor.cancel();
             session.selection = Some([0.0, 0.0, session.size.0, session.size.1]);
         }
         Key::Command('z') => session.annotation.send(if event.mods.shift {
@@ -753,6 +997,8 @@ fn on_key(s: &mut Shot, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Text(t) => {
             let tool = match t.as_str() {
                 "v" => Some(None),
+                "s" => Some(Some(a::Tool::Select)),
+                "x" => Some(Some(a::Tool::SmartEraser)),
                 "r" => Some(Some(a::Tool::Rectangle)),
                 "e" | "c" => Some(Some(a::Tool::Ellipse)),
                 "a" => Some(Some(a::Tool::Arrow)),
@@ -799,6 +1045,9 @@ fn pointer(s: &mut Shot, d: &mut rune::Drag, tx: &mut Tx) {
     };
     match d.phase {
         rune::Phase::Down => {
+            // A press takes over from a keyboard rectangle (which stays as made so far).
+            session.cursor.cancel();
+            session.hover = None;
             session.gesture = if session.tool.is_some() && session.contains(px, py) {
                 let p = a::PointF::new(px, py);
                 session.annotation.send(Command::Down(p, m));
@@ -812,9 +1061,14 @@ fn pointer(s: &mut Shot, d: &mut rune::Drag, tx: &mut Tx) {
                 ))
             } else if session.contains(px, py) {
                 Some(Gesture::Move(px, py, session.selection.unwrap_or_default()))
+            } else if let Some(i) = session.region_at(px, py) {
+                // A kept region becomes the current selection again, to move or resize.
+                let picked = session.regions.remove(i);
+                session.commit();
+                session.selection = Some(picked);
+                Some(Gesture::Move(px, py, picked))
             } else {
-                session.selection = None;
-                Some(Gesture::New(px, py))
+                Some(session.begin_new(px, py, session.multi || mods.shift))
             };
         }
         rune::Phase::Move | rune::Phase::Up => {
@@ -828,7 +1082,7 @@ fn pointer(s: &mut Shot, d: &mut rune::Drag, tx: &mut Tx) {
                         Command::Move(p, m)
                     });
                 }
-                Some(Gesture::New(x0, y0)) => {
+                Some(Gesture::New { x: x0, y: y0, .. }) => {
                     let (x1, y1) = (px.clamp(0.0, session.size.0), py.clamp(0.0, session.size.1));
                     let r = [x0.min(x1), y0.min(y1), (x1 - x0).abs(), (y1 - y0).abs()];
                     session.selection = (r[2] >= 1.0 && r[3] >= 1.0).then_some(r);
@@ -862,12 +1116,35 @@ fn pointer(s: &mut Shot, d: &mut rune::Drag, tx: &mut Tx) {
                 None => {}
             }
             if up {
+                if let Some(Gesture::New { target, added, .. }) = session.gesture.take() {
+                    session.end_new(target, added);
+                }
                 session.gesture = None;
-                if session.region().is_none() && session.tool.is_none() {
+                if session.current().is_none() && session.tool.is_none() {
                     session.selection = None;
                 }
             }
         }
+    }
+}
+
+/// The pointer moving with no button held: highlight the snap target under it, and let the
+/// arrow keys continue from here.
+fn hover(s: &mut Shot, p: rune::PointerEvent, tx: &mut Tx) {
+    let Some(session) = &mut s.session else {
+        return;
+    };
+    if p.pressing || session.gesture.is_some() || session.finishing.is_some() {
+        return;
+    }
+    let k = session.k();
+    let (px, py) = (p.x / k, p.y / k);
+    let was_keyboard = session.cursor.is_keyboard();
+    session.cursor.follow_pointer(px_point(px, py));
+    let hover = if session.tool.is_none() { session.snap_at(px, py) } else { None };
+    if hover != session.hover || was_keyboard != session.cursor.is_keyboard() {
+        session.hover = hover;
+        tx.instant();
     }
 }
 
@@ -934,6 +1211,16 @@ fn text_button(
         b.hover(theme::white(0.08))
     };
     b
+}
+
+fn shot_tool_name(tool: a::Tool) -> String {
+    match tool {
+        a::Tool::Select => {
+            "Select annotations (S). Drag an arrow's or line's middle handle to curve it".into()
+        }
+        a::Tool::SmartEraser => format!("{} (X)", tool_name(tool)),
+        _ => tool_name(tool),
+    }
 }
 
 fn divider() -> El {
@@ -1004,7 +1291,7 @@ fn toolbar(session: &Session) -> El {
     bar = bar.child(icon_button(
         "shot-move".into(),
         "Move and resize the selection (V)".into(),
-        &icons::SELECT,
+        &icons::REGION,
         session.tool.is_none(),
         |s| {
             if busy(s) {
@@ -1016,10 +1303,24 @@ fn toolbar(session: &Session) -> El {
             }
         },
     ));
+    bar = bar.child(icon_button(
+        "shot-add-regions".into(),
+        "Add regions: keep each selection and add another (or hold Shift while dragging). Delete removes the last".into(),
+        &icons::COMBINE,
+        session.multi,
+        |s| {
+            if busy(s) {
+                return;
+            }
+            if let Some(session) = &mut s.session {
+                session.multi = !session.multi;
+            }
+        },
+    ));
     for tool in TOOLS {
         bar = bar.child(icon_button(
             format!("shot-{tool:?}"),
-            tool_name(tool),
+            shot_tool_name(tool),
             tool_icon(tool),
             session.tool == Some(tool),
             move |s| {
@@ -1111,16 +1412,17 @@ pub fn view(s: &Shot, _: &mut Cx<Shot>) -> El {
     let Some(session) = &s.session else {
         return root;
     };
-    let (vw, vh) = session.view;
     let k = session.k();
     let mut root = root
         .cursor(match session.tool {
             Some(a::Tool::Text) => Cursor::Text,
+            Some(a::Tool::Select) => Cursor::Default,
             Some(_) => Cursor::Crosshair,
             None if session.selection.is_none() => Cursor::Crosshair,
             None => Cursor::Default,
         })
-        .on_drag(pointer);
+        .on_drag(pointer)
+        .on_pointer_move_local(hover);
     let background = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
     root = root.child(if session.annotation.has_objects {
         background.native_surface(&session.annotation.surface, rune::SurfaceFit::Fit)
@@ -1131,17 +1433,48 @@ pub fn view(s: &Shot, _: &mut Cx<Shot>) -> El {
     });
     let dim = theme::black(0.35);
     let [screen_x, screen_y, screen_w, screen_h] = session.controls_area();
+    let points = |r: Rect| (r.x as f32 * k, r.y as f32 * k, r.width as f32 * k, r.height as f32 * k);
+    // Dim everything outside the regions (and the highlighted snap target).
+    let hover = session.hover.filter(|_| session.tool.is_none() && session.gesture.is_none());
+    let mut bright = session.parts();
+    bright.extend(hover);
+    for d in regions::outside(session.bounds(), &bright) {
+        let (x, y, w, h) = points(d);
+        root = root.child(el().absolute(x, y).size(w, h).fill(dim).a11y_hidden());
+    }
+    if let Some(h) = hover {
+        let (x, y, w, h) = points(h);
+        root = root.child(
+            el().absolute(x, y)
+                .size(w, h)
+                .border(2.0, c(theme::ACCENT))
+                .a11y_hidden(),
+        );
+    }
+    for &kept in &session.regions {
+        let (x, y, w, h) = points(px_rect(kept));
+        root = root.child(
+            el().absolute(x - 1.0, y - 1.0)
+                .size(w + 2.0, h + 2.0)
+                .border(1.0, c(theme::ACCENT))
+                .a11y_hidden(),
+        );
+    }
+    if session.tool.is_none()
+        && let Some(p) = session.cursor.position().filter(|_| session.cursor.is_keyboard())
+    {
+        let (cx, cy) = (p.x as f32 * k, p.y as f32 * k);
+        root = root
+            .child(el().absolute(screen_x, cy).size(screen_w, 1.0).fill(c(theme::ACCENT)).a11y_hidden())
+            .child(el().absolute(cx, screen_y).size(1.0, screen_h).fill(c(theme::ACCENT)).a11y_hidden());
+    }
     let Some([sx, sy, sw, sh]) = session.selection.map(|r| r.map(|v| v * k)) else {
         return root
-            .child(
-                el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                    .fill(dim),
-            )
             .child(
                 row().absolute(screen_x, screen_y + 28.0).w(screen_w).justify_center().items_start().child(
                     theme::floating(row().px(14.0).py(8.0).gap(10.0).center_y())
                         .child(theme::glyph(&icons::REGION, 16.0, c(theme::ACCENT)))
-                        .child(theme::small("Drag or use arrows to select. Shift: 10 px. Alt+arrows: resize.").color(c(theme::T1)))
+                        .child(theme::small("Drag, or click a highlighted window. Arrows move the cursor (Shift: 10 px); Space starts and ends a selection.").color(c(theme::T1)))
                         .child(theme::kbd("Ctrl A"))
                         .child(theme::small("whole desktop"))
                         .child(theme::kbd("Esc"))
@@ -1155,20 +1488,7 @@ pub fn view(s: &Shot, _: &mut Cx<Shot>) -> El {
                 ),
             );
     };
-    // Dim everything outside the selection.
     root = root
-        .child(el().absolute(0.0, 0.0).size(vw, sy.max(0.0)).fill(dim))
-        .child(
-            el().absolute(0.0, sy + sh)
-                .size(vw, (vh - sy - sh).max(0.0))
-                .fill(dim),
-        )
-        .child(el().absolute(0.0, sy).size(sx.max(0.0), sh).fill(dim))
-        .child(
-            el().absolute(sx + sw, sy)
-                .size((vw - sx - sw).max(0.0), sh)
-                .fill(dim),
-        )
         .child(
             el().absolute(sx - 1.0, sy - 1.0)
                 .size(sw + 2.0, sh + 2.0)
@@ -1201,8 +1521,14 @@ pub fn view(s: &Shot, _: &mut Cx<Shot>) -> El {
     let label_y = if sy >= screen_y + 30.0 { sy - 28.0 } else { sy + 6.0 };
     let label_y = label_y.clamp(screen_y, (screen_y + screen_h - 24.0).max(screen_y));
     let label_x = sx.clamp(screen_x + 4.0, (screen_x + screen_w - 300.0).max(screen_x + 4.0));
+    let count = session.regions.len() + 1;
+    let regions_note = if count > 1 {
+        format!(" · {count} regions · Del removes the last")
+    } else {
+        " · Shift+drag adds a region".to_string()
+    };
     root = root.child(
-        text(format!("{} × {} · Arrows move region · Alt resizes · Tool + Enter draws · [ / ] select annotations", pw.round(), ph.round()))
+        text(format!("{} × {}{regions_note} · Arrows move region · Alt resizes · Tool + Enter draws · [ / ] select annotations", pw.round(), ph.round()))
             .font(theme::NUM)
             .color(c(theme::T1))
             .px(7.0)
@@ -1541,6 +1867,166 @@ mod tests {
             recalled_selection(shot.last_region.as_ref(), None, (1280.0, 720.0)),
             None
         );
+    }
+
+    fn session_shot() -> Shot {
+        let mut shot = Shot::default();
+        shot.wake = Some(std::sync::Arc::new(|| {}));
+        assert!(start(&mut shot, frame(), None, PathBuf::new(), Some(frame().rect())));
+        shot
+    }
+
+    fn press(shot: &mut Shot, key: Key, shift: bool) {
+        let mods = rune::Mods { shift, ..Default::default() };
+        on_key(shot, &KeyEvent { key, mods }, &mut Tx::default());
+    }
+
+    #[test]
+    fn hover_and_click_select_the_innermost_snap_target() {
+        let mut shot = session_shot();
+        let session = shot.session.as_mut().unwrap();
+        session.targets = regions::local_snap_targets(
+            &[
+                WindowInfo {
+                    id: "button".into(),
+                    title: "App".into(),
+                    app_name: None,
+                    rect: Rect::new(4, 4, 6, 4),
+                    minimized: false,
+                    focused: false,
+                },
+                WindowInfo {
+                    id: "app".into(),
+                    title: "App".into(),
+                    app_name: None,
+                    rect: Rect::new(2, 2, 20, 16),
+                    minimized: false,
+                    focused: false,
+                },
+            ],
+            frame().rect(),
+        );
+        assert_eq!(session.snap_at(5.0, 5.0), Some(Rect::new(4, 4, 6, 4)));
+        assert_eq!(session.snap_at(15.0, 15.0), Some(Rect::new(2, 2, 20, 16)));
+        assert_eq!(session.snap_at(30.0, 20.0), None);
+        // A click (press and release in place) selects the control under it.
+        let Gesture::New { target, added, .. } = session.begin_new(5.0, 5.0, false) else {
+            unreachable!()
+        };
+        session.end_new(target, added);
+        assert_eq!(session.selection, Some([4.0, 4.0, 6.0, 4.0]));
+        // Over the selection there is nothing to snap to.
+        assert_eq!(session.snap_at(5.0, 5.0), None);
+        // A real drag ignores the target.
+        let Gesture::New { target, added, .. } = session.begin_new(15.0, 15.0, false) else {
+            unreachable!()
+        };
+        session.selection = Some([15.0, 15.0, 10.0, 6.0]);
+        session.end_new(target, added);
+        assert_eq!(session.selection, Some([15.0, 15.0, 10.0, 6.0]));
+    }
+
+    #[test]
+    fn multi_region_selection_crops_to_the_bounding_box_with_transparent_gaps() {
+        let mut shot = session_shot();
+        let session = shot.session.as_mut().unwrap();
+        session.selection = Some([2.0, 2.0, 4.0, 4.0]);
+        // Shift (add) keeps it and starts another; without add the regions go away.
+        let Gesture::New { target, added, .. } = session.begin_new(20.0, 10.0, true) else {
+            unreachable!()
+        };
+        assert!(added);
+        session.selection = Some([20.0, 10.0, 6.0, 8.0]);
+        session.end_new(target, added);
+        assert_eq!(session.regions, vec![[2.0, 2.0, 4.0, 4.0]]);
+        assert_eq!(session.region(), Some(Rect::new(2, 2, 24, 16)));
+        // An adding click on nothing gives the previous region back.
+        let Gesture::New { target, added, .. } = session.begin_new(28.0, 22.0, true) else {
+            unreachable!()
+        };
+        session.end_new(target, added);
+        assert_eq!(session.selection, Some([20.0, 10.0, 6.0, 8.0]));
+        assert_eq!(session.regions.len(), 1);
+        finish(&mut shot, Finish::Copy);
+        let session = shot.session.as_ref().unwrap();
+        assert_eq!(session.accepted_region, Some(Rect::new(2, 2, 24, 16)));
+        let parts = session.accepted_parts.clone().unwrap();
+        assert_eq!(parts, vec![Rect::new(0, 0, 4, 4), Rect::new(18, 8, 6, 8)]);
+        let masked = mask_regions(
+            Frame::from_image(image::RgbaImage::from_pixel(24, 16, image::Rgba([9, 9, 9, 255]))),
+            Some(&parts),
+        )
+        .unwrap();
+        let px = |x: u32, y: u32| masked.data()[((y * 24 + x) * 4) as usize..][..4].to_vec();
+        assert_eq!(px(1, 1), vec![9, 9, 9, 255]);
+        assert_eq!(px(20, 12), vec![9, 9, 9, 255]);
+        assert_eq!(px(10, 2), regions::REGION_FILL.to_vec(), "the gap is transparent");
+        let single = frame();
+        assert_eq!(mask_regions(single.clone(), None).unwrap().data(), single.data());
+    }
+
+    #[test]
+    fn delete_removes_the_last_region_and_a_plain_press_drops_them_all() {
+        let mut shot = session_shot();
+        {
+            let session = shot.session.as_mut().unwrap();
+            session.regions = vec![[1.0, 1.0, 4.0, 4.0], [10.0, 1.0, 4.0, 4.0]];
+            session.selection = Some([20.0, 1.0, 4.0, 4.0]);
+        }
+        press(&mut shot, Key::Delete, false);
+        let session = shot.session.as_mut().unwrap();
+        assert_eq!(session.selection, Some([10.0, 1.0, 4.0, 4.0]));
+        assert_eq!(session.regions.len(), 1);
+        assert_eq!(session.region_at(2.0, 2.0), Some(0));
+        session.begin_new(28.0, 20.0, false);
+        assert!(session.regions.is_empty() && session.selection.is_none());
+    }
+
+    #[test]
+    fn keyboard_cursor_makes_pixel_exact_selections_and_adds_regions_with_shift() {
+        let mut shot = session_shot();
+        shot.session.as_mut().unwrap().selection = None;
+        // 32x24 desktop: the cursor starts in the middle (16, 12).
+        press(&mut shot, Key::Left, true);
+        press(&mut shot, Key::Up, false);
+        press(&mut shot, Key::Text(" ".into()), false);
+        for _ in 0..3 {
+            press(&mut shot, Key::Right, false);
+        }
+        press(&mut shot, Key::Right, true);
+        press(&mut shot, Key::Down, false);
+        press(&mut shot, Key::Down, false);
+        assert_eq!(shot.session.as_ref().unwrap().selection, Some([6.0, 11.0, 13.0, 2.0]));
+        press(&mut shot, Key::Enter, false);
+        let session = shot.session.as_ref().unwrap();
+        assert!(!session.cursor.dragging());
+        assert_eq!(session.selection, Some([6.0, 11.0, 13.0, 2.0]));
+        assert!(session.finishing.is_none(), "Enter ended the keyboard selection, not the capture");
+        // Shift+Space keeps it and starts the next region at the cursor.
+        press(&mut shot, Key::Text(" ".into()), true);
+        assert_eq!(shot.session.as_ref().unwrap().regions.len(), 1);
+        press(&mut shot, Key::Down, true);
+        press(&mut shot, Key::Right, false);
+        press(&mut shot, Key::Right, false);
+        press(&mut shot, Key::Text(" ".into()), false);
+        let session = shot.session.as_ref().unwrap();
+        assert_eq!(session.selection, Some([19.0, 13.0, 2.0, 10.0]));
+        assert_eq!(session.region(), Some(Rect::new(6, 11, 15, 12)));
+        // With a selection, arrows still move it.
+        press(&mut shot, Key::Left, false);
+        assert_eq!(shot.session.as_ref().unwrap().selection, Some([18.0, 13.0, 2.0, 10.0]));
+    }
+
+    #[test]
+    fn overlay_toolbar_offers_curve_editing_and_the_smart_eraser() {
+        assert!(TOOLS.contains(&a::Tool::Select) && TOOLS.contains(&a::Tool::SmartEraser));
+        assert!(shot_tool_name(a::Tool::Select).contains("curve"));
+        let mut shot = session_shot();
+        shot.session.as_mut().unwrap().selection = Some([2.0, 2.0, 10.0, 10.0]);
+        press(&mut shot, Key::Text("x".into()), false);
+        assert_eq!(shot.session.as_ref().unwrap().tool, Some(a::Tool::SmartEraser));
+        press(&mut shot, Key::Text("s".into()), false);
+        assert_eq!(shot.session.as_ref().unwrap().tool, Some(a::Tool::Select));
     }
 
     #[test]

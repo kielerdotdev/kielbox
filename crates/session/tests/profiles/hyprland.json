@@ -1,0 +1,45 @@
+{
+  "schema": 1,
+  "comment": "Hyprland 0.4x (representative)",
+  "profile": {
+    "os": "linux",
+    "session_type": "wayland",
+    "desktop": "hyprland",
+    "sandbox": "none",
+    "env": {
+      "XDG_CURRENT_DESKTOP": "Hyprland",
+      "XDG_SESSION_TYPE": "wayland",
+      "WAYLAND_DISPLAY": "<redacted>",
+      "DISPLAY": "<redacted>",
+      "HYPRLAND_INSTANCE_SIGNATURE": "<redacted>"
+    },
+    "capabilities": {
+      "wayland_globals": [
+        "wl_compositor",
+        "wl_subcompositor",
+        "wl_shm",
+        "wl_output",
+        "wl_seat",
+        "wl_data_device_manager",
+        "xdg_wm_base",
+        "zxdg_output_manager_v1",
+        "zwlr_screencopy_manager_v1",
+        "hyprland_toplevel_export_manager_v1",
+        "zwlr_layer_shell_v1"
+      ]
+    }
+  },
+  "plan": {
+    "capture": {
+      "backends": [
+        "wayland",
+        "portal"
+      ]
+    },
+    "hotkeys": {
+      "backends": [
+        "hyprland-config"
+      ]
+    }
+  }
+}

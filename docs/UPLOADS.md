@@ -95,6 +95,10 @@ duplicate and Kielbox treats that as success.
 - **API keys** are not supported yet. API-key mode, with private per-capture links,
   deletion and an album picker, is planned.
 - Only Immich can be set up in Rune. The other uploader types below are CLI-only for now.
+- **Proxy.** Uploads and Check connection use Settings → App → Network proxy
+  (System, None or Manual). A change applies to the next upload; one already running
+  finishes through the proxy it started with. The CLI reads `[network.proxy]` from its
+  `settings.toml` instead.
 
 ## From the command line
 

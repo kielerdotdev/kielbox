@@ -32,7 +32,7 @@ use crate::{
     geom::{Color, PointF, RectF},
     object::{
         ArrowHeads, BuiltinSticker, EffectBox, GridPattern, HeadStyle, Object, ObjectKind,
-        StickerSource, TextContent,
+        SmartEraseShape, StickerSource, TextContent,
     },
     shapes,
     style::{BlendMode, Fill, Style},
@@ -428,6 +428,8 @@ impl Renderer {
             for o in doc.objects().iter().filter(|o| o.visible) {
                 let needs: Vec<RectF> = match &o.kind {
                     ObjectKind::Blur(_) | ObjectKind::Pixelate(_) => vec![o.bounds().inflate(1.0)],
+                    // The fill samples the ring of pixels just outside the rectangle.
+                    ObjectKind::SmartErase(_) => vec![o.bounds().inflate(2.0)],
                     ObjectKind::Magnify(m) => {
                         // Its shadow is rasterized into an object-sized layer before
                         // blurring. Clipping that layer to a tile changes the filter.
@@ -598,6 +600,7 @@ impl Renderer {
         match &o.kind {
             ObjectKind::Blur(e) => return Self::effect_blur(ctx, pm, e),
             ObjectKind::Pixelate(e) => return Self::effect_pixelate(ctx, pm, e),
+            ObjectKind::SmartErase(e) => return Self::effect_smart_erase(ctx, pm, e),
             ObjectKind::Magnify(_) => return Self::effect_magnify(ctx, pm, o),
             ObjectKind::Spotlight(_) => {
                 if !*spotlights_done {
@@ -641,7 +644,10 @@ impl Renderer {
             ObjectKind::Line(l) => {
                 let mut pb = PathBuilder::new();
                 pb.move_to(l.a.x, l.a.y);
-                pb.line_to(l.b.x, l.b.y);
+                match l.control {
+                    Some(c) => pb.quad_to(c.x, c.y, l.b.x, l.b.y),
+                    None => pb.line_to(l.b.x, l.b.y),
+                }
                 if let Some(p) = pb.finish() {
                     stroke_only(pm, &p, tf, st, st.stroke);
                 }
@@ -649,7 +655,7 @@ impl Renderer {
                     dot(pm, l.a, st, tf);
                 }
             }
-            ObjectKind::Arrow(a) => draw_arrow(pm, tf, st, a.a, a.b, &a.heads),
+            ObjectKind::Arrow(a) => draw_arrow(pm, tf, st, a.a, a.b, a.control, &a.heads),
             ObjectKind::Freehand(f) => {
                 draw_freehand(pm, tf, st, &f.points, f.smooth, f.arrow.as_ref());
             }
@@ -856,6 +862,17 @@ impl Renderer {
         let mut f = pixmap_region_to_frame(pm, r);
         if image_effects::pixelate(&mut f, None, block).is_ok() {
             frame_to_pixmap_region(pm, r, &f);
+        }
+    }
+
+    fn effect_smart_erase(ctx: &Ctx, pm: &mut Pixmap, e: &SmartEraseShape) {
+        let bounds = pm_bounds(pm);
+        let Some(r) = ctx.dev(e.rect.normalized()).intersect(bounds) else { return };
+        let Some(outer) = r.inflate(1).intersect(bounds) else { return };
+        let mut f = pixmap_region_to_frame(pm, outer);
+        let local = r.translate(-outer.x, -outer.y);
+        if image_effects::smart_fill(&mut f, local, e.mode).is_ok() {
+            frame_to_pixmap_region(pm, outer, &f);
         }
     }
 
@@ -1226,16 +1243,30 @@ fn dot(pm: &mut Pixmap, p: PointF, st: &Style, tf: DrawTransform) {
     }
 }
 
-fn draw_arrow(pm: &mut Pixmap, tf: DrawTransform, st: &Style, a: PointF, b: PointF, h: &ArrowHeads) {
+fn draw_arrow(
+    pm: &mut Pixmap,
+    tf: DrawTransform,
+    st: &Style,
+    a: PointF,
+    b: PointF,
+    control: Option<PointF>,
+    h: &ArrowHeads,
+) {
     let len = h.length(st.stroke_width);
-    let end = shapes::head_geometry(h.end, b, a, len, h.angle);
-    let start = shapes::head_geometry(h.start, a, b, len, h.angle);
+    // A curved arrow's heads follow the curve's tangent at each end (towards the control).
+    let control = control.filter(|c| c.distance(a) > 1e-3 && c.distance(b) > 1e-3);
+    let end = shapes::head_geometry(h.end, b, control.unwrap_or(a), len, h.angle);
+    let start = shapes::head_geometry(h.start, a, control.unwrap_or(b), len, h.angle);
     // Shorten the shaft so it does not poke through filled heads.
     let (sa, sb) = (start.shaft_end, end.shaft_end);
-    if sa.distance(sb) > 1e-3 && (sb - sa).dot(b - a) > 0.0 {
+    let forward = control.is_some() || (sb - sa).dot(b - a) > 0.0;
+    if sa.distance(sb) > 1e-3 && forward {
         let mut pb = PathBuilder::new();
         pb.move_to(sa.x, sa.y);
-        pb.line_to(sb.x, sb.y);
+        match control {
+            Some(c) => pb.quad_to(c.x, c.y, sb.x, sb.y),
+            None => pb.line_to(sb.x, sb.y),
+        }
         if let Some(p) = pb.finish() {
             stroke_only(pm, &p, tf, st, st.stroke);
         }

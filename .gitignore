@@ -3,6 +3,7 @@
 /.downloads/
 /recordings/
 /projects/
+/logs/
 *.partial
 *.log
 

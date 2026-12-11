@@ -794,11 +794,19 @@ pub mod icons {
         DISPLAY,
         "<rect x=\"3\" y=\"4\" width=\"18\" height=\"12\" rx=\"2\"/><path d=\"M8.5 20h7M12 16v4\"/>"
     );
+    line_icon!(
+        ERASER,
+        "<path d=\"m7.5 20-4-4L14 5.5l6 6L11.5 20z\"/><path d=\"m9 10.5 6 6\"/><path d=\"M11.5 20H21\"/>"
+    );
     line_icon!(CHEVRON_DOWN, "<path d=\"m6 9 6 6 6-6\"/>");
     line_icon!(CHEVRON_UP, "<path d=\"m6 15 6-6 6 6\"/>");
     line_icon!(
         REGION,
         "<path d=\"M6 2.5V16a2 2 0 0 0 2 2h13.5\"/><path d=\"M18 21.5V8a2 2 0 0 0-2-2H2.5\"/>"
+    );
+    line_icon!(
+        RULER,
+        "<rect x=\"2.5\" y=\"8\" width=\"19\" height=\"8\" rx=\"1.5\"/><path d=\"M6.5 8v3M10 8v4.5M13.5 8v3M17 8v4.5\"/>"
     );
     line_icon!(
         WINDOW,

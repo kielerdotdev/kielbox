@@ -1,6 +1,6 @@
 [package]
 name = "upload"
-description = "Uploaders for ssx: ShareX .sxcu custom uploaders, Imgur, S3-compatible, HTTP, URL shorteners, OAuth2."
+description = "Uploaders for ssx: ShareX .sxcu custom uploaders, Imgur, S3-compatible, HTTP, SFTP, FTP/FTPS, URL shorteners, OAuth2."
 version.workspace = true
 edition = "2024"
 rust-version.workspace = true
@@ -9,13 +9,18 @@ repository.workspace = true
 publish = false
 
 [features]
-default = ["sxcu", "s3", "oauth"]
+default = ["sxcu", "s3", "oauth", "sftp", "ftp"]
 # ShareX `.sxcu` custom uploader engine (pulls in a lookaround-capable regex engine and XPath).
 sxcu = ["dep:fancy-regex", "dep:sxd-document", "dep:sxd-xpath"]
 # S3-compatible uploader and the in-crate AWS Signature V4 implementation.
 s3 = ["dep:sha2"]
 # OAuth2 loopback (PKCE) helper.
 oauth = ["dep:sha2"]
+# SFTP destination: pure-Rust SSH (`russh`, ring crypto backend) and its SFTP subsystem.
+sftp = ["dep:russh", "dep:russh-sftp"]
+# FTP / FTPS destination (`suppaftp` on tokio with rustls + ring).
+ftp = ["dep:suppaftp", "dep:tokio-rustls"]
+# (suppaftp keeps implicit FTPS, port 990, behind its `deprecated` feature.)
 
 [dependencies]
 async-trait = "0.1"
@@ -27,11 +32,17 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 httpdate = "1"
 indexmap = { version = "2", features = ["serde"] }
 mime_guess = "2"
+name-pattern = { workspace = true }
 percent-encoding = "2"
 rand = "0.9"
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream", "http2", "system-proxy"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream", "http2", "system-proxy", "socks"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-platform-verifier = "0.6"
+# `ring`, not the default aws-lc-rs: aws-lc needs CMake/NASM and breaks the cargo-xwin cross build.
+russh = { version = "0.66", optional = true, default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-ecdh", "kex-dh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+russh-sftp = { version = "4", optional = true }
+suppaftp = { version = "13", optional = true, default-features = false, features = ["tokio-rustls-ring", "deprecated"] }
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["preserve_order"] }
 sha2 = { version = "0.10", optional = true }

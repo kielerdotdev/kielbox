@@ -39,6 +39,7 @@ fn kind_of(ac: AfterCapture) -> StepKind {
         AfterCapture::Ocr => StepKind::Ocr,
         AfterCapture::Upload => StepKind::Upload,
         AfterCapture::DeleteLocalFile => StepKind::DeleteLocalFile,
+        AfterCapture::ApplyEffects => StepKind::ApplyEffects,
     }
 }
 
@@ -54,7 +55,7 @@ impl Run<'_> {
     // ---- naming --------------------------------------------------------------------
 
     fn pattern_ctx<'b>(&'b self, inputs: &'b NameInputs) -> PatternContext<'b> {
-        let g = &self.settings().general;
+        let g = &self.general;
         let naming = &self.engine.naming;
         PatternContext {
             clock: &*naming.clock,
@@ -66,18 +67,19 @@ impl Run<'_> {
                 unknown: UnknownTokens::Keep,
                 max_name_len: (g.max_file_name_len > 0).then_some(g.max_file_name_len),
                 max_title_len: (g.max_title_len > 0).then_some(g.max_title_len),
+                ..RenderOptions::default()
             },
         }
     }
 
     /// Renders the file name pattern (for `ext == ""` a bare, sanitised stem).
     pub fn file_name(&self, inputs: &NameInputs, ext: &str) -> Result<String, PatternError> {
-        render_file_name(&self.settings().general.file_name_pattern, ext, &self.pattern_ctx(inputs))
+        render_file_name(&self.general.file_name_pattern, ext, &self.pattern_ctx(inputs))
     }
 
     /// The folder new files of `kind` are saved in: save dir / type subfolder / dated folder.
     pub fn save_dir(&self, kind: EntryKind, inputs: &NameInputs) -> Result<PathBuf, PatternError> {
-        let g = &self.settings().general;
+        let g = &self.general;
         let mut dir = g.resolve_save_dir();
         if g.use_type_subfolders {
             dir.push(match kind {
@@ -140,7 +142,7 @@ impl Run<'_> {
                 .frame
                 .as_ref()
                 .ok_or_else(|| StepEnd::fail(FailureKind::Invalid, "there is no image"))?;
-            let opts = self.settings().general.encode_options();
+            let opts = self.general.encode_options();
             let bytes = frame.encode(opts).map_err(|e| {
                 StepEnd::fail(FailureKind::Invalid, format!("cannot encode the image: {e}"))
             })?;
@@ -187,6 +189,7 @@ impl Run<'_> {
                 AfterCapture::Ocr => self.ocr(&mut item),
                 AfterCapture::Upload => self.upload(&mut item),
                 AfterCapture::DeleteLocalFile => self.delete_local(&mut item),
+                AfterCapture::ApplyEffects => self.apply_effects(&mut item),
             };
             item.push(report);
         }
@@ -298,6 +301,36 @@ impl Run<'_> {
                 }
                 EditResult::Cancelled => Err(StepEnd::Cancelled),
             }
+        })
+    }
+
+    fn apply_effects(&self, item: &mut Item) -> StepReport {
+        let idx = Some(item.index);
+        if !item.is_image() {
+            return self.skipped(idx, StepKind::ApplyEffects, na("not an image"));
+        }
+        let Some(name) = self.wf.effect_preset.as_deref().filter(|n| !n.trim().is_empty()) else {
+            return self.skipped(idx, StepKind::ApplyEffects, na("no effect preset is selected"));
+        };
+        self.step(idx, StepKind::ApplyEffects, || {
+            let preset = image_effects::EffectPreset::find(&self.settings().effect_presets, name)
+                .ok_or_else(|| {
+                    StepEnd::fail(FailureKind::Invalid, format!("there is no effect preset {name:?}"))
+                })?;
+            self.ensure_frame(item)?;
+            let frame = item
+                .frame
+                .as_ref()
+                .ok_or_else(|| StepEnd::fail(FailureKind::Internal, "frame vanished"))?;
+            let out = image_editor::apply_preset(frame, preset).map_err(|e| {
+                StepEnd::fail(FailureKind::Invalid, format!("effect preset {name:?}: {e}"))
+            })?;
+            item.frame = Some(out.frame);
+            item.encoded = None;
+            item.edited = true;
+            item.file_matches_content = false;
+            item.delivery = None;
+            Ok(Some(format!("applied {}", preset.name)))
         })
     }
 
@@ -615,6 +648,9 @@ impl Run<'_> {
                         .collect();
                     run_steps.push(self.copy_text(kind, &urls, na("no short URL available")));
                 }
+                AfterUpload::CopyText { template } => {
+                    run_steps.push(self.copy_template(kind, template, items));
+                }
                 AfterUpload::OpenUrl => {
                     let targets = self.with_url(items);
                     if targets.is_empty() {
@@ -709,6 +745,30 @@ impl Run<'_> {
         })
     }
 
+    /// `copy_text`: one expanded line per eligible item that has every variable the template
+    /// uses. A broken template fails the step; missing values only skip that item.
+    fn copy_template(&self, kind: StepKind, template: &str, items: &[Item]) -> StepReport {
+        let mut lines = Vec::new();
+        for item in items.iter().filter(|i| self.eligible(i)) {
+            match super::template::expand(template, &template_vars(item)) {
+                Ok(line) => lines.push(line),
+                Err(super::template::TemplateError::Unavailable(_)) => {}
+                Err(e) => {
+                    return self
+                        .step(None, kind, || Err(StepEnd::fail(FailureKind::Invalid, e.to_string())));
+                }
+            }
+        }
+        if lines.is_empty() {
+            return self.skipped(None, kind, na("the template's variables have no value (for example {url} needs a successful upload)"));
+        }
+        let text = lines.join("\n");
+        self.step(None, kind, || {
+            self.svc.clipboard.set_text(&text)?;
+            Ok(Some(format!("copied text for {} item(s)", lines.len())))
+        })
+    }
+
     /// Shortens the item's URL. `replace_current` makes the short URL the one later steps use.
     fn shorten(&self, item: &mut Item, replace_current: bool) -> StepReport {
         let idx = Some(item.index);
@@ -750,7 +810,7 @@ impl Run<'_> {
         if self.user_cancelled(items, run_steps) {
             return self.skipped(None, kind, SkipReason::Cancelled);
         }
-        if !self.settings().general.show_notifications {
+        if !self.general.show_notifications {
             return self.skipped(None, kind, na("notifications are disabled in settings"));
         }
         let n = Self::build_notification(items, run_steps);
@@ -932,6 +992,7 @@ fn after_upload_kind(step: &AfterUpload) -> StepKind {
     match step {
         AfterUpload::CopyUrl => StepKind::CopyUrl,
         AfterUpload::CopyShortUrl => StepKind::CopyShortUrl,
+        AfterUpload::CopyText { .. } => StepKind::CopyText,
         AfterUpload::OpenUrl => StepKind::OpenUrl,
         AfterUpload::ShortenUrl => StepKind::ShortenUrl,
         AfterUpload::ShowQrCode => StepKind::ShowQrCode,

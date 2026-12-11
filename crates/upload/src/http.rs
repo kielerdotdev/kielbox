@@ -18,6 +18,7 @@ use reqwest::{RequestBuilder, StatusCode};
 
 use crate::context::UploadContext;
 use crate::error::UploadError;
+use crate::proxy::ResolvedProxy;
 
 /// Largest response body we buffer (8 MiB).
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -29,7 +30,7 @@ pub const RAW_RESPONSE_LIMIT: usize = 64 * 1024;
 const SNIPPET_CHARS: usize = 300;
 
 /// Build the default shared HTTP client: rustls (ring) + platform verifier, system proxy
-/// settings, a 20 s connect timeout and no overall timeout (uploads may legitimately take
+/// settings (see [`build_http_client_with`] for the configurable proxy), a 20 s connect timeout and no overall timeout (uploads may legitimately take
 /// hours; cancellation is the caller's tool).
 pub fn build_http_client() -> Result<reqwest::Client, UploadError> {
     client_builder()?
@@ -37,21 +38,39 @@ pub fn build_http_client() -> Result<reqwest::Client, UploadError> {
         .map_err(|e| UploadError::config(format!("could not build HTTP client: {e}")))
 }
 
+/// [`build_http_client`] with the user's proxy settings instead of the system proxy.
+pub fn build_http_client_with(proxy: &ResolvedProxy) -> Result<reqwest::Client, UploadError> {
+    client_builder_with(proxy)?
+        .build()
+        .map_err(|e| UploadError::config(format!("could not build HTTP client: {e}")))
+}
+
+/// [`client_builder`] with `proxy` applied.
+pub fn client_builder_with(proxy: &ResolvedProxy) -> Result<reqwest::ClientBuilder, UploadError> {
+    proxy.apply(client_builder()?)
+}
+
 /// Like [`build_http_client`] but returns the builder for further customisation (tests use
 /// it to disable proxies).
 pub fn client_builder() -> Result<reqwest::ClientBuilder, UploadError> {
+    let tls = tls_client_config()?;
+    Ok(reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .connect_timeout(Duration::from_secs(20))
+        .user_agent(concat!("upload/", env!("CARGO_PKG_VERSION"))))
+}
+
+/// The rustls client configuration every TLS connection uses: the **ring** provider, safe
+/// default protocol versions and the platform certificate verifier. FTPS reuses it.
+pub fn tls_client_config() -> Result<rustls::ClientConfig, UploadError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let tls = rustls_platform_verifier::BuilderVerifierExt::with_platform_verifier(
+    Ok(rustls_platform_verifier::BuilderVerifierExt::with_platform_verifier(
         rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| UploadError::config(format!("TLS protocol setup failed: {e}")))?,
     )
     .map_err(|e| UploadError::config(format!("platform certificate verifier unavailable: {e}")))?
-    .with_no_client_auth();
-    Ok(reqwest::Client::builder()
-        .tls_backend_preconfigured(tls)
-        .connect_timeout(Duration::from_secs(20))
-        .user_agent(concat!("upload/", env!("CARGO_PKG_VERSION"))))
+    .with_no_client_auth())
 }
 
 /// A slot where a body stream records a local I/O failure, so that the error surfaced by

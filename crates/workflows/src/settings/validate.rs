@@ -11,9 +11,13 @@ use std::{collections::BTreeMap, fmt};
 use toml::Value;
 
 use super::{
-    AfterCapture, AfterUpload, Hotkey, InputKind, Settings, Workflow, destinations::DestinationType,
+    AfterCapture, AfterUpload, Hotkey, InputKind, ProxyMode, Settings, Workflow,
+    destinations::DestinationType,
 };
-use crate::pattern::{Pattern, SanitizeOptions, sanitize_file_name, suspicious_tokens};
+use crate::{
+    pattern::{Pattern, SanitizeOptions, sanitize_file_name, suspicious_tokens},
+    workflow::{UPLOAD_VARIABLES, template_variables},
+};
 
 /// How serious an issue is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -93,7 +97,55 @@ pub fn validate(s: &Settings) -> Vec<ValidationIssue> {
     validate_destinations(s, &mut out);
     validate_uploaders(s, &mut out);
     validate_workflows_and_hotkeys(s, &mut out);
+    validate_network(s, &mut out);
     out.0
+}
+
+/// Schemes `upload::proxy` accepts.
+const PROXY_SCHEMES: &[&str] = &["http", "https", "socks5", "socks5h"];
+
+fn validate_network(s: &Settings, out: &mut Sink) {
+    let p = &s.network.proxy;
+    // Checked in every mode: a plain password must never be written, even if unused.
+    if !p.password.is_empty() && !p.password.starts_with(KEYRING_PREFIX) {
+        out.error(
+            "network.proxy.password",
+            format!("looks like a plain-text secret. ssx never stores secrets in the settings file: save it in the OS keyring and put \"{KEYRING_PREFIX}<name>\" here instead"),
+        );
+    }
+    if p.mode != ProxyMode::Manual {
+        return;
+    }
+    let url = p.url.trim();
+    let scheme = url.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
+    let rest = url.split_once("://").map_or("", |(_, r)| r);
+    match scheme {
+        _ if url.is_empty() => out.error(
+            "network.proxy.url",
+            "a manual proxy needs an address, for example http://proxy.example:3128",
+        ),
+        Some(s) if PROXY_SCHEMES.contains(&s.as_str()) => {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            if authority.contains('@') {
+                out.error(
+                    "network.proxy.url",
+                    "do not put credentials in the proxy URL; use network.proxy.username and network.proxy.password",
+                );
+            } else if authority.is_empty() || authority.starts_with(':') {
+                out.error("network.proxy.url", "the proxy URL has no host");
+            }
+        }
+        _ => out.error(
+            "network.proxy.url",
+            format!(
+                "{url:?} is not supported; write scheme://host:port with one of the schemes {}",
+                PROXY_SCHEMES.join(", ")
+            ),
+        ),
+    }
+    if p.password.starts_with(KEYRING_PREFIX) && p.username.trim().is_empty() {
+        out.error("network.proxy.username", "a proxy password needs a user name");
+    }
 }
 
 fn check_pattern(out: &mut Sink, path: &str, src: &str) {
@@ -457,6 +509,33 @@ fn validate_workflow_steps(s: &Settings, w: &Workflow, base: &str, out: &mut Sin
             );
         }
     }
+    if let Some(fx) = pos(C::ApplyEffects) {
+        let path = format!("{base}.after_capture[{fx}]");
+        if w.input.is_recording() {
+            out.error(&path, "apply_effects only works on images, but this workflow's input is a recording; remove it");
+        }
+        match w.effect_preset.as_deref().map(str::trim) {
+            None | Some("") => out.error(
+                format!("{base}.effect_preset"),
+                "apply_effects needs effect_preset to name one of effect_presets",
+            ),
+            Some(name) if image_effects::EffectPreset::find(&s.effect_presets, name).is_none() => {
+                out.error(
+                    format!("{base}.effect_preset"),
+                    format!("there is no effect preset named {name:?}"),
+                );
+            }
+            Some(_) => {}
+        }
+        for t in [C::SaveToFile, C::SaveAsDialog, C::CopyImageToClipboard, C::PinToScreen, C::Upload] {
+            if pos(t).is_some_and(|i| i < fx) {
+                out.warn(
+                    &path,
+                    format!("apply_effects runs after {t:?}, so that step gets the image without effects; put apply_effects first"),
+                );
+            }
+        }
+    }
     if pos(C::SaveAsDialog).is_some() && pos(C::SaveToFile).is_some() {
         out.warn(
             format!("{base}.after_capture"),
@@ -464,8 +543,10 @@ fn validate_workflow_steps(s: &Settings, w: &Workflow, base: &str, out: &mut Sin
         );
     }
 
-    let needs_url = |a: &AfterUpload| {
-        !matches!(a, AfterUpload::ShowNotification | AfterUpload::RunCommand { .. })
+    let needs_url = |a: &AfterUpload| match a {
+        AfterUpload::ShowNotification | AfterUpload::RunCommand { .. } => false,
+        AfterUpload::CopyText { template } => uses_upload_vars(template),
+        _ => true,
     };
     if !w.uploads()
         && let Some(i) = w.after_upload.iter().position(needs_url)
@@ -485,9 +566,74 @@ fn validate_workflow_steps(s: &Settings, w: &Workflow, base: &str, out: &mut Sin
         {
             out.error(&p, "run_command needs a program, e.g. program = \"/usr/bin/notify-send\"");
         }
+        if let AfterUpload::CopyText { template } = step {
+            validate_copy_text(w, i, template, &p, out);
+        }
     }
     for (ty, name) in w.destination.entries() {
         check_uploader_ref(s, out, &format!("{base}.destination.{}", type_key(ty)), name);
+    }
+    validate_overrides(w, base, out);
+}
+
+/// Same ranges as the global keys they replace.
+fn validate_overrides(w: &Workflow, base: &str, out: &mut Sink) {
+    let o = &w.overrides;
+    if let Some(q) = o.image_quality
+        && !(1..=100).contains(&q)
+    {
+        out.error(
+            format!("{base}.overrides.image_quality"),
+            format!("{q} is out of range; use a value from 1 to 100, or remove it to use the global quality"),
+        );
+    }
+    if let Some(d) = o.delay_ms
+        && d > 60_000
+    {
+        out.error(
+            format!("{base}.overrides.delay_ms"),
+            format!("{d} ms is more than one minute; use at most 60000"),
+        );
+    }
+    if let Some(p) = &o.file_name_pattern {
+        let path = format!("{base}.overrides.file_name_pattern");
+        if p.trim().is_empty() {
+            out.warn(&path, "is empty, so the global file name pattern is used; remove it");
+        } else {
+            check_pattern(out, &path, p);
+        }
+    }
+    if o.save_dir.as_ref().is_some_and(|d| d.as_os_str().is_empty()) {
+        out.warn(
+            format!("{base}.overrides.save_dir"),
+            "is empty, so the global save folder is used; remove it",
+        );
+    }
+}
+
+fn uses_upload_vars(template: &str) -> bool {
+    template_variables(template)
+        .is_ok_and(|names| names.iter().any(|n| UPLOAD_VARIABLES.contains(&n.as_str())))
+}
+
+fn validate_copy_text(w: &Workflow, i: usize, template: &str, path: &str, out: &mut Sink) {
+    if template.trim().is_empty() {
+        out.error(path, "copy_text needs a template, e.g. template = \"![{file_name}]({url})\"");
+        return;
+    }
+    let names = match template_variables(template) {
+        Ok(names) => names,
+        Err(e) => return out.error(path, e.to_string()),
+    };
+    // `{short_url}` only has a value once a shorten step ran earlier in the list.
+    let shortened = w.after_upload[..i]
+        .iter()
+        .any(|s| matches!(s, AfterUpload::ShortenUrl | AfterUpload::CopyShortUrl));
+    if w.uploads() && !shortened && names.iter().any(|n| n == "short_url") {
+        out.warn(
+            path,
+            "the template uses {short_url}, but no shorten_url or copy_short_url step runs before it, so it will be skipped; move it after shorten_url",
+        );
     }
 }
 
@@ -750,6 +896,66 @@ mod tests {
     }
 
     #[test]
+    fn copy_text_checks() {
+        let mut s = Settings::default();
+        let mut w = wf("t");
+        w.after_capture = vec![AfterCapture::Upload];
+        w.after_upload = vec![
+            AfterUpload::CopyText { template: "[img]{url}[/img]".into() },
+            AfterUpload::CopyText { template: "{short_url}".into() },
+            AfterUpload::ShortenUrl,
+            AfterUpload::CopyText { template: "<{short_url}>".into() },
+            AfterUpload::CopyText { template: "{nope}".into() },
+            AfterUpload::CopyText { template: " ".into() },
+        ];
+        s.workflows = vec![w.clone()];
+        let all = validate(&s);
+        assert!(find(&all, "workflows[0].after_upload[0]").is_none(), "{all:#?}");
+        let short = find(&all, "workflows[0].after_upload[1]").unwrap();
+        assert_eq!(short.severity, Severity::Warning);
+        assert!(short.message.contains("shorten_url"));
+        assert!(find(&all, "workflows[0].after_upload[3]").is_none(), "after shorten_url");
+        assert!(find(&errors(&s), "workflows[0].after_upload[4]").is_some());
+        assert!(find(&errors(&s), "workflows[0].after_upload[5]").is_some());
+
+        // Without an upload step, upload variables cannot have values; local ones can.
+        w.after_capture = vec![AfterCapture::SaveToFile];
+        w.after_upload = vec![
+            AfterUpload::CopyText { template: "{path}".into() },
+            AfterUpload::CopyText { template: "![]({url})".into() },
+        ];
+        s.workflows = vec![w];
+        let all = validate(&s);
+        assert!(find(&all, "workflows[0].after_upload[0]").is_none(), "{all:#?}");
+        let up = find(&all, "workflows[0].after_upload[1]").unwrap();
+        assert_eq!(up.severity, Severity::Warning);
+        assert!(up.message.contains("no upload step"));
+    }
+
+    #[test]
+    fn workflow_overrides_are_checked() {
+        let mut s = Settings::default();
+        let mut w = wf("o");
+        w.overrides.image_quality = Some(0);
+        w.overrides.delay_ms = Some(70_000);
+        w.overrides.file_name_pattern = Some("%date".into());
+        w.overrides.save_dir = Some(std::path::PathBuf::new());
+        s.workflows = vec![w];
+        let e = errors(&s);
+        assert!(find(&e, "workflows[0].overrides.image_quality").is_some());
+        assert!(find(&e, "workflows[0].overrides.delay_ms").is_some());
+        let all = validate(&s);
+        assert!(find(&all, "workflows[0].overrides.file_name_pattern").is_some());
+        assert!(find(&all, "workflows[0].overrides.save_dir").is_some());
+        s.workflows[0].overrides = crate::settings::WorkflowOverrides {
+            image_quality: Some(50),
+            delay_ms: Some(1000),
+            ..Default::default()
+        };
+        assert!(validate(&s).iter().all(|i| !i.path.contains("overrides")));
+    }
+
+    #[test]
     fn workflow_destination_overrides_are_checked() {
         let mut s = Settings::default();
         let mut w = wf("d");
@@ -760,6 +966,34 @@ mod tests {
     }
 
     #[test]
+    fn proxy_checks() {
+        let mut s = Settings::default();
+        s.network.proxy.password = "hunter2".into();
+        assert!(find(&errors(&s), "network.proxy.password").is_some(), "even when unused");
+        s.network.proxy.password = "keyring:proxy".into();
+        s.network.proxy.username = "me".into();
+        assert!(errors(&s).is_empty());
+
+        s.network.proxy.mode = ProxyMode::Manual;
+        for (url, ok) in [
+            ("", false),
+            ("http://proxy:3128", true),
+            ("HTTPS://proxy", true),
+            ("socks5h://127.0.0.1:1080", true),
+            ("proxy:3128", false),
+            ("ftp://proxy", false),
+            ("http://me:pw@proxy:1", false),
+            ("http://:3128", false),
+        ] {
+            s.network.proxy.url = url.into();
+            assert_eq!(find(&errors(&s), "network.proxy.url").is_none(), ok, "{url}");
+        }
+        s.network.proxy.url = "http://proxy:3128".into();
+        s.network.proxy.username.clear();
+        assert!(find(&errors(&s), "network.proxy.username").is_some());
+    }
+
+    #[test]
     fn issue_display() {
         let i = ValidationIssue {
             severity: Severity::Error,
@@ -767,5 +1001,29 @@ mod tests {
             message: "bad".into(),
         };
         assert_eq!(i.to_string(), "error: a.b: bad");
+    }
+
+    #[test]
+    fn apply_effects_needs_an_existing_preset_and_should_come_first() {
+        use AfterCapture as C;
+        let mut s = Settings::default();
+        let mut w = s.workflows[0].clone();
+        w.after_capture = vec![C::SaveToFile, C::ApplyEffects, C::Upload];
+        s.workflows = vec![w];
+        let issues = s.validate();
+        assert!(
+            issues.iter().any(|i| i.severity == Severity::Error && i.path.ends_with("effect_preset")),
+            "{issues:?}"
+        );
+        s.workflows[0].effect_preset = Some("Blog".into());
+        assert!(s.validate().iter().any(|i| i.message.contains("no effect preset named")));
+        s.effect_presets = vec![image_effects::EffectPreset::new("blog", vec![])];
+        let issues = s.validate();
+        assert!(issues.iter().all(|i| i.severity != Severity::Error), "{issues:?}");
+        assert!(issues.iter().any(|i| i.message.contains("apply_effects runs after SaveToFile")));
+        s.workflows[0].after_capture = vec![C::ApplyEffects, C::SaveToFile, C::Upload];
+        assert!(s.validate().iter().all(|i| !i.message.contains("apply_effects")));
+        s.workflows[0].input = InputKind::RecordScreen;
+        assert!(s.validate().iter().any(|i| i.severity == Severity::Error && i.message.contains("recording")));
     }
 }

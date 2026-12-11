@@ -1,0 +1,66 @@
+{
+  "Hotkeys": [
+    {
+      "HotkeyInfo": { "Hotkey": "PrintScreen, Control", "Win": false },
+      "TaskSettings": {
+        "Description": "",
+        "Job": "RectangleRegion",
+        "UseDefaultAfterCaptureJob": true,
+        "UseDefaultAfterUploadJob": true,
+        "UseDefaultDestinations": true
+      }
+    },
+    {
+      "HotkeyInfo": { "Hotkey": "PrintScreen", "Win": false },
+      "TaskSettings": {
+        "Description": "",
+        "Job": "PrintScreen",
+        "UseDefaultAfterCaptureJob": false,
+        "AfterCaptureJob": "CopyImageToClipboard, SaveImageToFile"
+      }
+    },
+    {
+      "HotkeyInfo": { "Hotkey": "PrintScreen, Alt", "Win": false },
+      "TaskSettings": {
+        "Description": "Window to my host",
+        "Job": "ActiveWindow",
+        "UseDefaultImageSettings": false,
+        "ImageSettings": { "ImageFormat": "JPEG", "ImageJPEGQuality": 80 },
+        "UseDefaultDestinations": false,
+        "ImageDestination": "CustomImageUploader",
+        "FileDestination": "CustomFileUploader",
+        "URLShortenerDestination": "ISGD"
+      }
+    },
+    {
+      "HotkeyInfo": { "Hotkey": "PrintScreen, Shift", "Win": false },
+      "TaskSettings": { "Description": "", "Job": "ScreenRecorder" }
+    },
+    {
+      "HotkeyInfo": { "Hotkey": 196659, "Win": false },
+      "TaskSettings": {
+        "Description": "Edit region",
+        "Job": "RectangleRegion",
+        "UseDefaultAfterCaptureJob": false,
+        "AfterCaptureJob": "AnnotateImage, AddImageEffects, SaveImageToFile, UploadImageToHost",
+        "UseDefaultAfterUploadJob": false,
+        "AfterUploadJob": "UseURLShortener, CopyURLToClipboard, ShareURL",
+        "UseDefaultCaptureSettings": false,
+        "CaptureSettings": { "ShowCursor": true, "ScreenshotDelay": 1.5 }
+      }
+    },
+    {
+      "HotkeyInfo": { "Hotkey": "D5, Control", "Win": false },
+      "TaskSettings": { "Description": "", "Job": "ScrollingCapture" }
+    },
+    {
+      "HotkeyInfo": { "Hotkey": "VolumeUp", "Win": false },
+      "TaskSettings": { "Description": "", "Job": "LastRegion" }
+    },
+    {
+      "HotkeyInfo": { "Hotkey": "None", "Win": false },
+      "TaskSettings": { "Description": "", "Job": "ScreenColorPicker" }
+    }
+  ],
+  "ApplicationVersion": "15.0.0"
+}

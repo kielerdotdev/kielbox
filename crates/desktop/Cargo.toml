@@ -22,6 +22,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "5aeff50b6f12fa250a665
 disk = { path = "../disk" }
 screenshot-overlay.workspace = true
 toolkit-services.workspace = true
+platform.workspace = true
 upload = { workspace = true, default-features = false }
 tokio = { version = "1", features = ["rt", "time", "sync"] }
 tokio-util = "0.7"

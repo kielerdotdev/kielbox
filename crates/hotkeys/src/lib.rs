@@ -56,7 +56,9 @@ mod backend_portal;
 
 pub use chord::{Chord, ChordError, Modifiers};
 pub use command::{Command, CommandError};
-pub use detect::{Desktop, Detection, Environment, Platform, SessionType, Strategy, detect};
+pub use detect::{
+    Desktop, Detection, Environment, Platform, SessionType, Strategy, detect, detect_profile,
+};
 pub use id::{HotkeyId, InvalidHotkeyId};
 pub use key::{Key, Named};
 pub use manager::{BackendKind, HotkeyError, HotkeyEvent, HotkeyManager, HotkeyState};
@@ -90,7 +92,11 @@ pub enum OpenError {
 /// On failure the error carries the [`Detection`], whose remaining candidates are the
 /// generator strategies to offer the user.
 pub fn open_best_manager() -> Result<Box<dyn HotkeyManager>, OpenError> {
-    open_manager_for(detect(&Environment::from_env(), Platform::current()))
+    let detection = detect(&Environment::from_env(), Platform::current());
+    for note in &detection.notes {
+        tracing::warn!("{note}");
+    }
+    open_manager_for(detection)
 }
 
 /// [`open_best_manager`] with an explicit detection result (for tests and overrides).

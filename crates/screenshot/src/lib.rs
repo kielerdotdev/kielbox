@@ -9,6 +9,7 @@
 
 mod composite;
 mod error;
+pub mod scrolling;
 
 pub use composite::{CompositeError, MAX_CAPTURE_BYTES, MAX_CAPTURE_SIDE, blit, composite, validate_capture_layout};
 pub use error::{CaptureError, Result};
@@ -59,6 +60,14 @@ pub trait CaptureBackend: Send + Sync + std::fmt::Debug {
     /// Lists top-level windows (front-to-back order where the platform provides it).
     fn windows(&self) -> Result<Vec<WindowInfo>> {
         Err(CaptureError::unsupported(self.name(), "window enumeration"))
+    }
+
+    /// Rectangles a region selection can snap to, front to back with each window's nested
+    /// targets (client area, child controls) listed **innermost first**, so that the first
+    /// entry containing a point is the deepest target under it. Entries are window-like:
+    /// nested ones carry their top-level window's title. Defaults to [`Self::windows`].
+    fn snap_targets(&self) -> Result<Vec<WindowInfo>> {
+        self.windows()
     }
 
     /// Captures one monitor by [`Monitor::id`]. The returned frame's `origin`,

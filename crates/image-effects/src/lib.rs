@@ -34,10 +34,13 @@ mod edge;
 mod effect;
 mod lens;
 mod pixelate;
+mod preset;
 mod region;
 mod resize;
 mod shadow;
+mod smart;
 mod transform;
+mod watermark;
 
 use serde::{Deserialize, Serialize};
 use image_types::{ColorSpace, Frame, PixelFormat, Point};
@@ -51,12 +54,18 @@ pub use edge::{EdgeKind, EdgeSides, edge_effect, round_corners};
 pub use effect::Effect;
 pub use lens::{Lens, LensShape, magnify};
 pub use pixelate::pixelate;
+pub use preset::EffectPreset;
 pub use region::clip_region;
 pub use resize::{ResizeFilter, resize};
 pub use shadow::{ShadowParams, add_border, drop_shadow, outline};
+pub use smart::{SmartFill, border_color, edge_color, smart_fill};
 pub use transform::{
     auto_crop_bounds, crop, flip_horizontal, flip_vertical, pad, rotate, rotate_90, rotate_180,
     rotate_270,
+};
+pub use watermark::{
+    Anchor, BasicResources, EffectResources, ImageWatermark, TextWatermark, WatermarkPlacement,
+    load_image_file, place_watermark,
 };
 
 /// A straight-alpha RGBA colour, one byte per channel.
@@ -149,6 +158,9 @@ pub enum FxError {
     /// A numeric parameter was NaN or infinite.
     #[error("parameter `{0}` must be a finite number")]
     NotFinite(&'static str),
+    /// A resource an effect needs (watermark image, text renderer) is unavailable.
+    #[error("{0}")]
+    Resource(String),
 }
 
 /// Result alias for this crate.

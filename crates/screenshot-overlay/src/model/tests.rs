@@ -6,8 +6,9 @@ use image_types::{Monitor, Point, Rect, WindowInfo};
 
 use super::events::{InputEvent, Key, KeyEvent, PointerButton, PointerEvent};
 use super::scene::CursorHint;
-use super::state::{Finish, FinishShape, ModelConfig, SelectionModel};
-use crate::types::{OverlayOptions, SelectMode, UiScale};
+use super::geometry::EdgeSpans;
+use super::state::{EDGE_TOLERANCE, Finish, FinishShape, ModelConfig, SelectionModel};
+use crate::types::{MeasureKind, Measurement, OverlayOptions, SelectMode, UiScale};
 
 const B: Rect = Rect { x: 0, y: 0, width: 1000, height: 800 };
 
@@ -831,7 +832,7 @@ fn arb_op() -> impl Strategy<Value = Op> {
         2 => (-50i32..1100, -50i32..900, 0u8..3).prop_map(|(x, y, b)| Op::Down(x, y, b)),
         2 => (-50i32..1100, -50i32..900, 0u8..3).prop_map(|(x, y, b)| Op::Up(x, y, b)),
         1 => (-3i32..4).prop_map(Op::Wheel),
-        3 => (0u8..14, any::<bool>()).prop_map(|(k, p)| Op::Key(k, p)),
+        3 => (0u8..16, any::<bool>()).prop_map(|(k, p)| Op::Key(k, p)),
         1 => Just(Op::Leave),
     ]
 }
@@ -870,6 +871,8 @@ fn to_event(op: &Op, t: u64) -> InputEvent {
                 Key::Char('c'),
                 Key::Char('x'),
                 Key::Other,
+                Key::Char('m'),
+                Key::Delete,
             ][usize::from(k)];
             InputEvent::Key(KeyEvent { key, pressed })
         }
@@ -881,10 +884,10 @@ proptest! {
 
     #[test]
     fn random_streams_keep_invariants(
-        mode in 0usize..5,
+        mode in 0usize..7,
         ops in proptest::collection::vec(arb_op(), 0..80),
     ) {
-        let mode = [SelectMode::Rect, SelectMode::Ellipse, SelectMode::Freeform, SelectMode::Monitor, SelectMode::Window][mode];
+        let mode = [SelectMode::Rect, SelectMode::Ellipse, SelectMode::Freeform, SelectMode::Monitor, SelectMode::Window, SelectMode::Ruler, SelectMode::ColorPicker][mode];
         let mut m = model_with(
             B,
             vec![mon("a", Rect::new(0, 0, 600, 800), 1.0), mon("b", Rect::new(600, 0, 400, 800), 1.0)],
@@ -916,9 +919,26 @@ proptest! {
                 (None, Some(b)) => finished_seen = Some(b.clone()),
                 (None, None) => {}
             }
-            if let Some(Finish::Selected { rect, .. }) = m.finished() {
+            for r in m.regions() {
+                prop_assert!(!r.is_empty() && r.intersect(B) == Some(*r), "region {:?}", r);
+            }
+            if mode != SelectMode::Rect {
+                prop_assert!(m.regions().is_empty() && !m.multi_region());
+            }
+            if let Some(Finish::Selected { rect, shape, .. }) = m.finished() {
                 prop_assert!(!rect.is_empty());
                 prop_assert_eq!(rect.intersect(B), Some(*rect));
+                if let FinishShape::Regions(parts) = shape {
+                    prop_assert!(parts.len() >= 2);
+                    prop_assert_eq!(super::regions::bounding(parts), Some(*rect));
+                }
+            }
+            if let Some(Finish::Measured(ms)) = m.finished() {
+                prop_assert!(!ms.rect.is_empty());
+                prop_assert_eq!(ms.rect.intersect(B), Some(ms.rect));
+            }
+            if let Some(c) = m.cursor() {
+                prop_assert!(B.contains(c), "cursor {:?} left the desktop", c);
             }
         }
     }
@@ -955,4 +975,470 @@ proptest! {
         k(&mut m, -dy, Key::Down, Key::Up);
         prop_assert_eq!(m.selection(), Some(before));
     }
+}
+
+// ---------------------------------------------------------------- keyboard cursor
+
+fn shift(m: &mut SelectionModel, pressed: bool) {
+    hold(m, Key::Shift, pressed);
+}
+
+#[test]
+fn arrows_move_the_overlay_cursor_before_a_selection_exists() {
+    let mut m = model(SelectMode::Rect);
+    mv(&mut m, 100, 100);
+    key(&mut m, Key::Right);
+    key(&mut m, Key::Down);
+    key(&mut m, Key::Down);
+    assert_eq!(m.cursor(), Some(Point::new(101, 102)));
+    shift(&mut m, true);
+    key(&mut m, Key::Left);
+    shift(&mut m, false);
+    assert_eq!(m.cursor(), Some(Point::new(91, 102)));
+    assert_eq!(m.selection(), None, "moving the cursor selects nothing");
+    assert_eq!(m.scene().crosshair, Some(Point::new(91, 102)), "guides follow the cursor");
+    for _ in 0..20 {
+        shift(&mut m, true);
+        key(&mut m, Key::Up);
+    }
+    assert_eq!(m.cursor(), Some(Point::new(91, 0)), "clamped to the desktop");
+}
+
+#[test]
+fn arrows_without_a_pointer_start_from_the_primary_monitor_centre() {
+    let mut primary = mon("p", Rect::new(1000, 0, 400, 300), 1.0);
+    primary.primary = true;
+    let mut m = model_with(
+        Rect::new(0, 0, 1400, 800),
+        vec![mon("a", Rect::new(0, 0, 1000, 800), 1.0), primary],
+        vec![],
+        opts(SelectMode::Rect),
+    );
+    key(&mut m, Key::Right);
+    assert_eq!(m.cursor(), Some(Point::new(1201, 150)));
+}
+
+#[test]
+fn enter_or_space_start_and_end_a_pixel_exact_keyboard_selection() {
+    for (start, end) in [(Key::Enter, Key::Enter), (Key::Space, Key::Space), (Key::Space, Key::Enter)]
+    {
+        let mut m = model(SelectMode::Rect);
+        mv(&mut m, 200, 100);
+        key(&mut m, Key::Left);
+        key(&mut m, Key::Right); // back at 200,100, but now placed with the keyboard
+        key(&mut m, start);
+        for _ in 0..3 {
+            key(&mut m, Key::Right);
+        }
+        shift(&mut m, true);
+        key(&mut m, Key::Down); // Shift is a 10px step here, not a square constraint
+        shift(&mut m, false);
+        assert_eq!(m.selection(), Some(Rect::new(200, 100, 3, 10)), "live while dragging");
+        key(&mut m, end);
+        assert!(m.finished().is_none(), "ending the drag does not confirm");
+        assert_eq!(m.selection(), Some(Rect::new(200, 100, 3, 10)));
+        key(&mut m, Key::Right);
+        assert_eq!(m.selection(), Some(Rect::new(201, 100, 3, 10)), "arrows now nudge");
+        hold(&mut m, Key::Control, true);
+        key(&mut m, Key::Right);
+        hold(&mut m, Key::Control, false);
+        assert_eq!(m.selection(), Some(Rect::new(201, 100, 4, 10)), "Ctrl+arrow resizes");
+        key(&mut m, Key::Enter);
+        assert_eq!(selected(&m), Rect::new(201, 100, 4, 10));
+    }
+}
+
+#[test]
+fn keyboard_selection_can_go_up_and_left() {
+    let mut m = model(SelectMode::Rect);
+    mv(&mut m, 50, 50);
+    key(&mut m, Key::Space);
+    shift(&mut m, true);
+    key(&mut m, Key::Left);
+    key(&mut m, Key::Up);
+    shift(&mut m, false);
+    key(&mut m, Key::Space);
+    assert_eq!(m.selection(), Some(Rect::new(40, 40, 10, 10)));
+}
+
+#[test]
+fn held_space_does_not_toggle_on_auto_repeat_and_still_moves_a_pointer_drag() {
+    let mut m = model(SelectMode::Rect);
+    mv(&mut m, 50, 50);
+    hold(&mut m, Key::Space, true);
+    hold(&mut m, Key::Space, true); // auto-repeat
+    hold(&mut m, Key::Space, true);
+    key(&mut m, Key::Right);
+    key(&mut m, Key::Right);
+    key(&mut m, Key::Down);
+    hold(&mut m, Key::Space, false);
+    assert_eq!(m.selection(), Some(Rect::new(50, 50, 2, 1)), "still dragging after repeats");
+    key(&mut m, Key::Space);
+    assert_eq!(m.selection(), Some(Rect::new(50, 50, 2, 1)));
+    // The pointer drag's Space-to-move is unchanged.
+    let mut m = model(SelectMode::Rect);
+    mv(&mut m, 100, 100);
+    down_at(&mut m, 100, 100, 0);
+    mv(&mut m, 200, 150);
+    hold(&mut m, Key::Space, true);
+    mv(&mut m, 210, 160);
+    hold(&mut m, Key::Space, false);
+    up(&mut m, 210, 160);
+    assert_eq!(m.selection(), Some(Rect::new(110, 110, 100, 50)));
+}
+
+#[test]
+fn zero_size_keyboard_selection_is_dropped_and_enter_over_a_window_still_snaps() {
+    let mut m = model(SelectMode::Rect);
+    mv(&mut m, 50, 50);
+    key(&mut m, Key::Space);
+    key(&mut m, Key::Space);
+    assert_eq!(m.selection(), None);
+    assert!(m.finished().is_none());
+    // A pointer-placed cursor keeps Enter's "confirm the highlighted window".
+    let mut m = windows_model(SelectMode::Rect);
+    mv(&mut m, 150, 150);
+    key(&mut m, Key::Enter);
+    assert_eq!(selected(&m), Rect::new(100, 100, 300, 200));
+}
+
+#[test]
+fn clicking_during_a_keyboard_selection_keeps_it() {
+    let mut m = model(SelectMode::Rect);
+    mv(&mut m, 50, 50);
+    key(&mut m, Key::Space);
+    for _ in 0..5 {
+        key(&mut m, Key::Down);
+        key(&mut m, Key::Right);
+    }
+    down_at(&mut m, 500, 500, 0);
+    up(&mut m, 500, 500);
+    assert_eq!(m.selection(), Some(Rect::new(50, 50, 5, 5)));
+    assert!(m.finished().is_none());
+}
+
+// ---------------------------------------------------------------- nested window targets
+
+/// Targets as the Windows backend lists them: each window's controls innermost-first, then
+/// its client area, then its frame; windows front to back.
+fn nested_targets() -> Vec<WindowInfo> {
+    vec![
+        win("front/button", Rect::new(620, 120, 60, 20)),
+        win("front/client", Rect::new(605, 130, 290, 260)),
+        win("front", Rect::new(600, 100, 300, 300)),
+        win("back/toolbar/button", Rect::new(110, 140, 30, 20)),
+        win("back/toolbar", Rect::new(105, 135, 400, 30)),
+        win("back/client", Rect::new(105, 130, 590, 360)),
+        win("back", Rect::new(100, 100, 600, 400)),
+    ]
+}
+
+#[test]
+fn hover_snaps_to_the_deepest_target_and_front_windows_win() {
+    let o = OverlayOptions { mode: SelectMode::Rect, snap_to_windows: true, ..OverlayOptions::default() };
+    let pick = |x: i32, y: i32| {
+        let mut m = model_with(B, vec![], nested_targets(), o.clone());
+        mv(&mut m, x, y);
+        let hl = m.scene().highlight;
+        down_at(&mut m, x, y, 0);
+        up(&mut m, x, y);
+        assert_eq!(Some(selected(&m)), hl, "click selects what was highlighted");
+        hl
+    };
+    assert_eq!(pick(115, 145), Some(Rect::new(110, 140, 30, 20)), "button inside toolbar");
+    assert_eq!(pick(300, 150), Some(Rect::new(105, 135, 400, 30)), "toolbar");
+    assert_eq!(pick(300, 300), Some(Rect::new(105, 130, 590, 360)), "client area");
+    assert_eq!(pick(102, 300), Some(Rect::new(100, 100, 600, 400)), "frame border");
+    // (620,125) is inside the back window's client area too, but the front window covers it.
+    assert_eq!(pick(625, 125), Some(Rect::new(620, 120, 60, 20)), "front window's control");
+    assert_eq!(pick(602, 300), Some(Rect::new(600, 100, 300, 300)), "front frame over back client");
+}
+
+#[test]
+fn snapped_target_is_reported_by_index() {
+    let o = OverlayOptions { mode: SelectMode::Rect, snap_to_windows: true, ..OverlayOptions::default() };
+    let mut m = model_with(B, vec![], nested_targets(), o);
+    mv(&mut m, 115, 145);
+    key(&mut m, Key::Enter);
+    assert!(matches!(m.finished(), Some(Finish::Selected { window: Some(3), .. })));
+}
+
+// ---------------------------------------------------------------- ruler
+
+fn ruler() -> SelectionModel {
+    model(SelectMode::Ruler)
+}
+
+fn measured(m: &SelectionModel) -> Measurement {
+    match m.finished() {
+        Some(Finish::Measured(ms)) => *ms,
+        other => panic!("expected Measured, got {other:?}"),
+    }
+}
+
+#[test]
+fn ruler_drag_measures_size_diagonal_and_direction() {
+    let mut m = ruler();
+    drag(&mut m, (400, 300), (370, 260)); // up and to the left
+    let s = m.scene();
+    assert_eq!(s.selection, Some(Rect::new(370, 260, 30, 40)));
+    assert_eq!(s.measure_line, Some((Point::new(399, 299), Point::new(370, 260))));
+    let label = s.label.expect("measurement label").lines;
+    assert_eq!(label[0], "30 x 40 px");
+    assert_eq!(label[1], "diag 50.0 px");
+    key(&mut m, Key::Enter);
+    let ms = measured(&m);
+    assert_eq!(ms.kind, MeasureKind::Drag);
+    assert_eq!(ms.rect, Rect::new(370, 260, 30, 40));
+    assert_eq!((ms.start, ms.end), (Point::new(400, 300), Point::new(370, 260)));
+    assert!((ms.angle_degrees() - 126.869_898).abs() < 1e-4);
+}
+
+#[test]
+fn ruler_c_confirms_and_a_click_does_not_snap_to_windows() {
+    let o = OverlayOptions { mode: SelectMode::Ruler, snap_to_windows: true, ..OverlayOptions::default() };
+    let mut m = model_with(B, vec![], vec![win("w", Rect::new(0, 0, 500, 500))], o);
+    mv(&mut m, 100, 100);
+    assert_eq!(m.scene().highlight, None);
+    down_at(&mut m, 100, 100, 0);
+    up(&mut m, 100, 100);
+    assert!(m.finished().is_none(), "no edges were supplied, so a click measures nothing");
+    drag(&mut m, (10, 10), (20, 30));
+    key(&mut m, Key::Char('c'));
+    assert_eq!(measured(&m).rect, Rect::new(10, 10, 10, 20));
+}
+
+#[test]
+fn ruler_edges_come_from_the_owner_and_wheel_changes_tolerance() {
+    let mut m = ruler();
+    assert_eq!(m.edge_probe(), None, "nothing to probe before the pointer is seen");
+    mv(&mut m, 50, 60);
+    assert_eq!(m.edge_probe(), Some((Point::new(50, 60), EDGE_TOLERANCE.0)));
+    let spans = |at: Point, tolerance: u8| EdgeSpans { at, tolerance, left: 40, right: 70, top: 55, bottom: 61 };
+    // Stale runs (other pixel) are not shown.
+    m.set_edge_spans(Some(spans(Point::new(1, 1), EDGE_TOLERANCE.0)));
+    assert_eq!(m.scene().edges, None);
+    m.set_edge_spans(Some(spans(Point::new(50, 60), EDGE_TOLERANCE.0)));
+    let s = m.scene();
+    assert_eq!(s.edges.map(|e| e.rect()), Some(Rect::new(40, 55, 30, 6)));
+    let label = s.label.unwrap().lines;
+    assert_eq!(label, vec!["30 x 6 px".to_string(), format!("tol {}", EDGE_TOLERANCE.0)]);
+    ptr(&mut m, PointerEvent::Wheel { delta: 1 });
+    assert_eq!(m.tolerance(), EDGE_TOLERANCE.0 + EDGE_TOLERANCE.2);
+    assert_eq!(m.scene().edges, None, "runs for the old tolerance are stale");
+    let zoom = m.zoom();
+    hold(&mut m, Key::Control, true);
+    ptr(&mut m, PointerEvent::Wheel { delta: 1 });
+    hold(&mut m, Key::Control, false);
+    assert_eq!((m.tolerance(), m.zoom()), (EDGE_TOLERANCE.0 + EDGE_TOLERANCE.2, zoom + 1), "Ctrl+wheel zooms");
+    for _ in 0..100 {
+        ptr(&mut m, PointerEvent::Wheel { delta: -1 });
+    }
+    assert_eq!(m.tolerance(), 0);
+    m.set_edge_spans(Some(spans(Point::new(50, 60), 0)));
+    down_at(&mut m, 50, 60, 0);
+    up(&mut m, 50, 60);
+    let ms = measured(&m);
+    assert_eq!((ms.kind, ms.rect), (MeasureKind::Edges, Rect::new(40, 55, 30, 6)));
+}
+
+#[test]
+fn ruler_edges_hide_while_a_rectangle_exists() {
+    let mut m = ruler();
+    drag(&mut m, (10, 10), (100, 100));
+    assert_eq!(m.edge_probe(), None);
+    right_click(&mut m, 5, 5);
+    mv(&mut m, 6, 6);
+    assert!(m.edge_probe().is_some());
+}
+
+// ---------------------------------------------------------------- colour picker
+
+#[test]
+fn colour_picker_click_enter_and_space_pick_and_escape_cancels() {
+    let mut m = model(SelectMode::ColorPicker);
+    mv(&mut m, 30, 40);
+    let s = m.scene();
+    assert!(s.loupe.is_some() && s.crosshair.is_some() && s.selection.is_none());
+    down_at(&mut m, 30, 40, 0);
+    mv(&mut m, 80, 90); // a drag does not draw a rectangle
+    assert_eq!(m.selection(), None);
+    up(&mut m, 80, 90);
+    assert_eq!(m.finished(), Some(&Finish::PickColor(Point::new(80, 90))));
+
+    for k in [Key::Enter, Key::Space] {
+        let mut m = model(SelectMode::ColorPicker);
+        mv(&mut m, 30, 40);
+        key(&mut m, Key::Right);
+        key(&mut m, Key::Up);
+        key(&mut m, k);
+        assert_eq!(m.finished(), Some(&Finish::PickColor(Point::new(31, 39))));
+    }
+    let mut m = model(SelectMode::ColorPicker);
+    key(&mut m, Key::Escape);
+    assert_eq!(m.finished(), Some(&Finish::Cancelled));
+    let mut m = model(SelectMode::ColorPicker);
+    right_click(&mut m, 3, 3);
+    assert_eq!(m.finished(), Some(&Finish::Cancelled));
+}
+
+#[test]
+fn colour_picker_shows_the_loupe_even_when_disabled() {
+    let o = OverlayOptions { mode: SelectMode::ColorPicker, show_loupe: false, ..OverlayOptions::default() };
+    let mut m = model_with(B, vec![], vec![], o);
+    mv(&mut m, 300, 300);
+    assert!(m.scene().loupe.is_some());
+}
+
+// ---------------------------------------------------------------- multi-region
+
+fn regions_of(m: &SelectionModel) -> (Rect, Vec<Rect>) {
+    match m.finished() {
+        Some(Finish::Selected { rect, shape: FinishShape::Regions(parts), window: None }) => {
+            (*rect, parts.clone())
+        }
+        other => panic!("expected a multi-region selection, got {other:?}"),
+    }
+}
+
+#[test]
+fn shift_press_adds_regions_and_enter_returns_their_bounding_box() {
+    let mut m = model(SelectMode::Rect);
+    drag(&mut m, (10, 10), (110, 60));
+    shift(&mut m, true);
+    drag(&mut m, (300, 200), (400, 300));
+    shift(&mut m, false);
+    assert_eq!(m.regions(), &[Rect::new(10, 10, 100, 50)]);
+    assert_eq!(m.selection(), Some(Rect::new(300, 200, 100, 100)));
+    let scene = m.scene();
+    assert_eq!(scene.regions, vec![Rect::new(10, 10, 100, 50)]);
+    assert!(scene.label.is_some_and(|l| l.lines.iter().any(|t| t == "2 regions")));
+    key(&mut m, Key::Enter);
+    let (rect, parts) = regions_of(&m);
+    assert_eq!(rect, Rect::new(10, 10, 390, 290));
+    assert_eq!(parts, vec![Rect::new(10, 10, 100, 50), Rect::new(300, 200, 100, 100)]);
+}
+
+#[test]
+fn without_shift_or_multi_mode_a_drag_still_replaces_the_selection() {
+    let mut m = model(SelectMode::Rect);
+    drag(&mut m, (10, 10), (110, 60));
+    drag(&mut m, (300, 200), (400, 300));
+    assert!(m.regions().is_empty());
+    key(&mut m, Key::Enter);
+    assert_eq!(selected(&m), Rect::new(300, 200, 100, 100));
+    assert!(matches!(m.finished(), Some(Finish::Selected { shape: FinishShape::Rect, .. })));
+}
+
+#[test]
+fn m_toggles_multi_mode_and_delete_removes_the_last_region() {
+    let mut m = model(SelectMode::Rect);
+    key(&mut m, Key::Char('m'));
+    assert!(m.multi_region());
+    drag(&mut m, (10, 10), (20, 20));
+    drag(&mut m, (30, 30), (40, 40));
+    drag(&mut m, (50, 50), (60, 60));
+    assert_eq!(m.regions().len(), 2);
+    key(&mut m, Key::Delete);
+    assert_eq!(m.selection(), Some(Rect::new(30, 30, 10, 10)));
+    assert_eq!(m.regions(), &[Rect::new(10, 10, 10, 10)]);
+    key(&mut m, Key::Delete);
+    key(&mut m, Key::Delete);
+    assert_eq!(m.selection(), None);
+    assert!(m.regions().is_empty());
+    key(&mut m, Key::Delete); // nothing left: harmless
+    assert_eq!(m.finished(), None);
+    // Off again: a single region confirms as a plain rectangle.
+    key(&mut m, Key::Char('m'));
+    drag(&mut m, (10, 10), (20, 20));
+    key(&mut m, Key::Enter);
+    assert!(matches!(m.finished(), Some(Finish::Selected { shape: FinishShape::Rect, .. })));
+}
+
+#[test]
+fn multi_mode_window_clicks_add_regions_instead_of_confirming() {
+    let mut m = windows_model(SelectMode::Rect);
+    key(&mut m, Key::Char('m'));
+    mv(&mut m, 150, 150);
+    down_at(&mut m, 150, 150, 0);
+    up(&mut m, 150, 150);
+    assert_eq!(m.finished(), None);
+    assert_eq!(m.selection(), Some(Rect::new(100, 100, 300, 200)));
+    // Outside the selection, over the back window: adds it.
+    mv(&mut m, 600, 500);
+    down_at(&mut m, 600, 500, 1000);
+    up(&mut m, 600, 500);
+    assert_eq!(m.regions(), &[Rect::new(100, 100, 300, 200)]);
+    assert_eq!(m.selection(), Some(Rect::new(50, 50, 600, 500)));
+    key(&mut m, Key::Enter);
+    let (rect, parts) = regions_of(&m);
+    assert_eq!(rect, Rect::new(50, 50, 600, 500));
+    assert_eq!(parts.len(), 2);
+}
+
+#[test]
+fn an_empty_multi_drag_and_right_click_behave() {
+    let mut m = model(SelectMode::Rect);
+    drag(&mut m, (10, 10), (110, 60));
+    shift(&mut m, true);
+    drag(&mut m, (300, 200), (400, 300));
+    // A Shift click (no drag, no window) keeps both regions as they are.
+    down_at(&mut m, 700, 700, 50_000);
+    up(&mut m, 700, 700);
+    shift(&mut m, false);
+    assert_eq!(m.regions().len(), 1);
+    assert_eq!(m.selection(), Some(Rect::new(300, 200, 100, 100)));
+    right_click(&mut m, 5, 5);
+    assert!(m.regions().is_empty() && m.selection().is_none());
+    assert_eq!(m.finished(), None, "the first right-click only clears");
+}
+
+#[test]
+fn keyboard_multi_region_with_shift_space() {
+    let mut m = model(SelectMode::Rect);
+    key(&mut m, Key::Char('m'));
+    key(&mut m, Key::Right); // cursor to the primary centre + 1
+    key(&mut m, Key::Space);
+    for _ in 0..5 {
+        key(&mut m, Key::Right);
+        key(&mut m, Key::Down);
+    }
+    key(&mut m, Key::Space);
+    let first = m.selection().unwrap();
+    assert_eq!((first.width, first.height), (5, 5));
+    // Space with a selection in multi mode keeps it and starts the next at the cursor.
+    key(&mut m, Key::Space);
+    assert_eq!(m.regions(), &[first]);
+    for _ in 0..3 {
+        key(&mut m, Key::Right);
+    }
+    key(&mut m, Key::Down);
+    key(&mut m, Key::Space);
+    assert_eq!(m.selection().map(|r| (r.width, r.height)), Some((3, 1)));
+    key(&mut m, Key::Enter);
+    assert_eq!(regions_of(&m).1.len(), 2);
+}
+
+#[test]
+fn multi_region_is_rect_mode_only() {
+    for mode in [SelectMode::Ellipse, SelectMode::Ruler] {
+        let mut m = model(mode);
+        key(&mut m, Key::Char('m'));
+        assert!(!m.multi_region());
+        drag(&mut m, (10, 10), (110, 60));
+        shift(&mut m, true);
+        drag(&mut m, (300, 200), (400, 300));
+        assert!(m.regions().is_empty());
+    }
+}
+
+#[test]
+fn callers_can_turn_multi_region_off() {
+    let o = OverlayOptions { multi_region: false, ..opts(SelectMode::Rect) };
+    let mut m = model_with(B, vec![], vec![], o);
+    key(&mut m, Key::Char('m'));
+    drag(&mut m, (10, 10), (110, 60));
+    shift(&mut m, true);
+    drag(&mut m, (300, 200), (400, 300));
+    assert!(m.regions().is_empty() && !m.multi_region());
 }

@@ -93,7 +93,7 @@ pub struct SessionInfo {
     pub desktop_env: Option<String>,
     /// The desktop / compositor ssx recognised.
     pub desktop: String,
-    /// `SSX_BACKEND`, if set.
+    /// `--backend`, `KIELBOX_BACKEND_CAPTURE` or the deprecated `SSX_BACKEND`, if set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub forced_backend: Option<String>,
 }
@@ -414,6 +414,14 @@ pub fn session_info_on(
     }
 }
 
+/// The detected session profile and backend plan as redacted JSON (`doctor --export-profile`).
+/// Probes the compositor's Wayland globals; captures nothing and changes nothing.
+pub fn export_profile() -> String {
+    let mut profile = platform::session::SessionProfile::detect();
+    platform::probe_capabilities(&mut profile);
+    platform::session::ProfileExport::new(&profile).to_json()
+}
+
 /// Turns the probed facts into the list of things to fix, worst first.
 pub fn derive_problems(r: &Report) -> Vec<Problem> {
     use Severity::{Error, Info, Warning};
@@ -422,7 +430,7 @@ pub fn derive_problems(r: &Report) -> Vec<Problem> {
     if !r.capture.ok {
         let graphical = r.session.display.is_some() || r.session.wayland_display.is_some();
         let hint = if graphical {
-            "each backend's reason is listed above; force one with --backend / SSX_BACKEND. On Wayland, wlroots \
+            "each backend's reason is listed above; force one with --backend / KIELBOX_BACKEND_CAPTURE. On Wayland, wlroots \
              compositors (sway, Hyprland) work directly, GNOME and KDE need xdg-desktop-portal"
         } else {
             "there is no graphical session (neither DISPLAY nor WAYLAND_DISPLAY is set): run ssx inside a desktop session"
@@ -622,7 +630,7 @@ pub fn gather(app: &App) -> CliResult<Report> {
         .global
         .backend
         .clone()
-        .or_else(|| std::env::var("SSX_BACKEND").ok().filter(|v| !v.is_empty()));
+        .or_else(|| env.capture_override().map(|(_, v)| v.to_owned()));
     let session = session_info(&env, forced);
 
     // Settings problems must not stop the diagnosis, so load them by hand.
@@ -903,7 +911,7 @@ pub fn render(r: &Report, style: Style) -> String {
         r.session
             .forced_backend
             .as_ref()
-            .map_or_else(String::new, |d| format!("   SSX_BACKEND={d}")),
+            .map_or_else(String::new, |d| format!("   forced backend={d}")),
     );
 
     h(&mut o, "Screen capture");
@@ -1100,6 +1108,10 @@ pub fn render(r: &Report, style: Style) -> String {
 
 /// `ssx doctor`.
 pub fn run(app: &App, args: &DoctorArgs) -> CliResult<()> {
+    if args.export_profile {
+        out_line(&export_profile());
+        return Ok(());
+    }
     let report = gather(app)?;
     if args.json {
         out_line(&serde_json::to_string_pretty(&report)?);

@@ -18,7 +18,10 @@ EXIT CODES:
 
 ENVIRONMENT:
   SSX_CONFIG_DIR     relocate settings and data (config in DIR, data in DIR/data)
-  SSX_BACKEND        force the capture backend: windows, wayland, portal or x11
+  KIELBOX_BACKEND_CAPTURE  force the capture backend(s): windows, wayland, portal, x11
+                     (comma-separated for an order; SSX_BACKEND is the deprecated alias)
+  KIELBOX_BACKEND_HOTKEYS  force the hotkey strategies: global-hotkey, portal, sway-config,
+                     hyprland-config, gnome-gsettings, kde-shortcuts, cli-only
   SSX_EDITOR_UI      path of the image-editor-ui helper used by `edit` and --edit (or `none`)
   SSX_OVERLAY        path of the screenshot-overlay helper used by `capture region` (or `none`)
   SSX_APP            path of the screenshot-app daemon that `cli daemon start` launches
@@ -69,7 +72,7 @@ pub struct GlobalArgs {
     /// Use this directory for settings and data instead of the default (like `SSX_CONFIG_DIR`)
     #[arg(long, value_name = "DIR", global = true)]
     pub config_dir: Option<PathBuf>,
-    /// Force a capture backend: windows, wayland, portal or x11 (like `SSX_BACKEND`)
+    /// Force a capture backend: windows, wayland, portal or x11 (like `KIELBOX_BACKEND_CAPTURE`)
     #[arg(long, value_name = "NAME", global = true)]
     pub backend: Option<String>,
     /// When to colour output
@@ -130,6 +133,12 @@ pub enum Command {
         #[command(subcommand)]
         cmd: HotkeysCmd,
     },
+    /// Bring settings over from another tool (read-only on its side)
+    Import {
+        /// What to import.
+        #[command(subcommand)]
+        cmd: ImportCmd,
+    },
     /// File-manager right-click entries
     Shell {
         /// What to do.
@@ -147,6 +156,48 @@ pub enum Command {
     /// Print the man page (roff) to stdout
     #[command(hide = true)]
     Man,
+}
+
+// ---- import ------------------------------------------------------------------------------
+
+/// `cli import ...`.
+#[derive(Debug, Subcommand)]
+pub enum ImportCmd {
+    /// Import hotkeys, uploaders, secrets, settings and history from ShareX
+    #[command(
+        long_about = "Import an existing ShareX setup: hotkeys become workflows, custom uploaders become \
+                      .sxcu destinations, Amazon S3 becomes an [uploaders.*] table with its keys in the \
+                      OS credential store, and History.json/History.db entries go into the history.\n\n\
+                      ShareX's files are only read. A report of what is mapped, skipped and why is \
+                      printed first; nothing changes until you confirm. Running it again only adds \
+                      what is new."
+    )]
+    Sharex(ImportSharexArgs),
+}
+
+/// `cli import sharex`.
+#[derive(Debug, Args)]
+pub struct ImportSharexArgs {
+    /// The ShareX settings folder (holding ApplicationConfig.json), or a folder with
+    /// PersonalPath.cfg; default: the installed ShareX's PersonalPath.cfg, else
+    /// Documents\ShareX
+    #[arg(long, value_name = "DIR")]
+    pub path: Option<PathBuf>,
+    /// Only print the report; change nothing
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Apply without asking
+    #[arg(short, long, conflicts_with = "dry_run")]
+    pub yes: bool,
+    /// Move hotkeys already bound to Kielbox workflows to the imported ones
+    #[arg(long)]
+    pub take_hotkeys: bool,
+    /// Do not import the ShareX history
+    #[arg(long)]
+    pub no_history: bool,
+    /// Print the report as JSON
+    #[arg(long)]
+    pub json: bool,
 }
 
 // ---- capture -----------------------------------------------------------------------------
@@ -846,6 +897,10 @@ pub struct DoctorArgs {
     /// Print the report as JSON
     #[arg(long)]
     pub json: bool,
+    /// Print only the detected desktop-session profile and backend plan as redacted JSON
+    /// (for bug reports and test fixtures)
+    #[arg(long, conflicts_with = "json")]
+    pub export_profile: bool,
 }
 
 #[cfg(test)]

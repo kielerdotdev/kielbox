@@ -63,6 +63,9 @@ fn setup(e: impl std::fmt::Display) -> Failure {
 /// X11 keysyms the overlay reacts to.
 mod ks {
     pub const SPACE: u32 = 0x20;
+    pub const BACKSPACE: u32 = 0xff08;
+    pub const DELETE: u32 = 0xffff;
+    pub const KP_DELETE: u32 = 0xff9f;
     pub const TAB: u32 = 0xff09;
     pub const ISO_LEFT_TAB: u32 = 0xfe20;
     pub const RETURN: u32 = 0xff0d;
@@ -95,6 +98,7 @@ pub(crate) fn key_from_keysym(sym: u32) -> (Key, bool) {
         ks::ISO_LEFT_TAB => return (Key::Tab, true),
         ks::RETURN | ks::KP_ENTER => Key::Enter,
         ks::ESCAPE => Key::Escape,
+        ks::BACKSPACE | ks::DELETE | ks::KP_DELETE => Key::Delete,
         ks::LEFT | ks::KP_LEFT => Key::Left,
         ks::UP | ks::KP_UP => Key::Up,
         ks::RIGHT | ks::KP_RIGHT => Key::Right,
@@ -664,6 +668,8 @@ mod tests {
         assert_eq!(key_from_keysym(0xffe9), (Key::Alt, false));
         assert_eq!(key_from_keysym(0x43), (Key::Char('c'), false), "capital C");
         assert_eq!(key_from_keysym(0x63), (Key::Char('c'), false));
+        assert_eq!(key_from_keysym(0xffff), (Key::Delete, false));
+        assert_eq!(key_from_keysym(0xff08), (Key::Delete, false), "BackSpace");
         assert_eq!(key_from_keysym(0xffbe), (Key::Other, false), "F1");
     }
 

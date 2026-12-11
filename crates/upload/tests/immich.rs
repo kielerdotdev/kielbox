@@ -654,3 +654,47 @@ async fn wrappers_forward_check() {
     let local = upload::local::LocalUploader::noop();
     assert!(local.check(&key_ctx()).await.unwrap().is_none());
 }
+
+// ---- proxy ----
+
+#[tokio::test]
+async fn a_manual_proxy_carries_the_check_and_the_upload() {
+    // The mock plays the proxy (it answers absolute-form requests); nothing resolves the
+    // server's own name, so only the proxy can answer.
+    let proxy = MockServer::start().await;
+    mount_version(&proxy, 1, 140).await;
+    mount_me(&proxy, 200, &me(true, "null", "")).await;
+    Mock::given(method("POST"))
+        .and(path("/api/assets"))
+        .and(header_is("x-immich-share-key", KEY))
+        .respond_with(
+            ResponseTemplate::new(201).set_body_string(r#"{"id":"asset-1","status":"created"}"#),
+        )
+        .expect(1)
+        .mount(&proxy)
+        .await;
+    let config = upload::ProxyConfig {
+        mode: upload::ProxyMode::Manual,
+        url: proxy.uri(),
+        ..upload::ProxyConfig::default()
+    };
+    let http = upload::http::client_builder_with(&config.resolve(None).unwrap())
+        .unwrap()
+        .build()
+        .unwrap();
+    let store = InMemorySecretStore::new();
+    store.set("immich-key", KEY).unwrap();
+    let ctx = UploadContext::new(http).with_secrets(Arc::new(store));
+    let up = ImmichUploader::new(ImmichConfig::share_key("http://immich.invalid:2283", "immich-key"))
+        .unwrap();
+    let report = up.check(&ctx).await.unwrap().expect("immich supports check");
+    assert!(report.summary.contains("album \"Trip\""), "{}", report.summary);
+    let result = up.upload(&png(), &ctx).await.unwrap();
+    assert!(result.url.starts_with("http://immich.invalid:2283/"), "{}", result.url);
+    let reqs = proxy.received_requests().await.unwrap();
+    assert_no_secret_in_urls(&reqs);
+    assert!(
+        reqs.iter().all(|r| header(r, "host").as_deref() == Some("immich.invalid:2283")),
+        "every request was meant for the Immich server"
+    );
+}

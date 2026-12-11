@@ -20,6 +20,13 @@ pub enum SelectMode {
     Monitor,
     /// Click a window (hover-highlighted).
     Window,
+    /// Screen ruler: drag a rectangle to measure it, or hover to measure the runs of similar
+    /// colour through the pointer (the wheel changes the tolerance). Ends with
+    /// [`OverlayOutcome::Measured`].
+    Ruler,
+    /// Screen colour picker: the loupe follows the pointer (or the arrow keys); a click,
+    /// Enter or Space ends with [`OverlayOutcome::ColorPicked`].
+    ColorPicker,
 }
 
 /// How UI furniture (handles, text, loupe) is sized.
@@ -83,6 +90,14 @@ pub struct OverlayOptions {
     pub timeout_ms: Option<u64>,
     /// Backend override.
     pub backend: BackendPreference,
+    /// Rectangle mode: Shift+press or `M` adds further regions, confirmed as
+    /// [`SelectionShape::Regions`]. Off for callers that need one rectangle (screencasts).
+    #[serde(default = "multi_region_default")]
+    pub multi_region: bool,
+}
+
+const fn multi_region_default() -> bool {
+    true
 }
 
 impl Default for OverlayOptions {
@@ -99,6 +114,7 @@ impl Default for OverlayOptions {
             ui_scale: UiScale::Auto,
             timeout_ms: None,
             backend: BackendPreference::Auto,
+            multi_region: true,
         }
     }
 }
@@ -126,6 +142,9 @@ pub enum SelectionShape {
     Ellipse,
     /// Closed polygon (desktop pixels); the rectangle is its bounding box.
     Freeform(Vec<Point>),
+    /// Several rectangles (desktop pixels); the rectangle is their bounding box and the
+    /// pixels between them are outside the selection (multi-region capture).
+    Regions(Vec<Rect>),
 }
 
 /// A confirmed region.
@@ -149,6 +168,7 @@ impl Selection {
             SelectionShape::Rect => true,
             SelectionShape::Ellipse => crate::model::geometry::in_ellipse(self.rect, p),
             SelectionShape::Freeform(pts) => crate::model::geometry::in_polygon(pts, p),
+            SelectionShape::Regions(rects) => rects.iter().any(|r| r.contains(p)),
         }
     }
 
@@ -156,6 +176,10 @@ impl Selection {
     /// for cropping a frame to the shape.
     pub fn mask(&self) -> Vec<u8> {
         use crate::model::geometry::{ellipse_span, polygon_spans};
+        if let SelectionShape::Regions(rects) = &self.shape {
+            let size = (self.rect.width, self.rect.height);
+            return crate::model::regions::coverage_mask(rects, self.rect, size);
+        }
         let (w, h) = (self.rect.width as usize, self.rect.height as usize);
         let mut out = vec![0u8; w * h];
         let x0 = i64::from(self.rect.x);
@@ -165,6 +189,7 @@ impl Selection {
                 SelectionShape::Rect => vec![(x0, x0 + w as i64)],
                 SelectionShape::Ellipse => ellipse_span(self.rect, y).into_iter().collect(),
                 SelectionShape::Freeform(pts) => polygon_spans(pts, y),
+                SelectionShape::Regions(_) => Vec::new(),
             };
             for (a, b) in spans {
                 let (a, b) =
@@ -192,6 +217,71 @@ impl PickedColor {
     }
 }
 
+/// How a [`Measurement`] was taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MeasureKind {
+    /// A dragged rectangle; `start` is the corner the drag began at.
+    Drag,
+    /// The horizontal and vertical runs of similar colour through a pixel.
+    Edges,
+}
+
+/// A ruler measurement in virtual-desktop physical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Measurement {
+    /// Measured rectangle (for [`MeasureKind::Edges`], the bounding box of both runs).
+    pub rect: Rect,
+    /// Corner (edge coordinates) the measurement starts at.
+    pub start: Point,
+    /// Opposite corner (edge coordinates); `end - start` is the signed extent.
+    pub end: Point,
+    /// How it was taken.
+    pub kind: MeasureKind,
+}
+
+impl Measurement {
+    /// Length of the diagonal in pixels.
+    pub fn diagonal(&self) -> f64 {
+        f64::from(self.rect.width).hypot(f64::from(self.rect.height))
+    }
+
+    /// Angle of the drag from `start` to `end` in degrees, counter-clockwise from the
+    /// positive x axis (screen y grows downwards, so dragging up-right is positive).
+    /// `0.0` for edge measurements.
+    pub fn angle_degrees(&self) -> f64 {
+        if self.kind == MeasureKind::Edges {
+            return 0.0;
+        }
+        let dx = f64::from(self.end.x) - f64::from(self.start.x);
+        let dy = f64::from(self.end.y) - f64::from(self.start.y);
+        if dx == 0.0 && dy == 0.0 { 0.0 } else { (-dy).atan2(dx).to_degrees() }
+    }
+
+    /// Lines shown next to the measurement in the overlay.
+    pub fn label_lines(&self) -> Vec<String> {
+        let mut lines = vec![format!("{} x {} px", self.rect.width, self.rect.height)];
+        if self.kind == MeasureKind::Drag {
+            lines.push(format!("diag {:.1} px", self.diagonal()));
+            lines.push(format!("angle {:.1} deg", self.angle_degrees()));
+        }
+        lines
+    }
+
+    /// One-line text for the clipboard, e.g. `120 x 80 px, diagonal 144.2 px, angle 33.7°`.
+    pub fn summary(&self) -> String {
+        match self.kind {
+            MeasureKind::Drag => format!(
+                "{} x {} px, diagonal {:.1} px, angle {:.1}°",
+                self.rect.width,
+                self.rect.height,
+                self.diagonal(),
+                self.angle_degrees()
+            ),
+            MeasureKind::Edges => format!("{} x {} px", self.rect.width, self.rect.height),
+        }
+    }
+}
+
 /// How the overlay ended.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum OverlayOutcome {
@@ -201,8 +291,10 @@ pub enum OverlayOutcome {
     Window(WindowInfo),
     /// A monitor was picked (monitor mode).
     Monitor(Monitor),
-    /// `C` was pressed over a pixel.
+    /// `C` was pressed over a pixel, or a pixel was picked in colour-picker mode.
     ColorPicked(PickedColor),
+    /// A ruler measurement was confirmed.
+    Measured(Measurement),
     /// Escape, right-click on an empty overlay, or timeout.
     Cancelled,
 }
@@ -249,6 +341,28 @@ mod tests {
     }
 
     #[test]
+    fn measurement_maths_and_text() {
+        let m = Measurement {
+            rect: Rect::new(10, 20, 30, 40),
+            start: Point::new(10, 60),
+            end: Point::new(40, 20),
+            kind: MeasureKind::Drag,
+        };
+        assert!((m.diagonal() - 50.0).abs() < 1e-9);
+        // Dragged right and up: 40 up over 30 right.
+        assert!((m.angle_degrees() - 53.130_102).abs() < 1e-4);
+        assert_eq!(m.summary(), "30 x 40 px, diagonal 50.0 px, angle 53.1°");
+        assert_eq!(m.label_lines().len(), 3);
+        let down_left = Measurement { start: Point::new(40, 20), end: Point::new(10, 60), ..m };
+        assert!((down_left.angle_degrees() + 126.869_898).abs() < 1e-4);
+        let edges = Measurement { kind: MeasureKind::Edges, ..m };
+        assert_eq!(edges.summary(), "30 x 40 px");
+        assert_eq!(edges.angle_degrees(), 0.0);
+        let json = serde_json::to_string(&OverlayOutcome::Measured(m)).unwrap();
+        assert_eq!(serde_json::from_str::<OverlayOutcome>(&json).unwrap(), OverlayOutcome::Measured(m));
+    }
+
+    #[test]
     fn colour_hex_and_options_round_trip() {
         let c = PickedColor { point: Point::new(1, 2), rgb: [0x0a, 0xff, 0x00] };
         assert_eq!(c.hex(), "#0aff00");
@@ -259,5 +373,25 @@ mod tests {
         };
         let json = serde_json::to_string(&o).unwrap();
         assert_eq!(serde_json::from_str::<OverlayOptions>(&json).unwrap(), o);
+        // Options from a helper built before `multi_region` existed still parse.
+        let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
+        old.as_object_mut().unwrap().remove("multi_region");
+        let parsed: OverlayOptions = serde_json::from_value(old).unwrap();
+        assert!(parsed.multi_region);
+    }
+
+    #[test]
+    fn multi_region_selection_contains_and_masks_only_its_regions() {
+        let parts = vec![Rect::new(0, 0, 2, 1), Rect::new(3, 1, 1, 1)];
+        let sel = Selection {
+            rect: Rect::new(0, 0, 4, 2),
+            shape: SelectionShape::Regions(parts),
+            snapped_window: None,
+        };
+        assert!(sel.contains(Point::new(1, 0)) && sel.contains(Point::new(3, 1)));
+        assert!(!sel.contains(Point::new(2, 0)) && !sel.contains(Point::new(0, 1)));
+        assert_eq!(sel.mask(), vec![255, 255, 0, 0, 0, 0, 0, 255]);
+        let json = serde_json::to_string(&sel).unwrap();
+        assert_eq!(serde_json::from_str::<Selection>(&json).unwrap(), sel);
     }
 }

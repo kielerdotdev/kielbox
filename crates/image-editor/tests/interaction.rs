@@ -264,7 +264,7 @@ fn arrow_endpoint_and_balloon_tail_handles() {
     s.set_tool(Tool::Arrow);
     drag(&mut s, (20.0, 20.0), (120.0, 20.0), NONE);
     let hs = s.handles();
-    assert_eq!(hs.len(), 2);
+    assert_eq!(hs.len(), 3, "two ends and the bend handle");
     drag(&mut s, (120.0, 20.0), (120.0, 90.0), NONE);
     let ObjectKind::Arrow(a) = &s.document().objects()[0].kind else { panic!() };
     assert_eq!((a.a, a.b), (p(20.0, 20.0), p(120.0, 90.0)));
@@ -894,4 +894,182 @@ fn insert_image_from_encoded_bytes_and_stickers() {
     s.undo();
     s.undo();
     assert!(s.document().objects().is_empty());
+}
+
+#[test]
+fn dragging_the_bend_handle_curves_a_line_through_the_pointer_and_undoes() {
+    let mut s = session();
+    s.set_tool(Tool::Line);
+    drag(&mut s, (20.0, 100.0), (220.0, 100.0), NONE);
+    let bend = s.handles().into_iter().find(|h| h.kind == HandleKind::Endpoint(2)).unwrap();
+    assert_eq!(bend.pos, p(120.0, 100.0), "straight lines show the handle at the middle");
+    let steps = s.history().undo_len();
+    drag(&mut s, (120.0, 100.0), (120.0, 40.0), NONE);
+    assert_eq!(s.history().undo_len(), steps + 1, "a bend is one undo step");
+    let ObjectKind::Line(l) = &s.document().objects()[0].kind else { panic!() };
+    let c = l.control.expect("curved");
+    let mid = image_editor::object::quad_point(l.a, c, l.b, 0.5);
+    assert!(mid.distance(p(120.0, 40.0)) < 1e-3, "curve passes under the pointer: {mid:?}");
+    // The curve's bounds and hit area follow the bend, not the chord.
+    let o = &s.document().objects()[0];
+    assert!(o.bounds().y <= 40.5);
+    assert!(o.hit_test(p(120.0, 40.0), 1.0));
+    assert!(!o.hit_test(p(120.0, 100.0), 1.0), "the chord is no longer the line");
+    // The handle now sits on the curve.
+    let bend = s.handles().into_iter().find(|h| h.kind == HandleKind::Endpoint(2)).unwrap();
+    assert!(bend.pos.distance(p(120.0, 40.0)) < 1e-3);
+    // Moving the line moves the bend with it.
+    s.set_tool(Tool::Select);
+    // (70, 55) is on the curve at t = 0.25, away from every handle.
+    drag(&mut s, (70.0, 55.0), (80.0, 65.0), NONE);
+    let ObjectKind::Line(l2) = &s.document().objects()[0].kind else { panic!() };
+    assert_eq!(l2.control.unwrap(), c + p(10.0, 10.0));
+    s.undo();
+    s.undo();
+    let ObjectKind::Line(l3) = &s.document().objects()[0].kind else { panic!() };
+    assert_eq!(l3.control, None);
+    // Dragging the bend handle back onto the chord straightens it.
+    s.redo();
+    let bend = s.handles().into_iter().find(|h| h.kind == HandleKind::Endpoint(2));
+    let bend = bend.unwrap_or_else(|| {
+        s.select(&[s.document().objects()[0].id]);
+        s.handles().into_iter().find(|h| h.kind == HandleKind::Endpoint(2)).unwrap()
+    });
+    drag(&mut s, (bend.pos.x, bend.pos.y), (120.0, 100.5), NONE);
+    let ObjectKind::Line(l4) = &s.document().objects()[0].kind else { panic!() };
+    assert_eq!(l4.control, None);
+}
+
+#[test]
+fn curved_arrows_round_trip_and_old_projects_load_straight() {
+    let mut s = session();
+    s.set_tool(Tool::Arrow);
+    drag(&mut s, (20.0, 150.0), (200.0, 150.0), NONE);
+    let bend = s.handles().into_iter().find(|h| h.kind == HandleKind::Endpoint(2)).unwrap();
+    drag(&mut s, (bend.pos.x, bend.pos.y), (110.0, 60.0), NONE);
+    let json = image_editor::project::to_json(s.document()).unwrap();
+    assert!(json.contains("\"control\""));
+    let back = image_editor::project::from_json(&json).unwrap();
+    assert_eq!(back.objects(), s.document().objects());
+    let old = r#"{"type":"arrow","a":{"x":1,"y":2},"b":{"x":30,"y":2}}"#;
+    let k: ObjectKind = serde_json::from_str(old).unwrap();
+    let ObjectKind::Arrow(a) = k else { panic!() };
+    assert_eq!(a.control, None);
+    let straight = serde_json::to_string(&ObjectKind::Arrow(a)).unwrap();
+    assert!(!straight.contains("control"), "straight arrows serialise as before: {straight}");
+}
+
+#[test]
+fn smart_eraser_covers_text_with_the_surrounding_colour() {
+    let bg = [200, 220, 240, 255];
+    let mut f = image_effects::solid_frame(120, 60, bg);
+    for y in 25..35usize {
+        for x in 30..90usize {
+            if (x / 3) % 2 == 0 {
+                f.data_mut()[(y * 120 + x) * 4..(y * 120 + x) * 4 + 4].copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+    }
+    let mut s = EditorSession::new(image_editor::Document::new(f).unwrap());
+    s.set_tool(Tool::SmartEraser);
+    drag(&mut s, (25.0, 20.0), (95.0, 40.0), NONE);
+    assert_eq!(types(&s), ["smart_erase"]);
+    let out = s.render(&image_editor::RenderOptions::default());
+    for (x, y) in [(30, 25), (45, 30), (89, 34)] {
+        assert_eq!(image_effects::get_pixel(&out, x, y), bg, "({x},{y})");
+    }
+    // It is an ordinary object: undoable, and the base pixels are untouched.
+    assert_eq!(image_effects::get_pixel(s.document().base(), 30, 25), [0, 0, 0, 255]);
+    s.undo();
+    assert!(s.document().objects().is_empty());
+    // A click without a drag creates nothing.
+    s.pointer_down(p(10.0, 10.0), NONE, None);
+    s.pointer_up(p(10.0, 10.0), NONE);
+    assert!(s.document().objects().is_empty());
+}
+
+#[test]
+fn auto_expand_grows_the_canvas_in_the_same_undo_step() {
+    let mut s = session();
+    s.set_auto_expand(Some(image_editor::AutoExpand { margin: 16, background: None }));
+    s.set_tool(Tool::Rectangle);
+    drag(&mut s, (250.0, 150.0), (340.0, 230.0), NONE);
+    let pad = s.document().canvas().padding;
+    assert!(pad.right >= 40 + 16 && pad.bottom >= 30 + 16, "{pad:?}");
+    assert_eq!((pad.left, pad.top), (0, 0));
+    assert_eq!(s.history().undo_len(), 1, "drawing and growing are one step");
+    let canvas = image_editor::RectF::from(s.document().canvas_rect());
+    assert!(canvas.contains(p(340.0 + 16.0, 230.0 + 16.0)));
+    // Moving it back inside does not shrink the canvas; moving past the left edge grows it.
+    s.set_tool(Tool::Select);
+    drag(&mut s, (250.0, 170.0), (-40.0, 170.0), NONE);
+    let pad2 = s.document().canvas().padding;
+    assert!(pad2.left > 0 && pad2.right == pad.right, "{pad2:?}");
+    assert_eq!(s.history().undo_len(), 2);
+    s.undo();
+    assert_eq!(s.document().canvas().padding, pad);
+    s.undo();
+    assert_eq!(s.document().canvas().padding, image_editor::Padding::default());
+    assert!(s.document().objects().is_empty());
+    s.redo();
+    assert_eq!(s.document().canvas().padding, pad);
+
+    // Off by default: the canvas stays put.
+    let mut t = session();
+    t.set_tool(Tool::Rectangle);
+    drag(&mut t, (250.0, 150.0), (340.0, 230.0), NONE);
+    assert_eq!(t.document().canvas().padding, image_editor::Padding::default());
+}
+
+#[test]
+fn auto_expand_can_set_a_transparent_background_and_covers_text() {
+    let mut s = session();
+    s.set_auto_expand(Some(image_editor::AutoExpand {
+        margin: 8,
+        background: Some(image_editor::Fill::None),
+    }));
+    s.set_tool(Tool::Text);
+    s.pointer_down(p(280.0, 10.0), NONE, None);
+    s.pointer_up(p(280.0, 10.0), NONE);
+    s.text_insert("a fairly long label");
+    s.commit_text_edit();
+    let c = s.document().canvas();
+    assert!(c.padding.right > 8, "{:?}", c.padding);
+    assert_eq!(c.background, image_editor::Fill::None);
+    assert_eq!(s.history().undo_len(), 1);
+    let out = s.render(&image_editor::RenderOptions::default());
+    let (w, _) = s.document().canvas_size();
+    assert_eq!(image_effects::get_pixel(&out, (w - 1) as i32, 199)[3], 0, "new area is transparent");
+}
+
+#[test]
+fn smart_padding_uses_the_edge_colour() {
+    let mut s = EditorSession::new(
+        image_editor::Document::new(image_effects::solid_frame(40, 30, [12, 34, 56, 255])).unwrap(),
+    );
+    s.smart_padding(image_editor::Padding::uniform(10)).unwrap();
+    assert_eq!(s.document().canvas_size(), (60, 50));
+    let out = s.render(&image_editor::RenderOptions::default());
+    assert_eq!(image_effects::get_pixel(&out, 2, 2), [12, 34, 56, 255]);
+    s.undo();
+    assert_eq!(s.document().canvas_size(), (40, 30));
+}
+
+#[test]
+fn presets_apply_as_one_step_and_keep_annotations_on_the_picture() {
+    use image_effects::{Effect, EffectPreset};
+    let mut s = session();
+    s.set_tool(Tool::Rectangle);
+    drag(&mut s, (10.0, 10.0), (50.0, 50.0), NONE);
+    let preset = EffectPreset::new(
+        "frame",
+        vec![Effect::Border { width: 5, color: [0, 0, 0, 255] }, Effect::Grayscale],
+    );
+    let steps = s.history().undo_len();
+    s.apply_preset(&preset).unwrap();
+    assert_eq!(s.history().undo_len(), steps + 1);
+    assert_eq!(s.document().image_size(), (310, 210));
+    assert_eq!(only_rect(&s).x, 15.0, "annotation shifted with the border");
+    s.undo();
+    assert_eq!(s.document().image_size(), (300, 200));
 }

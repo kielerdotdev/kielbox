@@ -104,7 +104,9 @@ rejected.
 `XDG_SESSION_TYPE`, `WAYLAND_DISPLAY`, `DISPLAY`, `SWAYSOCK` and
 `HYPRLAND_INSTANCE_SIGNATURE` and returns ordered `Strategy` candidates (e.g. GNOME on
 Wayland: `[Portal, GnomeGsettings]`). It is a pure function of an environment snapshot, so
-it is unit-tested with a fixture matrix.
+it is unit-tested with a fixture matrix. The detection and planning live in the shared
+`session` crate (capture uses the same profile); `KIELBOX_BACKEND_HOTKEYS` overrides the
+order.
 
 ## What was verified how
 

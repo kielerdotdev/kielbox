@@ -246,11 +246,18 @@ pub const fn image_only(s: AfterCapture) -> bool {
     )
 }
 
-/// After-upload steps that can be added (`RunCommand` starts empty).
-pub fn upload_step_kinds() -> [AfterUpload; 7] {
+/// Template a new `copy_text` step starts with (the first preset).
+pub fn default_copy_text_template() -> String {
+    workflows::workflow::COPY_TEXT_PRESETS[0].1.to_owned()
+}
+
+/// After-upload steps that can be added (`RunCommand` starts empty, `CopyText` with the first
+/// preset).
+pub fn upload_step_kinds() -> [AfterUpload; 8] {
     [
         AfterUpload::CopyUrl,
         AfterUpload::CopyShortUrl,
+        AfterUpload::CopyText { template: default_copy_text_template() },
         AfterUpload::OpenUrl,
         AfterUpload::ShortenUrl,
         AfterUpload::ShowQrCode,
@@ -264,6 +271,7 @@ pub fn upload_step_label(s: &AfterUpload) -> &'static str {
     match s {
         AfterUpload::CopyUrl => "Copy URL",
         AfterUpload::CopyShortUrl => "Copy short URL",
+        AfterUpload::CopyText { .. } => "Copy formatted text",
         AfterUpload::OpenUrl => "Open URL in browser",
         AfterUpload::ShortenUrl => "Shorten URL",
         AfterUpload::ShowQrCode => "Show QR code",
@@ -277,6 +285,9 @@ pub fn upload_step_blurb(s: &AfterUpload) -> &'static str {
     match s {
         AfterUpload::CopyUrl => "Copy the current URL (the short one after Shorten URL).",
         AfterUpload::CopyShortUrl => "Copy a shortened URL, shortening first if needed.",
+        AfterUpload::CopyText { .. } => {
+            "Copy text built from a template, such as a Markdown or BBCode image link."
+        }
         AfterUpload::OpenUrl => "Open the URL in the default browser.",
         AfterUpload::ShortenUrl => "Later steps then see the short URL.",
         AfterUpload::ShowQrCode => "Show a QR code for the URL.",
@@ -306,11 +317,15 @@ pub fn addable_capture_steps(w: &Workflow) -> Vec<AfterCapture> {
         .collect()
 }
 
-/// The after-upload steps that can still be added (`run_command` can be added repeatedly).
+/// The after-upload steps that can still be added (`run_command` and `copy_text` can be
+/// added repeatedly).
 pub fn addable_upload_steps(w: &Workflow) -> Vec<AfterUpload> {
     upload_step_kinds()
         .into_iter()
-        .filter(|s| matches!(s, AfterUpload::RunCommand { .. }) || !w.after_upload.contains(s))
+        .filter(|s| {
+            matches!(s, AfterUpload::RunCommand { .. } | AfterUpload::CopyText { .. })
+                || !w.after_upload.contains(s)
+        })
         .collect()
 }
 
@@ -515,15 +530,17 @@ mod tests {
     #[test]
     fn run_command_can_be_added_repeatedly_but_other_upload_steps_once() {
         let mut w = Workflow::default();
-        assert_eq!(addable_upload_steps(&w).len(), 7);
+        assert_eq!(addable_upload_steps(&w).len(), 8);
         w.after_upload = vec![
             AfterUpload::CopyUrl,
             AfterUpload::RunCommand { program: "x".into(), args: vec![] },
+            AfterUpload::CopyText { template: default_copy_text_template() },
         ];
         let add = addable_upload_steps(&w);
-        assert_eq!(add.len(), 6);
+        assert_eq!(add.len(), 7);
         assert!(!add.contains(&AfterUpload::CopyUrl));
         assert!(add.iter().any(|s| matches!(s, AfterUpload::RunCommand { .. })));
+        assert!(add.iter().any(|s| matches!(s, AfterUpload::CopyText { .. })));
     }
 
     #[test]

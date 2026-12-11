@@ -45,6 +45,8 @@ mod hdr;
 #[cfg_attr(not(windows), allow(dead_code, reason = "used only by the Windows glue"))]
 mod pixels;
 #[cfg_attr(not(windows), allow(dead_code, reason = "used only by the Windows glue"))]
+mod targets;
+#[cfg_attr(not(windows), allow(dead_code, reason = "used only by the Windows glue"))]
 mod topology;
 
 #[cfg(windows)]
@@ -55,6 +57,8 @@ mod dda;
 mod display;
 #[cfg(windows)]
 mod gdi;
+#[cfg(windows)]
+mod scroll_input;
 #[cfg(windows)]
 mod sys;
 #[cfg(windows)]
@@ -69,3 +73,5 @@ mod backend;
 pub use backend::WindowsCapture;
 #[cfg(windows)]
 pub use display::ensure_per_monitor_dpi_aware;
+#[cfg(windows)]
+pub use scroll_input::{EscapeWatch, ScrollInput};

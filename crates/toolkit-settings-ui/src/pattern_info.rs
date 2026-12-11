@@ -209,6 +209,7 @@ pub fn preview_paths(
             unknown: workflows::pattern::UnknownTokens::Keep,
             max_name_len: (general.max_file_name_len > 0).then_some(general.max_file_name_len),
             max_title_len: (general.max_title_len > 0).then_some(general.max_title_len),
+            ..RenderOptions::default()
         },
     };
     let save_dir = general.resolve_save_dir();

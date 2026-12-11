@@ -147,6 +147,7 @@ impl State {
             image: output.image.clone(),
             preview: None,
             files: output.files.clone(),
+            ocr: None,
         };
         // Keep the generated result available for retry if publication fails.
         self.save_failed = false;
@@ -223,12 +224,31 @@ impl State {
         self.job_error = None;
         self.save_failed = false;
     }
+    #[cfg(test)]
+    pub(crate) fn set_result_for_test(&mut self, output: util::Output) {
+        self.result = Some(output);
+    }
     pub(crate) fn busy(&self) -> bool {
         self.job.is_some() || !self.retired_workers.is_empty()
     }
     /// Capture integrations must retain this ticket and return it with the selected pixels.
     pub fn capture_ticket(&self) -> (u64, util::Tool) {
         (self.generation, self.tool)
+    }
+    /// A colour picked on the frozen screen: shows it in the Color picker if that is still
+    /// the open tool from `ticket`, and converts it.
+    pub(crate) fn show_picked_color(
+        &mut self,
+        ticket: (u64, util::Tool),
+        hex: String,
+        wake: rune::Waker,
+    ) {
+        if self.capture_ticket() != ticket || !self.open || self.job.is_some() {
+            return;
+        }
+        self.text = TextEdit::new(&hex);
+        self.input_changed();
+        self.run(wake);
     }
     pub fn accept_capture(
         &mut self,
@@ -266,7 +286,8 @@ impl State {
                             .with(|source| source.capture_desktop(&Default::default()))
                             .map_err(|e| e.to_string())?;
                         let monitors = capturer.monitors().unwrap_or_default();
-                        let Some(frame) = select_frozen_region(frame, monitors)? else {
+                        let windows = snap_targets(&capturer);
+                        let Some(frame) = select_frozen_region(frame, monitors, windows)? else {
                             return Err("Capture cancelled.".into());
                         };
                         let request = util::Request {
@@ -629,6 +650,30 @@ pub fn view(s: &AppState) -> El {
                     ),
             );
         }
+        // The ruler has no form: it opens straight onto the frozen screen.
+        if index == 0 && (query.is_empty() || "screen ruler".contains(&query)) {
+            any = true;
+            section = section.child(
+                row()
+                    .key("tools-ruler")
+                    .role("button")
+                    .label("Screen ruler")
+                    .focusable(true)
+                    .h(32.0)
+                    .px(10.0)
+                    .gap(10.0)
+                    .center_y()
+                    .radius(6.0)
+                    .hover(theme::white(0.05))
+                    .on_press(|s: &mut AppState| crate::rune_screen_tools::ruler(s))
+                    .child(theme::glyph(&icons::RULER, 17.0, c(theme::T3)))
+                    .child(
+                        rune::text("Screen ruler")
+                            .font(rune::TextStyle::new(13.5, 440.0).lh(18.0))
+                            .color(c(theme::T1)),
+                    ),
+            );
+        }
         if any {
             let slot = if index == 4 { 0 } else { index };
             let stack = std::mem::replace(&mut stacks[slot], col());
@@ -690,11 +735,12 @@ fn capture_utility(s: &mut AppState) {
                 s.page = ui::Page::Tools;
                 Ok(())
             };
+            let windows = snap_targets(&capturer);
             if crate::rune_shot::supports_inline_capture(&frame, &monitors) {
-                crate::rune_shot::begin_for_utility(&overlay, frame, folder, monitors, complete);
+                crate::rune_shot::begin_for_utility(&overlay, frame, folder, monitors, windows, complete);
             } else {
                 let app = app.ok_or("The utility window is unavailable.")?;
-                let Some(frame) = select_frozen_region(frame, monitors)? else {
+                let Some(frame) = select_frozen_region(frame, monitors, windows)? else {
                     return Ok(JobResult::Notice("Capture cancelled.".into()));
                 };
                 let path = save_screenshot(&folder, &frame)?;
@@ -943,6 +989,15 @@ fn tool_page(s: &AppState) -> El {
                 .build(),
         );
     }
+    if tool == util::Tool::Color {
+        input = input.child(
+            Btn::new("utility-pick-screen", "Pick from screen")
+                .icon(&icons::PICKER)
+                .disabled(t.job.is_some())
+                .on(|s, _| crate::rune_screen_tools::pick_color(s))
+                .build(),
+        );
+    }
     let text_label = match tool {
         util::Tool::Color => Some("Color (#RRGGBB or #RRGGBBAA)"),
         util::Tool::QrEncode => Some("Text or URL"),
@@ -1150,6 +1205,9 @@ fn tool_page(s: &AppState) -> El {
                 .selectable(true),
         );
     }
+    if let Some(ocr) = t.result.as_ref().and_then(|o| o.ocr.as_ref()) {
+        output_box = output_box.child(ocr_lines(ocr));
+    }
     if let Some(output) = &t.result
         && output.image.is_some()
     {
@@ -1294,6 +1352,60 @@ fn tool_page(s: &AppState) -> El {
 
 /// Treemap colours from the design, cycled over the largest entries.
 const TINTS: [u32; 5] = [0x3987e5, 0x9085e9, 0x199e70, 0xd95926, 0xd55181];
+
+/// Most lines listed under an OCR result; the full text stays above.
+const OCR_LINES_SHOWN: usize = 200;
+
+/// The engine, why the offline engine was not used, and one row per recognised line
+/// with its confidence and position in the source image.
+fn ocr_lines(ocr: &util::Recognized) -> El {
+    let mut list = col().key("ocr-lines").w_full().gap(4.0);
+    let mut head = format!("{} · {} lines", ocr.engine.label(), ocr.lines.len());
+    if ocr.lines.len() > OCR_LINES_SHOWN {
+        head.push_str(&format!(" (first {OCR_LINES_SHOWN} listed)"));
+    }
+    list = list.child(theme::small(head));
+    if let Some(reason) = &ocr.fallback_reason {
+        list = list.child(theme::small(reason.clone()).wrap());
+    }
+    for (i, line) in ocr.lines.iter().take(OCR_LINES_SHOWN).enumerate() {
+        let (x0, y0, x1, y1) = line.bbox.bounds();
+        let confidence = line
+            .confidence
+            .map_or_else(|| "  –".to_owned(), |c| format!("{:>3.0}%", c * 100.));
+        list = list.child(
+            row()
+                .key(format!("ocr-line-{i}"))
+                .w_full()
+                .gap(10.0)
+                .child(
+                    rune::text(confidence)
+                        .font(theme::MONO)
+                        .color(c(theme::T2)),
+                )
+                .child(
+                    rune::text(line.text.clone())
+                        .font(theme::MONO)
+                        .color(c(theme::T1))
+                        .wrap()
+                        .selectable(true)
+                        .grow(1.0),
+                )
+                .child(
+                    rune::text(format!(
+                        "{:.0},{:.0} {:.0}×{:.0}",
+                        x0,
+                        y0,
+                        x1 - x0,
+                        y1 - y0
+                    ))
+                    .font(theme::MONO)
+                    .color(c(theme::T2)),
+                ),
+        );
+    }
+    list
+}
 
 pub fn disk_view(s: &AppState) -> El {
     let d = &s.disk;
@@ -1689,23 +1801,27 @@ pub(crate) fn choose_screenshot_window(s: &mut AppState) {
             None,
             toolkit::services::LastRegionStore::none(),
         );
-        let windows = capturer
-            .with(|source| source.windows())
-            .map(|windows| {
-                windows
-                    .into_iter()
-                    .filter(|window| !window.minimized && !window.title.is_empty())
-                    .filter(|window| {
-                        !window.app_name.as_deref().is_some_and(|app| {
-                            app.eq_ignore_ascii_case("kielbox.exe")
-                                || app.eq_ignore_ascii_case("desktop.exe")
-                        })
-                    })
-                    .collect()
-            })
-            .map_err(|error| error.to_string());
+        let windows = capturable_windows(&capturer);
         Ok(JobResult::WindowTargets(revision, windows))
     });
+}
+
+/// Visible, titled windows other than Kielbox's own.
+#[cfg(windows)]
+pub(crate) fn capturable_windows(
+    capturer: &toolkit::services::ScreenCapturer,
+) -> Result<Vec<toolkit::types::WindowInfo>, String> {
+    capturer.with(|source| source.windows()).map_err(|e| e.to_string()).map(|windows| {
+        windows
+            .into_iter()
+            .filter(|window| !window.minimized && !window.title.is_empty())
+            .filter(|window| {
+                !window.app_name.as_deref().is_some_and(|app| {
+                    app.eq_ignore_ascii_case("kielbox.exe") || app.eq_ignore_ascii_case("desktop.exe")
+                })
+            })
+            .collect()
+    })
 }
 
 #[cfg(windows)]
@@ -1723,6 +1839,8 @@ pub(crate) fn screenshot_with_window(
     let folder = s.preferences.folder.clone();
     let overlay = s.shot.clone();
     let consent = crate::rune_uploads::capture_consent(s);
+    // Without a remembered region, "Last region" asks for one like Region does.
+    let last_region = s.last_region.filter(|_| target == CaptureTarget::LastRegion);
     s.screenshot_pending = s.try_job(move || {
         let result = (|| {
             let capturer = toolkit::services::ScreenCapturer::detect(
@@ -1743,15 +1861,21 @@ pub(crate) fn screenshot_with_window(
                     }
                 })
                 .map_err(|error| error.to_string())?;
+            if let Some(rect) = last_region {
+                let frame = last_region_frame(&frame, rect)?;
+                return save_screenshot(&folder, &frame)
+                    .map(|path| ScreenshotResult::Saved(path, consent));
+            }
             if matches!(target, CaptureTarget::Region | CaptureTarget::LastRegion) {
                 let monitors = capturer.monitors().unwrap_or_default();
                 if let Some(overlay) = overlay
                     && crate::rune_shot::supports_inline_capture(&frame, &monitors)
                 {
-                    crate::rune_shot::begin(&overlay, frame, folder, monitors, consent);
+                    let windows = snap_targets(&capturer);
+                    crate::rune_shot::begin(&overlay, frame, folder, monitors, windows, consent);
                     return Ok(ScreenshotResult::OverlayOpened);
                 }
-                return match select_frozen_region(frame, monitors)? {
+                return match select_frozen_region(frame, monitors, snap_targets(&capturer))? {
                     Some(frame) => Ok(ScreenshotResult::Region(frame, folder, consent)),
                     None => Ok(ScreenshotResult::Cancelled),
                 };
@@ -1801,15 +1925,49 @@ pub(crate) enum RegionDelivery {
     SaveAs(PathBuf),
 }
 
+/// Windows, client areas and controls the multi-display picker snaps to. Best effort: a
+/// failed enumeration only loses snapping.
+#[cfg(windows)]
+fn snap_targets(
+    capturer: &toolkit::services::ScreenCapturer,
+) -> Vec<toolkit::types::WindowInfo> {
+    capturer.with(|source| source.snap_targets()).unwrap_or_default()
+}
+
+/// Crops the frozen desktop to a selection from the multi-display overlay. A multi-region
+/// selection keeps only its regions; the rest of the bounding box becomes transparent.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn masked_selection(
+    frame: &toolkit::types::Frame,
+    selection: &screenshot_overlay::Selection,
+) -> Result<toolkit::types::Frame, String> {
+    use screenshot_overlay::{SelectionShape, model::regions};
+    let mut crop = frame.crop_desktop(selection.rect).map_err(|e| e.to_string())?;
+    let SelectionShape::Regions(parts) = &selection.shape else {
+        return Ok(crop);
+    };
+    if !matches!(crop.format(), toolkit::types::PixelFormat::Rgba8 | toolkit::types::PixelFormat::Bgra8) {
+        crop = crop.into_rgba8().map_err(|e| e.to_string())?;
+    }
+    let (w, h, stride) = (crop.width(), crop.height(), crop.stride());
+    let mask = regions::coverage_mask(parts, selection.rect, (w, h));
+    if regions::apply_coverage_rgba8(crop.data_mut(), w, h, stride, &mask, regions::REGION_FILL) {
+        Ok(crop)
+    } else {
+        Err("Could not combine the selected regions; try selecting them again.".into())
+    }
+}
+
 #[cfg(windows)]
 fn select_frozen_region(
     frame: toolkit::types::Frame,
     monitors: Vec<toolkit::types::Monitor>,
+    windows: Vec<toolkit::types::WindowInfo>,
 ) -> Result<Option<toolkit::types::Frame>, String> {
     let input = screenshot_overlay::OverlayInput {
         desktop: frame.clone(),
         monitors,
-        windows: vec![],
+        windows,
         options: screenshot_overlay::OverlayOptions {
             show_loupe: false,
             dim: 0.35,
@@ -1817,17 +1975,28 @@ fn select_frozen_region(
         },
     };
     match screenshot_overlay::select(input).map_err(|e| e.to_string())? {
-        screenshot_overlay::OverlayOutcome::Selected(selection) => frame
-            .crop_desktop(selection.rect)
-            .map(Some)
-            .map_err(|e| e.to_string()),
+        screenshot_overlay::OverlayOutcome::Selected(selection) => {
+            masked_selection(&frame, &selection).map(Some)
+        }
         _ => Ok(None),
     }
 }
 
+/// The remembered region cut from a fresh desktop capture (both in desktop pixels).
+pub(crate) fn last_region_frame(
+    desktop: &toolkit::types::Frame,
+    rect: toolkit::types::Rect,
+) -> Result<toolkit::types::Frame, String> {
+    let region = rect
+        .intersect(desktop.rect())
+        .filter(|r| r.width >= 2 && r.height >= 2)
+        .ok_or("The last region is no longer on screen. Capture a new region.")?;
+    desktop.crop_desktop(region).map_err(|e| e.to_string())
+}
+
 #[tracing::instrument(skip_all, name = "desktop.save_screenshot") ]
 
-fn save_screenshot(
+pub(crate) fn save_screenshot(
     folder: &std::path::Path,
     frame: &toolkit::types::Frame,
 ) -> Result<std::path::PathBuf, String> {
@@ -1847,6 +2016,39 @@ fn save_screenshot(
 mod utility_form_tests {
     use super::*;
     #[test]
+    fn multi_display_multi_region_selection_is_masked_transparent() {
+        use screenshot_overlay::{Selection, SelectionShape};
+        use toolkit::types::{Frame, Point, Rect};
+        let mut desktop = Frame::from_rgba8(40, 30, vec![200; 40 * 30 * 4]).unwrap();
+        desktop.origin = Point::new(-20, -10);
+        let parts = vec![Rect::new(-20, -10, 2, 2), Rect::new(-16, -8, 2, 2)];
+        let selection = Selection {
+            rect: Rect::new(-20, -10, 6, 4),
+            shape: SelectionShape::Regions(parts),
+            snapped_window: None,
+        };
+        let frame = masked_selection(&desktop, &selection).unwrap();
+        assert_eq!((frame.width(), frame.height()), (6, 4));
+        let alpha = |x: usize, y: usize| frame.data()[(y * 6 + x) * 4 + 3];
+        assert_eq!((alpha(0, 0), alpha(1, 1), alpha(4, 2), alpha(5, 3)), (200, 200, 200, 200));
+        assert_eq!((alpha(3, 0), alpha(0, 3), alpha(2, 2)), (0, 0, 0), "gaps are transparent");
+        let plain = Selection { shape: SelectionShape::Rect, ..selection };
+        assert!(masked_selection(&desktop, &plain).unwrap().data().iter().all(|v| *v == 200));
+    }
+    #[test]
+    fn last_region_is_cut_from_the_desktop_in_desktop_pixels() {
+        use toolkit::types::{Frame, Point, Rect};
+        let mut desktop = Frame::from_rgba8(40, 30, (0..40 * 30 * 4).map(|i| i as u8).collect())
+            .unwrap();
+        desktop.origin = Point::new(-20, -10);
+        let frame = last_region_frame(&desktop, Rect::new(-15, -5, 10, 8)).unwrap();
+        assert_eq!(frame.rect(), Rect::new(-15, -5, 10, 8));
+        let clipped = last_region_frame(&desktop, Rect::new(10, 10, 50, 50)).unwrap();
+        assert_eq!(clipped.rect(), Rect::new(10, 10, 10, 10), "clipped to the desktop");
+        assert!(last_region_frame(&desktop, Rect::new(100, 100, 10, 10)).is_err());
+        assert!(last_region_frame(&desktop, Rect::new(19, 0, 5, 5)).is_err(), "1 px left");
+    }
+    #[test]
     fn failed_save_keeps_output_and_cancelled_workers_remain_owned() {
         let mut state = State::default();
         state.result = Some(util::Output {
@@ -1854,6 +2056,7 @@ mod utility_form_tests {
             image: None,
             preview: None,
             files: vec![],
+            ocr: None,
         });
         let (tx, rx) = mpsc::sync_channel(1);
         tx.send(Err("destination exists".into())).unwrap();

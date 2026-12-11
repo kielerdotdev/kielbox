@@ -9,7 +9,9 @@
 use image_types::{Point, Rect};
 
 use super::geometry::{bounding_points, coalesce, inflate_i64, ring, subtract};
-use super::scene::{Cutout, Scene, crosshair_strips, decor_pad};
+use super::scene::{
+    Cutout, Scene, crosshair_strips, decor_pad, edges_bounds, measure_line_bounds,
+};
 
 /// Maximum number of rectangles returned; more than this costs more in per-rect overhead
 /// than it saves in area.
@@ -43,6 +45,13 @@ pub fn between(old: Option<&Scene>, new: &Scene) -> Vec<Rect> {
 
     // Borders and handles of both selection and highlight.
     let pad = decor_pad(old.ui_scale.max(new.ui_scale));
+
+    // Multi-region cut-outs: bright interior plus outline, only for regions that changed.
+    if old.regions != new.regions || scale_changed {
+        let grow = |r: &Rect| inflate_i64(*r, i64::from(pad));
+        d.extend(old.regions.iter().filter(|r| scale_changed || !new.regions.contains(r)).map(grow));
+        d.extend(new.regions.iter().filter(|r| scale_changed || !old.regions.contains(r)).map(grow));
+    }
     let decor = |s: &Scene, which: fn(&Scene) -> Option<Rect>, d: &mut Vec<Rect>| {
         if let Some(r) = which(s) {
             d.extend(ring(r, pad, pad));
@@ -90,6 +99,16 @@ pub fn between(old: Option<&Scene>, new: &Scene) -> Vec<Rect> {
         if let Some(p) = new.crosshair {
             d.extend(crosshair_strips(p, new.ui_scale, new.bounds));
         }
+    }
+
+    // Ruler guides.
+    if old.measure_line != new.measure_line || scale_changed {
+        d.extend(old.measure_line.map(|(a, b)| measure_line_bounds(a, b, old.ui_scale)));
+        d.extend(new.measure_line.map(|(a, b)| measure_line_bounds(a, b, new.ui_scale)));
+    }
+    if old.edges != new.edges || scale_changed {
+        d.extend(old.edges.as_ref().map(|e| edges_bounds(e, old.ui_scale)));
+        d.extend(new.edges.as_ref().map(|e| edges_bounds(e, new.ui_scale)));
     }
 
     // Label and loupe boxes.

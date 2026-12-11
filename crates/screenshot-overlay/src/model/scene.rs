@@ -7,6 +7,7 @@
 
 use image_types::{Point, Rect, Size};
 
+pub use super::geometry::EdgeSpans;
 use super::geometry::{Handle, clamp_inside, inflate_i64};
 
 /// Width and height of one glyph of the built-in bitmap font.
@@ -81,6 +82,8 @@ pub struct Scene {
     pub cutout: Cutout,
     /// Committed or in-progress selection rectangle.
     pub selection: Option<Rect>,
+    /// Multi-region capture: further bright rectangles (outlined, no handles).
+    pub regions: Vec<Rect>,
     /// Draw resize handles on `selection`.
     pub handles: bool,
     /// Handle currently being dragged.
@@ -91,6 +94,10 @@ pub struct Scene {
     pub highlight: Option<Rect>,
     /// Crosshair guides through this pixel.
     pub crosshair: Option<Point>,
+    /// Ruler: the measured diagonal, from the corner the drag started at (edge coordinates).
+    pub measure_line: Option<(Point, Point)>,
+    /// Ruler: runs of similar colour through the pointer.
+    pub edges: Option<EdgeSpans>,
     /// Text label.
     pub label: Option<LabelScene>,
     /// Magnifier.
@@ -107,11 +114,14 @@ impl Scene {
             ui_scale: 1.0,
             cutout: Cutout::Rect,
             selection: None,
+            regions: Vec::new(),
             handles: false,
             active_handle: None,
             freeform: Vec::new(),
             highlight: None,
             crosshair: None,
+            measure_line: None,
+            edges: None,
             label: None,
             loupe: None,
             cursor: CursorHint::Crosshair,
@@ -206,6 +216,24 @@ pub fn crosshair_strips(p: Point, ui_scale: f32, bounds: Rect) -> Vec<Rect> {
     let v =
         super::geometry::rect_from_edges(x - t, i64::from(bounds.y), x + t + 1, bounds.bottom());
     vec![h, v]
+}
+
+/// Area a ruler diagonal of thickness `text_scale(ui_scale)` can touch.
+pub fn measure_line_bounds(a: Point, b: Point, ui_scale: f32) -> Rect {
+    let pad = i64::from(2 * text_scale(ui_scale) + 1);
+    let (x0, x1) = (i64::from(a.x.min(b.x)), i64::from(a.x.max(b.x)));
+    let (y0, y1) = (i64::from(a.y.min(b.y)), i64::from(a.y.max(b.y)));
+    super::geometry::rect_from_edges(x0 - pad, y0 - pad, x1 + pad + 1, y1 + pad + 1)
+}
+
+/// Area the edge-run guides (lines plus end ticks) can touch.
+pub fn edges_bounds(e: &EdgeSpans, ui_scale: f32) -> Rect {
+    inflate_i64(e.rect(), i64::from(edge_tick(ui_scale) + 2 * text_scale(ui_scale) + 1))
+}
+
+/// Half-length of the ticks that end an edge run.
+pub fn edge_tick(ui_scale: f32) -> u32 {
+    4 * text_scale(ui_scale)
 }
 
 /// Bounding rectangle of everything that decorates `selection` (border and handles).

@@ -109,7 +109,7 @@ impl Tool {
                 "Extract a PNG video frame at the timestamp in seconds using installed FFmpeg."
             }
             Self::Ocr => {
-                "Extract text locally with Windows OCR. Requires an installed Windows OCR language pack."
+                "Extract text locally with the offline OCR engine (PaddleOCR models), or Windows OCR when the engine is not installed. Lists each line with its confidence."
             }
             Self::QrEncode => {
                 "Create a QR image from text or a URL. Copy or save the generated image."
@@ -147,6 +147,37 @@ pub struct Output {
     pub image: Option<std::sync::Arc<Frame>>,
     pub preview: Option<(u32, u32, Vec<u8>)>,
     pub files: Vec<PathBuf>,
+    /// Text lines with positions, for OCR results.
+    pub ocr: Option<Recognized>,
+}
+
+pub use ::ocr::{OcrLine, Point as OcrPoint, Quad as OcrQuad};
+
+/// Which engine produced an OCR result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OcrEngine {
+    /// PaddleOCR models through ONNX Runtime.
+    Offline,
+    /// `Windows.Media.Ocr`, used when the offline engine is not installed.
+    Windows,
+}
+
+impl OcrEngine {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Offline => "Offline OCR (PaddleOCR)",
+            Self::Windows => "Windows OCR",
+        }
+    }
+}
+
+/// OCR lines in reading order, in source-image pixel coordinates.
+#[derive(Clone, Debug)]
+pub struct Recognized {
+    pub engine: OcrEngine,
+    pub lines: Vec<OcrLine>,
+    /// Why the offline engine was not used, when it was not.
+    pub fallback_reason: Option<String>,
 }
 impl Output {
     fn text(text: impl Into<String>) -> Self {
@@ -155,6 +186,7 @@ impl Output {
             image: None,
             preview: None,
             files: vec![],
+            ocr: None,
         }
     }
     fn image(frame: Frame) -> Self {
@@ -397,7 +429,12 @@ pub fn run_with_frame(r: Request, frame: Option<Frame>, cancel: &CancelToken) ->
             Output::image(fx::resize(&f, w, h, fx::ResizeFilter::Lanczos3)?)
         }
         Tool::VideoConvert | Tool::VideoThumbnail => video(&r, cancel)?,
-        Tool::Ocr => Output::text(extract_text(&image()?, false, cancel)?),
+        Tool::Ocr => {
+            let recognized = recognize(&image()?, cancel)?;
+            let mut o = Output::text(recognized_text(&recognized));
+            o.ocr = Some(recognized);
+            o
+        }
         Tool::QrEncode => Output::image(crate::core::workflow::QrCodeRenderer.render(&r.text)?),
         Tool::QrDecode => Output::text(extract_text(&image()?, true, cancel)?),
         Tool::Hash => Output::text(hashes(&r.files, &r.text, cancel)?),
@@ -428,7 +465,7 @@ pub fn run_with_frame(r: Request, frame: Option<Frame>, cancel: &CancelToken) ->
 pub fn extract_text(f: &Frame, qr: bool, cancel: &CancelToken) -> Result<String> {
     cancel.check()?;
     if !qr {
-        return ocr(f);
+        return Ok(recognized_text(&recognize(f, cancel)?));
     }
     let rgba = image::RgbaImage::from_raw(f.width(), f.height(), f.data().to_vec())
         .context("Invalid image")?;
@@ -809,25 +846,94 @@ fn video_args(
             _ => "gif",
         };
         ensure!(ext == expected, "Output extension must be .{expected}");
-        match mode{0=>args.extend(["-map","0:v:0","-map","0:a?","-c:v","libx264","-preset","veryfast","-crf","20","-pix_fmt","yuv420p","-vf","scale=trunc(iw/2)*2:trunc(ih/2)*2","-c:a","aac","-movflags","+faststart"].map(String::from)),1=>args.extend(["-map","0:v:0","-map","0:a?","-c:v","libvpx-vp9","-row-mt","1","-crf","32","-b:v","0","-c:a","libopus"].map(String::from)),_=>args.extend(["-an".into(),"-filter_complex".into(),format!("fps={},scale='min({},iw)':-1:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse",a.clamp(1,30),b.clamp(32,1920))])};
+        match mode{0=>args.extend(["-map","0:v:0","-map","0:a?","-c:v","libx264","-preset","veryfast","-crf","20","-pix_fmt","yuv420p","-vf","scale=trunc(iw/2)*2:trunc(ih/2)*2","-c:a","aac","-movflags","+faststart"].map(String::from)),1=>args.extend(["-map","0:v:0","-map","0:a?","-c:v","libvpx-vp9","-row-mt","1","-crf","32","-b:v","0","-c:a","libopus"].map(String::from)),_=>args.extend(["-an".into(),"-filter_complex".into(),gif_filter(a,b)])};
         args.extend(["-threads".into(), "2".into()]);
     }
     args.push(output.to_string_lossy().into_owned());
     Ok(args)
 }
+/// One-pass GIF graph. The palette favors pixels that change between frames
+/// (`stats_mode=diff`), so moving content such as a cursor or text is not starved
+/// by a static background. `diff_mode=rectangle` re-dithers only the changed
+/// rectangle of each frame, which keeps static areas stable (no crawling
+/// dither noise) and lets the GIF muxer store small frame deltas.
+fn gif_filter(fps: u32, max_width: u32) -> String {
+    format!(
+        "fps={},scale='min({},iw)':-1:flags=lanczos,split[a][b];\
+         [a]palettegen=max_colors=256:stats_mode=diff[p];\
+         [b][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle",
+        fps.clamp(1, 30),
+        max_width.clamp(32, 1920)
+    )
+}
+fn recognized_text(r: &Recognized) -> String {
+    let text = ::ocr::join_lines(&r.lines);
+    if text.is_empty() {
+        "No text found".into()
+    } else {
+        text
+    }
+}
+
+/// Runs OCR on a worker thread. The offline engine is used when it is installed (it is
+/// loaded on the first call); otherwise Windows OCR on Windows, and a "not installed"
+/// error elsewhere.
+pub fn recognize(f: &Frame, cancel: &CancelToken) -> Result<Recognized> {
+    cancel.check()?;
+    let reason = match ::ocr::engine::shared() {
+        Ok(engine) => {
+            let pixels = packed_rgba(f)?;
+            let img = ::ocr::Rgba::new(&pixels, f.width() as usize, f.height() as usize)?;
+            match engine.recognize(img, &|| cancel.is_cancelled()) {
+                Ok(result) => {
+                    return Ok(Recognized {
+                        engine: OcrEngine::Offline,
+                        lines: result.lines,
+                        fallback_reason: None,
+                    });
+                }
+                Err(::ocr::OcrError::Cancelled) => {
+                    cancel.check()?;
+                    bail!("OCR cancelled");
+                }
+                Err(e) => e.to_string(),
+            }
+        }
+        Err(e) => e.to_string(),
+    };
+    cancel.check()?;
+    tracing::info!(%reason, "offline OCR unavailable");
+    let mut r = system_ocr(f, &reason)?;
+    r.fallback_reason = Some(reason);
+    Ok(r)
+}
+
+fn packed_rgba(f: &Frame) -> Result<Vec<u8>> {
+    let f = f.clone().into_rgba8()?;
+    let row = f.width() as usize * 4;
+    let mut out = Vec::with_capacity(row * f.height() as usize);
+    for y in 0..f.height() {
+        out.extend_from_slice(&f.row(y)[..row]);
+    }
+    Ok(out)
+}
+
 #[cfg(windows)]
-fn ocr(f: &Frame) -> Result<String> {
+fn system_ocr(f: &Frame, _offline: &str) -> Result<Recognized> {
     use windows::{
         Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap},
-        Media::Ocr::OcrEngine,
+        Media::Ocr::OcrEngine as WinOcr,
         Storage::Streams::DataWriter,
     };
-    let engine = OcrEngine::TryCreateFromUserProfileLanguages()
-        .context("Install a Windows OCR language pack")?;
-    let max = OcrEngine::MaxImageDimension()?;
+    let engine = WinOcr::TryCreateFromUserProfileLanguages().context(
+        "Install the offline OCR models (see docs/OCR.md) or a Windows OCR language pack",
+    )?;
+    let max = WinOcr::MaxImageDimension()?;
     let (w, h) = fit(f.width(), f.height(), max, max);
-    let f = fx::resize(f, w, h, fx::ResizeFilter::Bilinear)?;
-    let mut bytes = f.into_data();
+    let scale_x = f.width() as f32 / w as f32;
+    let scale_y = f.height() as f32 / h as f32;
+    let f = fx::resize(f, w, h, fx::ResizeFilter::Bilinear)?.into_rgba8()?;
+    let mut bytes = packed_rgba(&f)?;
     for p in bytes.as_chunks_mut::<4>().0 {
         p.swap(0, 2);
     }
@@ -842,11 +948,42 @@ fn ocr(f: &Frame) -> Result<String> {
         BitmapAlphaMode::Ignore,
     )?;
     let result = engine.RecognizeAsync(&bitmap)?.get()?;
-    Ok(result.Text()?.to_string())
+    let mut lines = vec![];
+    for (row, line) in result.Lines()?.into_iter().enumerate() {
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for word in line.Words()? {
+            let r = word.BoundingRect()?;
+            x0 = x0.min(r.X);
+            y0 = y0.min(r.Y);
+            x1 = x1.max(r.X + r.Width);
+            y1 = y1.max(r.Y + r.Height);
+        }
+        let bbox = if x0 <= x1 {
+            OcrQuad::from_rect(
+                x0 * scale_x,
+                y0 * scale_y,
+                (x1 - x0) * scale_x,
+                (y1 - y0) * scale_y,
+            )
+        } else {
+            OcrQuad::default()
+        };
+        lines.push(OcrLine {
+            text: line.Text()?.to_string(),
+            bbox,
+            confidence: None,
+            row,
+        });
+    }
+    Ok(Recognized {
+        engine: OcrEngine::Windows,
+        lines,
+        fallback_reason: None,
+    })
 }
 #[cfg(not(windows))]
-fn ocr(_: &Frame) -> Result<String> {
-    bail!("Local OCR is currently supported on Windows")
+fn system_ocr(_: &Frame, offline: &str) -> Result<Recognized> {
+    bail!("{offline}. See docs/OCR.md to install the models and ONNX Runtime")
 }
 
 #[cfg(test)]
@@ -876,6 +1013,36 @@ mod tests {
         save_new(&path, b"first").unwrap();
         assert!(save_new(&path, b"second").is_err());
         assert_eq!(fs::read(path).unwrap(), b"first");
+    }
+    #[test]
+    fn ocr_lines_join_by_row_and_missing_engine_is_reported() {
+        let line = |text: &str, row| OcrLine {
+            text: text.into(),
+            bbox: OcrQuad::from_rect(0., 0., 1., 1.),
+            confidence: Some(0.9),
+            row,
+        };
+        let r = Recognized {
+            engine: OcrEngine::Offline,
+            lines: vec![line("a", 0), line("b", 0), line("c", 1)],
+            fallback_reason: None,
+        };
+        assert_eq!(recognized_text(&r), "a b\nc");
+        assert_eq!(
+            recognized_text(&Recognized { lines: vec![], ..r }),
+            "No text found"
+        );
+        // Without models or runtime the offline engine reports why, and off Windows
+        // (no system OCR to fall back to) that reason is the error.
+        if cfg!(not(windows)) && ::ocr::engine::status().is_err() {
+            let frame = fx::solid_frame(8, 8, [255; 4]);
+            let err = run_with_frame(request(Tool::Ocr), Some(frame), &CancelToken::new())
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains("OCR engine not installed"), "{err}");
+            assert!(err.contains("docs/OCR.md"), "{err}");
+        }
     }
     #[test]
     fn hash_vectors_compare_and_never_change_input() {
@@ -976,5 +1143,53 @@ mod tests {
         assert!(args.contains(&"0:a?".into()) && args.contains(&"-n".into()));
         assert!(args.windows(2).any(|a| a == ["-threads", "2"]));
         assert!(video_args(Path::new("in.mkv"), Path::new("out.gif"), false, 0, 0, 0).is_err());
+    }
+    #[test]
+    fn gif_graph_uses_difference_palette_and_rectangle_dithering() {
+        let args =
+            video_args(Path::new("in.mp4"), Path::new("out.gif"), false, 2, 99, 4000).unwrap();
+        let graph = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
+        assert!(graph.starts_with("fps=30,scale='min(1920,iw)'"), "{graph}");
+        assert!(graph.contains("palettegen=max_colors=256:stats_mode=diff[p]"));
+        assert!(graph.contains("paletteuse=dither=sierra2_4a:diff_mode=rectangle"));
+        assert!(!graph.contains(char::is_whitespace), "{graph}");
+        assert!(args.contains(&"-an".into()));
+    }
+    /// Runs only where FFmpeg is installed: a real conversion through the graph.
+    #[test]
+    fn gif_conversion_produces_an_animated_gif_when_ffmpeg_is_available() {
+        let ffmpeg = |args: &[&str]| {
+            std::process::Command::new("ffmpeg")
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+        };
+        if !ffmpeg(&["-version"]).is_ok_and(|s| s.success()) {
+            eprintln!("skipping: ffmpeg is not on PATH");
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let input = d.path().join("in.mp4");
+        let source = input.to_string_lossy().into_owned();
+        assert!(ffmpeg(&["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+            "testsrc2=size=160x90:rate=10:duration=1", "-pix_fmt", "yuv420p", &source])
+            .unwrap()
+            .success());
+        let output = d.path().join("out.gif");
+        let mut r = request(Tool::VideoConvert);
+        r.files = vec![input];
+        r.output = Some(output.clone());
+        r.mode = 2;
+        r.a = 10;
+        r.b = 120;
+        let result = run(r, &CancelToken::new()).unwrap();
+        assert_eq!(result.files, vec![output.clone()]);
+        let bytes = fs::read(&output).unwrap();
+        assert!(bytes.starts_with(b"GIF89a"));
+        let frames = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes))
+            .map(|d| image::AnimationDecoder::into_frames(d).count())
+            .unwrap();
+        assert!(frames >= 5, "{frames} frames");
     }
 }

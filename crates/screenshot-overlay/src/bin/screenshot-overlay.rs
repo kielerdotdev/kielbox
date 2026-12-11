@@ -3,7 +3,7 @@
 //! * No arguments: reads a request on stdin, shows the overlay, writes one JSON line with the
 //!   outcome on stdout (see `screenshot_overlay::protocol`). This is how the library's
 //!   `select_via_helper` uses it.
-//! * `--demo [WxH] [--mode rect|ellipse|freeform|monitor|window]`: shows the overlay over a
+//! * `--demo [WxH] [--mode rect|ellipse|freeform|monitor|window|ruler|color]`: shows the overlay over a
 //!   synthetic desktop in this process and prints the outcome, for manual verification on a
 //!   real compositor (see the README checklists).
 
@@ -28,6 +28,8 @@ fn demo(args: &[String]) -> ExitCode {
                     Some("monitor") => SelectMode::Monitor,
                     Some("window") => SelectMode::Window,
                     Some("rect") => SelectMode::Rect,
+                    Some("ruler") => SelectMode::Ruler,
+                    Some("color" | "colour") => SelectMode::ColorPicker,
                     other => {
                         eprintln!("unknown --mode {other:?}");
                         return ExitCode::from(64);

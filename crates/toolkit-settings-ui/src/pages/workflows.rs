@@ -1,13 +1,16 @@
 //! Workflows: create, duplicate, delete and reorder workflows, and edit what each one does.
 
 use egui::{Color32, RichText, Ui};
-use workflows::settings::{AfterUpload, Settings, Severity, Workflow, builtin_workflows};
+use workflows::settings::{
+    AfterUpload, ImageFormatKind, Settings, Severity, Workflow, builtin_workflows,
+};
 use image_editor_ui::{
     icons::Icon,
     ui::{theme, widgets::input_style},
 };
 
 use super::{Cx, shared::destination_picker};
+use workflows::workflow::COPY_TEXT_PRESETS;
 use crate::{
     hotkey_plan::{Owner, others_using},
     hotkey_widget::hotkey_field,
@@ -220,9 +223,10 @@ fn detail_panel(ui: &mut Ui, st: &mut State, cx: &mut Cx<'_>) {
     };
     let cli_clash = names_of(others_with_cli(&cx.settings.workflows, i));
     let id_clash = names_of(others_with_id(&cx.settings.workflows, i));
-    let (defaults, workflow) = {
+    let (defaults, globals, workflow) = {
         let s = &mut *cx.settings;
-        (s.destinations.clone(), &mut s.workflows[i])
+        let globals = (s.general.clone(), s.capture);
+        (s.destinations.clone(), globals, &mut s.workflows[i])
     };
 
     ui_kit::card(ui, Some("Workflow"), |ui| {
@@ -359,6 +363,8 @@ fn detail_panel(ui: &mut Ui, st: &mut State, cx: &mut Cx<'_>) {
             ui.add_space(2.0);
         }
     });
+
+    overrides_card(ui, &p, workflow, &issues, &globals);
 }
 
 /// "Also used by X" as an error line, when another workflow has the same value.
@@ -547,8 +553,12 @@ fn upload_steps_card(ui: &mut Ui, i: usize, p: &str, w: &mut Workflow, issues: &
                     });
                 });
                 ui_kit::hint(ui, upload_step_blurb(&steps[k]));
-                if let AfterUpload::RunCommand { program, args } = &mut steps[k] {
-                    run_command_editor(ui, program, args);
+                match &mut steps[k] {
+                    AfterUpload::RunCommand { program, args } => {
+                        run_command_editor(ui, program, args);
+                    }
+                    AfterUpload::CopyText { template } => copy_text_editor(ui, (i, k), template),
+                    _ => {}
                 }
                 ui_kit::issue_lines(ui, issues, &format!("{p}.after_upload[{k}]"));
             },
@@ -586,6 +596,158 @@ fn upload_steps_card(ui: &mut Ui, i: usize, p: &str, w: &mut Workflow, issues: &
             });
             menu.inner.response.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Add after-upload step")
+            });
+        });
+    });
+}
+
+fn copy_text_editor(ui: &mut Ui, id: (usize, usize), template: &mut String) {
+    ui.add_space(2.0);
+    egui::Frame::new()
+        .fill(theme::CANVAS_BG)
+        .corner_radius(egui::CornerRadius::same(5))
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            Field::new("Text").show(ui, |ui| {
+                ui_kit::text_input(ui, "Text template", template, "![{file_name}]({url})", 300.0);
+            });
+            Field::new("Preset").show(ui, |ui| {
+                input_style(ui);
+                let current = COPY_TEXT_PRESETS
+                    .iter()
+                    .find(|(_, t)| t == template)
+                    .map_or("Custom", |(label, _)| label);
+                let combo = egui::ComboBox::from_id_salt(("wf-copy-text", id))
+                    .width(220.0)
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        for (label, t) in COPY_TEXT_PRESETS {
+                            if ui.selectable_label(*t == template.as_str(), *label).on_hover_text(*t).clicked() {
+                                *template = (*t).to_owned();
+                            }
+                        }
+                    });
+                combo.response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Text preset")
+                });
+            });
+            let ph: Vec<&str> = RUN_COMMAND_PLACEHOLDERS.iter().map(|(p, _)| *p).collect();
+            ui_kit::hint(
+                ui,
+                &format!(
+                    "One line per file. Placeholders: {}. Write {{{{ and }}}} for literal braces.",
+                    ph.join(" ")
+                ),
+            );
+        });
+}
+
+/// Per-workflow replacements for the global format, naming and capture settings.
+fn overrides_card(
+    ui: &mut Ui,
+    p: &str,
+    w: &mut Workflow,
+    issues: &Issues,
+    (general, capture): &(workflows::settings::General, workflows::settings::CaptureSettings),
+) {
+    let o = &mut w.overrides;
+    ui_kit::card(ui, Some("Overrides"), |ui| {
+        ui_kit::hint(
+            ui,
+            "Settings for this workflow only. Anything left on Global uses the General and Capture pages.",
+        );
+        ui.add_space(6.0);
+        Field::new("Format").issues(issues, &format!("{p}.overrides.image_format")).show(ui, |ui| {
+            if let Some(f) = ui_kit::segmented_row(
+                ui,
+                o.image_format,
+                &[
+                    (None, "Global"),
+                    (Some(ImageFormatKind::Png), "PNG"),
+                    (Some(ImageFormatKind::Jpg), "JPEG"),
+                    (Some(ImageFormatKind::Webp), "WebP"),
+                ],
+            ) {
+                o.image_format = f;
+            }
+        });
+        ui.add_space(3.0);
+        Field::new("Quality")
+            .issues(issues, &format!("{p}.overrides.image_quality"))
+            .help("JPEG only.")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let mut on = o.image_quality.is_some();
+                    if ui_kit::switch(ui, "Override quality", &mut on).changed() {
+                        o.image_quality = on.then_some(general.image_quality);
+                    }
+                    if let Some(q) = &mut o.image_quality {
+                        input_style(ui);
+                        let mut v = u32::from(*q);
+                        let r = ui.add(egui::Slider::new(&mut v, 1..=100).clamping(egui::SliderClamping::Edits));
+                        r.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::WidgetType::Slider, true, "Quality override")
+                        });
+                        if r.changed() {
+                            *q = v.clamp(1, 100) as u8;
+                        }
+                    }
+                });
+            });
+        ui.add_space(3.0);
+        Field::new("Save folder")
+            .issues(issues, &format!("{p}.overrides.save_dir"))
+            .help("Empty uses the global save folder. Type subfolders and the dated folder still apply.")
+            .show(ui, |ui| {
+                let mut d = o.save_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
+                let hint = general.resolve_save_dir().display().to_string();
+                if ui_kit::text_input(ui, "Save folder override", &mut d, &hint, 320.0).changed() {
+                    o.save_dir = (!d.trim().is_empty()).then(|| d.into());
+                }
+            });
+        ui.add_space(3.0);
+        Field::new("File name")
+            .issues(issues, &format!("{p}.overrides.file_name_pattern"))
+            .help("Empty uses the global pattern. Same tokens as on the General page.")
+            .show(ui, |ui| {
+                let mut f = o.file_name_pattern.clone().unwrap_or_default();
+                if ui_kit::text_input(ui, "File name override", &mut f, &general.file_name_pattern, 320.0)
+                    .changed()
+                {
+                    o.file_name_pattern = (!f.trim().is_empty()).then_some(f);
+                }
+            });
+        ui.add_space(3.0);
+        Field::new("Cursor").show(ui, |ui| {
+            if let Some(c) = ui_kit::segmented_row(
+                ui,
+                o.show_cursor,
+                &[(None, "Global"), (Some(true), "Show"), (Some(false), "Hide")],
+            ) {
+                o.show_cursor = c;
+            }
+        });
+        ui.add_space(3.0);
+        Field::new("Delay").issues(issues, &format!("{p}.overrides.delay_ms")).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let mut on = o.delay_ms.is_some();
+                if ui_kit::switch(ui, "Override delay", &mut on).changed() {
+                    o.delay_ms = on.then_some(capture.delay_ms);
+                }
+                if let Some(ms) = &mut o.delay_ms {
+                    input_style(ui);
+                    let r = ui.add(
+                        egui::DragValue::new(ms)
+                            .range(0..=60_000)
+                            .clamp_existing_to_range(false)
+                            .suffix(" ms")
+                            .speed(10.0),
+                    );
+                    r.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::DragValue, true, "Delay override")
+                    });
+                }
             });
         });
     });

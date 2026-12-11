@@ -190,14 +190,18 @@ pub fn outcome_to_picked(outcome: OverlayOutcome) -> Option<Picked> {
         OverlayOutcome::Selected(sel) => {
             let mask = match sel.shape {
                 SelectionShape::Rect => None,
-                SelectionShape::Ellipse | SelectionShape::Freeform(_) => Some(sel.mask()),
+                SelectionShape::Ellipse
+                | SelectionShape::Freeform(_)
+                | SelectionShape::Regions(_) => Some(sel.mask()),
             };
             Some(Picked { rect: sel.rect, mask, window: sel.snapped_window })
         }
         OverlayOutcome::Window(w) => Some(Picked { rect: w.rect, mask: None, window: Some(w) }),
         OverlayOutcome::Monitor(m) => Some(Picked::rect(m.rect)),
         // Colour picking is not enabled for captures; treat a stray answer as "no".
-        OverlayOutcome::ColorPicked(_) | OverlayOutcome::Cancelled => None,
+        OverlayOutcome::ColorPicked(_) | OverlayOutcome::Measured(_) | OverlayOutcome::Cancelled => {
+            None
+        }
     }
 }
 
@@ -432,6 +436,12 @@ mod tests {
         let tri = vec![Point::new(-5, 3), Point::new(14, 3), Point::new(-5, 12)];
         let p = outcome_to_picked(selected(r, SelectionShape::Freeform(tri))).unwrap();
         assert!(p.mask.unwrap().contains(&255));
+
+        // Multi-region: only the regions are covered; the gap between them is not.
+        let parts = vec![Rect::new(-5, 3, 4, 10), Rect::new(11, 3, 4, 10)];
+        let p = outcome_to_picked(selected(r, SelectionShape::Regions(parts))).unwrap();
+        let mask = p.mask.unwrap();
+        assert_eq!((mask[3], mask[4], mask[15], mask[16]), (255, 0, 0, 255));
     }
 
     #[test]

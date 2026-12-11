@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "comment": "Xfce 4.20 on X11 (representative)",
+  "profile": {
+    "os": "linux",
+    "session_type": "x11",
+    "desktop": "xfce",
+    "sandbox": "none",
+    "env": {
+      "XDG_CURRENT_DESKTOP": "XFCE",
+      "XDG_SESSION_TYPE": "x11",
+      "DISPLAY": "<redacted>"
+    },
+    "capabilities": {}
+  },
+  "plan": {
+    "capture": {
+      "backends": [
+        "x11"
+      ]
+    },
+    "hotkeys": {
+      "backends": [
+        "global-hotkey"
+      ]
+    }
+  }
+}

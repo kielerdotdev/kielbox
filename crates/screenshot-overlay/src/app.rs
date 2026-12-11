@@ -11,6 +11,7 @@ use image_types::{Monitor, Rect, WindowInfo};
 
 use crate::error::OverlayError;
 use crate::model::damage;
+use crate::model::geometry::{EdgeSpans, similar_runs};
 use crate::model::events::InputEvent;
 use crate::model::scene::{CursorHint, Scene};
 use crate::model::state::{Finish, FinishShape, ModelConfig, SelectionModel};
@@ -30,6 +31,8 @@ pub struct OverlayApp {
     options: OverlayOptions,
     started: Instant,
     first_frame: Option<Instant>,
+    /// Last edge runs handed to the model (ruler mode).
+    edges: Option<EdgeSpans>,
 }
 
 impl OverlayApp {
@@ -69,6 +72,7 @@ impl OverlayApp {
             options,
             started,
             first_frame: None,
+            edges: None,
         })
     }
 
@@ -121,10 +125,29 @@ impl OverlayApp {
     /// previous call (the whole desktop on the first call). Render them with
     /// [`OverlayApp::render`].
     pub fn begin_frame(&mut self) -> Vec<Rect> {
+        self.measure_edges();
         self.current = self.model.scene();
         let dirty = damage::between(self.prev.as_ref(), &self.current);
         self.prev = Some(self.current.clone());
         dirty
+    }
+
+    /// Ruler: measures the runs of similar colour the model asks for. Only redone when the
+    /// probed pixel or tolerance changed; the scan stays on the monitor under the pointer.
+    fn measure_edges(&mut self) {
+        let Some((at, tolerance)) = self.model.edge_probe() else { return };
+        if self.edges.is_some_and(|e| e.at == at && e.tolerance == tolerance) {
+            return;
+        }
+        let area = self
+            .model
+            .monitors()
+            .iter()
+            .find(|m| m.rect.contains(at))
+            .map_or(self.model.bounds(), |m| m.rect);
+        let renderer = &self.renderer;
+        self.edges = similar_runs(at, tolerance, area, |p| renderer.pixel(p));
+        self.model.set_edge_spans(self.edges);
     }
 
     /// Renders the current scene into `area` of `target`.
@@ -148,6 +171,7 @@ impl OverlayApp {
                     FinishShape::Rect => SelectionShape::Rect,
                     FinishShape::Ellipse => SelectionShape::Ellipse,
                     FinishShape::Freeform(p) => SelectionShape::Freeform(p.clone()),
+                    FinishShape::Regions(r) => SelectionShape::Regions(r.clone()),
                 },
                 snapped_window: window.and_then(|i| self.windows.get(i).cloned()),
             }),
@@ -163,6 +187,7 @@ impl OverlayApp {
                 Some(rgb) => OverlayOutcome::ColorPicked(PickedColor { point: *p, rgb }),
                 None => OverlayOutcome::Cancelled,
             },
+            Finish::Measured(m) => OverlayOutcome::Measured(*m),
         })
     }
 }

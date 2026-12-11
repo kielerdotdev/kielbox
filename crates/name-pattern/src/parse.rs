@@ -138,13 +138,23 @@ pub struct Pattern {
 impl Pattern {
     /// Parses `source`. `%%` is an escaped literal percent sign.
     pub fn parse(source: &str) -> Self {
+        Self::parse_with(source, true)
+    }
+
+    /// Parses `source` the way ShareX's custom uploaders do: `%%` is **not** an escape, so
+    /// `%%y` is a percent sign followed by the year. Everything else is as [`parse`](Self::parse).
+    pub fn parse_sharex(source: &str) -> Self {
+        Self::parse_with(source, false)
+    }
+
+    fn parse_with(source: &str, percent_escape: bool) -> Self {
         let mut nodes = Vec::new();
         let mut literal = String::new();
         let mut rest = source;
         while let Some(pos) = rest.find('%') {
             literal.push_str(&rest[..pos]);
             let after = &rest[pos + 1..];
-            match parse_token(after) {
+            match parse_token(after, percent_escape) {
                 Parsed::Token(tok, used) => {
                     flush(&mut literal, &mut nodes);
                     nodes.push(Node::Token(tok));
@@ -210,8 +220,8 @@ enum Parsed {
 }
 
 /// Parses the text following a `%`.
-fn parse_token(after: &str) -> Parsed {
-    if after.starts_with('%') {
+fn parse_token(after: &str, percent_escape: bool) -> Parsed {
+    if percent_escape && after.starts_with('%') {
         return Parsed::Token(Token::Percent, 1);
     }
     let best =

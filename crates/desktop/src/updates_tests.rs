@@ -509,6 +509,7 @@ fn local_feed_uses_the_same_catalog_stream_hash_and_cache_checks_as_production()
         packages: root.path().join("cache"),
         current_directory: root.path().to_path_buf(),
         source: Source::FileProof(feed.clone()),
+        proxy: Default::default(),
     };
     let cancelled = AtomicBool::new(false);
     let CheckResult::Available(update) = backend.check(&cancelled).unwrap() else {

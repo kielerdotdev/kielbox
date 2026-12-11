@@ -70,6 +70,7 @@ fn kitchen_sink() -> Document {
                 size: 5.0,
                 angle: 30.0,
             },
+            control: None,
         }),
         ObjectKind::Freehand(FreehandShape {
             points: vec![PointF::new(1.0, 1.0), PointF::new(5.5, 9.25), PointF::new(20.0, 3.0)],
@@ -284,4 +285,56 @@ fn colours_serialise_as_hex_and_accept_short_forms() {
     assert_eq!(s.stroke, Color::RED);
     assert_eq!(s.solid_fill(), Some(Color::rgba(0, 255, 0, 128)));
     assert!(serde_json::from_str::<Style>(r#"{"stroke":"red"}"#).is_err());
+}
+
+#[test]
+fn minor_1_curves_and_smart_erase_round_trip_and_the_v1_fixture_has_neither() {
+    use image_editor::object::{LineShape, SmartEraseShape};
+    let mut d = Document::new(sample_frame(64, 48)).unwrap();
+    add(
+        &mut d,
+        Style::default(),
+        ObjectKind::Line(LineShape {
+            a: PointF::new(1.0, 1.0),
+            b: PointF::new(40.0, 1.0),
+            control: Some(PointF::new(20.0, 30.0)),
+        }),
+    );
+    add(
+        &mut d,
+        Style::default(),
+        ObjectKind::Arrow(ArrowShape {
+            a: PointF::new(1.0, 40.0),
+            b: PointF::new(60.0, 40.0),
+            heads: ArrowHeads::default(),
+            control: Some(PointF::new(30.0, 10.0)),
+        }),
+    );
+    add(
+        &mut d,
+        Style::default(),
+        ObjectKind::SmartErase(SmartEraseShape {
+            rect: RectF::new(3.0, 3.0, 12.0, 6.0),
+            mode: image_effects::SmartFill::Stretch,
+        }),
+    );
+    let json = d.to_json().unwrap();
+    let back = Document::from_json(&json).unwrap();
+    assert_eq!(back, d);
+    assert_eq!(back.to_json().unwrap(), json, "byte-stable re-serialisation");
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["minor"], image_editor::project::FORMAT_MINOR);
+    assert_eq!(v["document"]["objects"][2]["kind"]["type"], "smart_erase");
+    // Files written before curves existed load as straight lines/arrows.
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/kitchen_sink_v1.ssxe");
+    let old = project::load(&path).unwrap();
+    for o in old.objects() {
+        match &o.kind {
+            ObjectKind::Line(l) => assert_eq!(l.control, None),
+            ObjectKind::Arrow(a) => assert_eq!(a.control, None),
+            ObjectKind::SmartErase(_) => panic!("not in the v1 fixture"),
+            _ => {}
+        }
+    }
 }

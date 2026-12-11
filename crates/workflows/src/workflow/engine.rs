@@ -21,7 +21,7 @@ use super::{
 use crate::{
     history::EntryKind,
     pattern::{Clock, CounterStore, Env, Rng, SystemClock, SystemEnv, SystemRng},
-    settings::{InputKind, Settings, Workflow},
+    settings::{CaptureSettings, General, InputKind, Settings, Workflow},
 };
 
 /// Injectable sources for file naming (`%i`, `%rn`, time, …).
@@ -154,6 +154,10 @@ pub(super) struct Run<'a> {
     pub batch: bool,
     /// Paths the user handed in; never deleted.
     pub protected: HashSet<PathBuf>,
+    /// `settings.general` with the workflow's overrides applied.
+    pub general: General,
+    /// `settings.capture` with the workflow's overrides applied.
+    pub capture: CaptureSettings,
 }
 
 fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
@@ -342,7 +346,17 @@ impl Engine {
         cancel: &CancelToken,
     ) -> RunReport {
         let mut run =
-            Run { engine: self, wf, svc, sink, cancel, batch: false, protected: HashSet::new() };
+            Run {
+                engine: self,
+                wf,
+                svc,
+                sink,
+                cancel,
+                batch: false,
+                protected: HashSet::new(),
+                general: wf.effective_general(&self.settings.general),
+                capture: wf.effective_capture(&self.settings.capture),
+            };
         sink.event(Event::RunStarted {
             workflow_id: wf.id.clone(),
             workflow_name: wf.name.clone(),
@@ -387,7 +401,7 @@ impl Engine {
                 item.created = true;
                 vec![item]
             }
-            Input::Record { stop } => self.record(run, &stop, run_steps).into_iter().collect(),
+            Input::Record { stop } => Self::record(run, &stop, run_steps).into_iter().collect(),
             Input::Auto => {
                 if let Some(target) = run.wf.input.capture_target() {
                     return self.capture(run, target, run_steps).into_iter().collect();
@@ -436,7 +450,7 @@ impl Engine {
         target: CaptureTarget,
         run_steps: &mut Vec<StepReport>,
     ) -> Option<Item> {
-        let cap = &self.settings.capture;
+        let cap = &run.capture;
         let delay = Duration::from_millis(u64::from(cap.delay_ms));
         let req = CaptureRequest {
             target,
@@ -551,7 +565,6 @@ impl Engine {
     }
 
     fn record(
-        &self,
         run: &Run<'_>,
         stop: &CancelToken,
         run_steps: &mut Vec<StepReport>,
@@ -572,7 +585,7 @@ impl Engine {
                 kind,
                 output_dir: dir,
                 file_stem: stem,
-                include_cursor: self.settings.capture.show_cursor,
+                include_cursor: run.capture.show_cursor,
             };
             let session = run.svc.recorder.start(&req)?;
             // Wait for the user to stop (graceful) or for the run to be cancelled (abort).

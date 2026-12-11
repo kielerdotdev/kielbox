@@ -10,6 +10,9 @@ publish = false
 
 [dependencies]
 image-types.workspace = true
+image-editor.workspace = true
+image-effects.workspace = true
+name-pattern.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -19,10 +22,8 @@ toml = "0.9"
 directories = "6"
 rusqlite = { version = "0.37", features = ["bundled"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
-fs4 = "0.13"
 sha2 = "0.10"
 qrcode = { version = "0.14", default-features = false }
-unicode-segmentation = "1"
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]

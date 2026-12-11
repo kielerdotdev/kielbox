@@ -4,7 +4,7 @@
 use workflows::{
     settings::{
         AfterCapture, AfterUpload, DestinationOverride, DestinationType, ImageFormatKind,
-        InputKind, Settings, Trigger, Workflow,
+        InputKind, Settings, Trigger, Workflow, WorkflowOverrides,
     },
     workflow::StepKind,
 };
@@ -70,7 +70,9 @@ pub fn adhoc_workflow(
         input,
         after_capture,
         destination: DestinationOverride::default(),
+        overrides: WorkflowOverrides::default(),
         after_upload,
+        effect_preset: None,
     };
     if let Some(name) = to {
         route_everything_to(&mut wf.destination, name);

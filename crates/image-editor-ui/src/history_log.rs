@@ -71,7 +71,12 @@ pub fn label_of(cmd: &Command) -> String {
                 "Change image size".into()
             }
         }
-        Command::Batch(_) => "Several changes".into(),
+        Command::SetCanvas { .. } => "Change canvas".into(),
+        // A gesture that also grew the canvas reads as the gesture itself.
+        Command::Batch(cmds) => match cmds.as_slice() {
+            [main, Command::SetCanvas { .. }] => label_of(main),
+            _ => "Several changes".into(),
+        },
     }
 }
 
