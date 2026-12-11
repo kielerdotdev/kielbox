@@ -140,6 +140,7 @@ impl Uploader for LocalUploader {
         }
         Ok(UploadResult {
             delivery: dest.map_or(crate::Delivery::Unverified, crate::Delivery::LocalCopy),
+            stored_url: None,
             url,
             thumbnail_url: None,
             deletion_url: None,

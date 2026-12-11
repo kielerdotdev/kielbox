@@ -124,7 +124,7 @@ struct Session {
     choosing_path: bool,
     error: String,
     destination: CaptureDestination,
-    consent: Option<crate::rune_cloud::CaptureConsent>,
+    consent: Option<crate::rune_uploads::CaptureConsent>,
 }
 
 /// Utility callers capture their request/session identity in this callback and reject
@@ -218,7 +218,7 @@ pub fn begin(
     folder: PathBuf,
     monitors: Vec<Monitor>,
     windows: Vec<WindowInfo>,
-    consent: Option<crate::rune_cloud::CaptureConsent>,
+    consent: Option<crate::rune_uploads::CaptureConsent>,
 ) {
     begin_with_destination(
         handle,
@@ -257,7 +257,7 @@ fn begin_with_destination(
     mut monitors: Vec<Monitor>,
     windows: Vec<WindowInfo>,
     destination: CaptureDestination,
-    consent: Option<crate::rune_cloud::CaptureConsent>,
+    consent: Option<crate::rune_uploads::CaptureConsent>,
 ) {
     let rgba = frame
         .clone()

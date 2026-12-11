@@ -1838,7 +1838,7 @@ pub(crate) fn screenshot_with_window(
     }
     let folder = s.preferences.folder.clone();
     let overlay = s.shot.clone();
-    let consent = crate::rune_cloud::capture_consent(s);
+    let consent = crate::rune_uploads::capture_consent(s);
     // Without a remembered region, "Last region" asks for one like Region does.
     let last_region = s.last_region.filter(|_| target == CaptureTarget::LastRegion);
     s.screenshot_pending = s.try_job(move || {

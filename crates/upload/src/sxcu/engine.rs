@@ -360,6 +360,7 @@ impl SxcuUploader {
         };
         Ok(UploadResult {
             delivery: crate::Delivery::Unverified,
+            stored_url: None,
             url,
             thumbnail_url: optional("ThumbnailURL", &self.def.thumbnail_url)?,
             deletion_url: optional("DeletionURL", &self.def.deletion_url)?,

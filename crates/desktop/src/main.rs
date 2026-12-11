@@ -1,6 +1,5 @@
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro))]
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-mod cloud;
 mod diagnostics_io;
 #[cfg(windows)]
 mod elevated_disk;
@@ -19,7 +18,6 @@ mod recordings;
 mod rune_annotation;
 #[cfg(windows)]
 mod rune_capture;
-mod rune_cloud;
 mod rune_editor;
 mod rune_fixtures;
 #[cfg(windows)]
@@ -37,6 +35,7 @@ mod rune_theme;
 mod rune_thumbs;
 mod rune_tools;
 mod rune_ui;
+mod rune_uploads;
 #[cfg(windows)]
 mod screencast_hud;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -50,6 +49,7 @@ mod tray;
 mod update_handoff;
 #[cfg(windows)]
 mod updates;
+mod uploads;
 
 fn main() {
     // Rune has an independent environment-triggered exporter. Kielbox owns consent
@@ -229,8 +229,8 @@ fn main() {
             ("library", |s| s.go(rune_ui::Page::Library)),
             ("library-fixture", rune_fixtures::library),
             ("editor-fixture", rune_fixtures::editor),
-            ("cloud-settings-fixture", rune_fixtures::cloud_settings),
-            ("cloud-fixture", rune_fixtures::cloud_cards),
+            ("uploads-settings-fixture", rune_fixtures::uploads_settings),
+            ("uploads-fixture", rune_fixtures::uploads_cards),
             ("capture", |s| s.go(rune_ui::Page::Capture)),
             ("editor", |s| s.page = rune_ui::Page::Editor),
             ("disk", |s| s.go(rune_ui::Page::Disk)),

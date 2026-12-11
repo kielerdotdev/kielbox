@@ -78,29 +78,7 @@ fn shipped_app_and_media_libraries_cannot_bypass_tracing() {
         "toolkit",
         "windows-capture",
         "disk",
-        "cloud",
     ] {
         scan(&root.join(name).join("src"));
     }
-}
-#[test]
-fn cloud_logs_have_one_correlated_sink() {
-    fn scan_server(path: &Path) {
-        for entry in std::fs::read_dir(path).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                scan_server(&path);
-            } else if path.extension().is_some_and(|ext| ext == "ts")
-                && path.file_name().unwrap() != "telemetry.ts"
-            {
-                let text = std::fs::read_to_string(&path).unwrap();
-                assert!(
-                    !text.contains("console."),
-                    "{} bypasses tracedLog",
-                    path.display()
-                );
-            }
-        }
-    }
-    scan_server(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cloud/src/server"));
 }

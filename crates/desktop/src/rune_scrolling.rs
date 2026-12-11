@@ -48,7 +48,7 @@ struct Shared {
 pub(crate) enum Outcome {
     Saved {
         path: std::path::PathBuf,
-        consent: Option<crate::rune_cloud::CaptureConsent>,
+        consent: Option<crate::rune_uploads::CaptureConsent>,
         partial: bool,
         truncated: bool,
         height: u32,
@@ -88,7 +88,7 @@ pub(crate) fn start(s: &mut AppState) {
     let (scroll, stitch) = settings(&s.preferences.scrolling);
     let open = s.preferences.scrolling.open_editor;
     let folder = s.preferences.folder.clone();
-    let consent = crate::rune_cloud::capture_consent(s);
+    let consent = crate::rune_uploads::capture_consent(s);
     let shared = Arc::new(Shared::default());
     let job = shared.clone();
     let wake = s.wake.clone();

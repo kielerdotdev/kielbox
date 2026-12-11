@@ -16,7 +16,8 @@
 //! reason as the message. Nothing here does network I/O until an upload runs; the HTTP client
 //! (which loads the platform certificate store) is created lazily.
 //!
-//! Every uploader is wrapped in [`RetryingUploader`]. Calls are synchronous (that is what the
+//! Every uploader is wrapped in [`RetryingUploader`] (see [`wrap_retry`]); only destinations
+//! that deduplicate on the server (Immich) also retry after the body was sent. Calls are synchronous (that is what the
 //! core traits are); see [`SharedRuntime::block_on_cancellable`] for how cancellation and
 //! progress cross the sync/async boundary.
 
@@ -37,8 +38,8 @@ use workflows::{
     },
 };
 use upload::{
-    ProgressSink, ProxyConfig, ProxyMode, RetryPolicy, RetryingUploader, SecretStore,
-    UploadContext, UploadError, UploadKind, UploadRequest as NetRequest, Uploader,
+    CheckReport, ProgressSink, ProxyConfig, ProxyMode, RetryPolicy, RetryingUploader,
+    SecretStore, UploadContext, UploadError, UploadKind, UploadRequest as NetRequest, Uploader,
     UrlShortener as NetShortener, build_http_client_with, local::LocalUploader,
     shorten::HttpShortener,
 };
@@ -74,7 +75,7 @@ impl std::fmt::Display for Origin {
 pub struct UploaderInfo {
     /// Name used in settings, workflows and `--to`.
     pub name: String,
-    /// `imgur`, `s3`, `http`, `local`, `sftp`, `ftp`, `sxcu`, `shortener`, or `broken`.
+    /// `immich`, `imgur`, `s3`, `http`, `local`, `sftp`, `ftp`, `sxcu`, `shortener`, or `broken`.
     pub kind: String,
     /// Where it was defined.
     pub origin: String,
@@ -125,11 +126,16 @@ impl std::fmt::Debug for UploadService {
     }
 }
 
-/// Destinations whose upload can be repeated after a connection drops mid-transfer: SFTP and
-/// FTP write the same remote path again, replacing the partial file.
-const IDEMPOTENT_KINDS: [&str; 2] = ["sftp", "ftp"];
+/// Kinds that are safe to replay after the body was sent: Immich deduplicates uploads by
+/// checksum, so a request whose response was lost cannot create a second copy; SFTP and FTP
+/// write the same remote path again, replacing the partial file.
+const IDEMPOTENT_KINDS: &[&str] = &["immich", "sftp", "ftp"];
 
-fn wrap_retry(built: Built, policy: &RetryPolicy) -> Built {
+/// Wraps the uploader of `built` in a [`RetryingUploader`] with `policy`, opting into
+/// retries after the body was sent ([`RetryingUploader::with_idempotent_requests`]) for the
+/// kinds that are safe to replay. Embedders that call [`config::build`] directly use this to
+/// get the same behaviour as [`UploadService`].
+pub fn wrap_retry(built: Built, policy: &RetryPolicy) -> Built {
     let idempotent = IDEMPOTENT_KINDS.contains(&built.kind);
     Built {
         kind: built.kind,
@@ -141,6 +147,15 @@ fn wrap_retry(built: Built, policy: &RetryPolicy) -> Built {
         }),
         shortener: built.shortener,
     }
+}
+
+/// What [`UploadService::test`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TestOutcome {
+    /// The destination checked itself without uploading anything.
+    Checked(CheckReport),
+    /// A tiny test payload was uploaded (or a URL shortened).
+    Uploaded(UploadOutcome),
 }
 
 fn builtin(name: &str) -> Option<Built> {
@@ -294,9 +309,38 @@ impl UploadService {
             .map_err(ServiceError::failed)
     }
 
-    /// Uploads a tiny test payload to `name` (a 1x1 PNG, or a text note for text-only
-    /// destinations) and returns the outcome. Shorteners shorten `https://example.com/`.
-    pub fn test(&self, name: &str, cancel: &CancelToken) -> Result<UploadOutcome, ServiceError> {
+    /// Runs the destination's own check ([`Uploader::check`]), which uploads nothing, if it
+    /// has one. `Ok(None)`: it has none.
+    pub fn check(
+        &self,
+        name: &str,
+        cancel: &CancelToken,
+    ) -> Result<Option<CheckReport>, ServiceError> {
+        let built = self.built(name)?;
+        let Some(up) = built.uploader.clone() else { return Ok(None) };
+        let ctx = self.context()?;
+        let result = self.runtime.block_on_cancellable(
+            cancel,
+            || {},
+            |token| {
+                let ctx = ctx.with_cancel(token);
+                async move { up.check(&ctx).await }
+            },
+        )?;
+        result.map_err(|e| map_upload_error(name, e))
+    }
+
+    /// Tests `name`: its own check when it has one (nothing is uploaded), otherwise a tiny
+    /// test upload (a 1x1 PNG, or a text note for text-only destinations). Shorteners shorten
+    /// `https://example.com/`.
+    pub fn test(&self, name: &str, cancel: &CancelToken) -> Result<TestOutcome, ServiceError> {
+        if let Some(report) = self.check(name, cancel)? {
+            return Ok(TestOutcome::Checked(report));
+        }
+        self.test_upload(name, cancel).map(TestOutcome::Uploaded)
+    }
+
+    fn test_upload(&self, name: &str, cancel: &CancelToken) -> Result<UploadOutcome, ServiceError> {
         let built = self.built(name)?;
         if let Some(up) = &built.uploader {
             let png = test_png();
@@ -431,6 +475,7 @@ impl Uploaders for UploadService {
             ))),
             Ok(r) => Ok(UploadOutcome {
                 url: r.url,
+                stored_url: r.stored_url.filter(|u| !u.is_empty()),
                 delivery: match r.delivery {
                     upload::Delivery::Unverified => None,
                     upload::Delivery::Remote => Some(workflows::workflow::Delivery::Remote),

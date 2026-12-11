@@ -1,5 +1,5 @@
-//! Proxy configuration shared by every HTTP client the app builds (uploads, Kielbox Cloud,
-//! updates).
+//! Proxy configuration shared by every HTTP client the app builds (uploads and update
+//! checks).
 //!
 //! * [`ProxyMode::System`] (the default) is reqwest's own behaviour: `HTTP(S)_PROXY` /
 //!   `ALL_PROXY` with `NO_PROXY`, and on Windows the system (`WinINet`) proxy settings.

@@ -315,6 +315,7 @@ impl ImgurUploader {
         }
         Ok(UploadResult {
             delivery: crate::Delivery::Remote,
+            stored_url: None,
             url,
             thumbnail_url: (!id.is_empty()).then(|| {
                 format!(

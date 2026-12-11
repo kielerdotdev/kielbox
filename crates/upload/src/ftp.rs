@@ -314,6 +314,7 @@ impl FtpUploader {
         Ok(UploadResult {
             url,
             delivery: Delivery::Remote,
+            stored_url: None,
             thumbnail_url: None,
             deletion_url: None,
             raw_response: String::new(),

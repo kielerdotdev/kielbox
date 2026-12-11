@@ -13,21 +13,21 @@ serde_json.workspace = true
 serde.workspace = true
 tempfile = "3"
 sha2 = "0.10"
+getrandom = "0.3"
 media-core = { path = "../media-core" }
 toolkit = { path = "../toolkit" }
 editor-core = { path = "../editor-core" }
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+image = { version = "0.25", default-features = false }
 rune = { git = "https://github.com/anomalyco/rune", rev = "5aeff50b6f12fa250a6658939ac82fab9c7cfb10", default-features = false, features = ["accessibility", "native-file-dialog", "svg"] }
 disk = { path = "../disk" }
 screenshot-overlay.workspace = true
-cloud.workspace = true
 toolkit-services.workspace = true
 platform.workspace = true
 upload = { workspace = true, default-features = false }
-bytes = "1"
 tokio = { version = "1", features = ["rt", "time", "sync"] }
 tokio-util = "0.7"
 url = "2"
+toml = "0.9"
 
 [target.'cfg(windows)'.dependencies]
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider", "system-proxy"] }
@@ -43,6 +43,7 @@ screenshot.workspace = true
 screenshot-windows.workspace = true
 
 [dev-dependencies]
+async-trait = "0.1"
 media-io = { path = "../media-io" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 wiremock = "0.6"

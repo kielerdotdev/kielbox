@@ -18,6 +18,8 @@ use toml::{Table, Value};
 /// The kinds of destination the window can create and edit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UploaderKind {
+    /// Immich, through a shared link with upload permission.
+    Immich,
     /// Imgur API v3.
     Imgur,
     /// S3-compatible object storage.
@@ -36,7 +38,8 @@ pub enum UploaderKind {
 
 impl UploaderKind {
     /// The kinds a new destination can be.
-    pub const ALL: [UploaderKind; 7] = [
+    pub const ALL: [UploaderKind; 8] = [
+        UploaderKind::Immich,
         UploaderKind::Imgur,
         UploaderKind::S3,
         UploaderKind::Http,
@@ -49,6 +52,7 @@ impl UploaderKind {
     /// The `type` value in the table.
     pub const fn type_name(self) -> &'static str {
         match self {
+            UploaderKind::Immich => "immich",
             UploaderKind::Imgur => "imgur",
             UploaderKind::S3 => "s3",
             UploaderKind::Http => "http",
@@ -62,6 +66,7 @@ impl UploaderKind {
     /// The name shown in menus.
     pub const fn label(self) -> &'static str {
         match self {
+            UploaderKind::Immich => "Immich",
             UploaderKind::Imgur => "Imgur",
             UploaderKind::S3 => "S3-compatible storage",
             UploaderKind::Http => "HTTP endpoint",
@@ -75,6 +80,9 @@ impl UploaderKind {
     /// One line about it.
     pub const fn blurb(self) -> &'static str {
         match self {
+            UploaderKind::Immich => {
+                "Images and videos into a shared album on your own Immich server."
+            }
             UploaderKind::Imgur => "Anonymous or account uploads to imgur.com.",
             UploaderKind::S3 => "AWS S3, Cloudflare R2, Backblaze B2, Wasabi, MinIO and others.",
             UploaderKind::Http => "PUT or POST the file to any URL, with optional authentication.",
@@ -154,6 +162,31 @@ const fn adv(mut s: FieldSpec) -> FieldSpec {
 }
 
 use FieldKind::{Bool, Choice, Folder, Map, Port, Secret, Text};
+
+const IMMICH: &[FieldSpec] = &[
+    req(f(
+        "server",
+        "Server",
+        "The address of the server, e.g. https://photos.example.com (no path).",
+        Text,
+    )),
+    // Exactly one of the two; the builder says so when both or neither are set.
+    f(
+        "share_key",
+        "Share key",
+        "For a link like https://photos.example.com/share/<key> with upload permission: paste \
+         the link or the part after /share/. Stored in the keyring; anyone with the link can \
+         see the whole shared album.",
+        Secret,
+    ),
+    f(
+        "share_slug",
+        "Share slug",
+        "Instead of a share key, for a custom link like https://photos.example.com/s/<slug>: \
+         paste the link or the part after /s/.",
+        Secret,
+    ),
+];
 
 const IMGUR: &[FieldSpec] = &[
     f(
@@ -355,6 +388,7 @@ const FTP: &[FieldSpec] = &[
 /// The fields of `kind`.
 pub const fn fields(kind: UploaderKind) -> &'static [FieldSpec] {
     match kind {
+        UploaderKind::Immich => IMMICH,
         UploaderKind::Imgur => IMGUR,
         UploaderKind::S3 => S3,
         UploaderKind::Http => HTTP,
@@ -376,6 +410,9 @@ pub fn new_table(kind: UploaderKind) -> Table {
         }
         UploaderKind::Http => {
             t.insert("url".into(), Value::String(String::new()));
+        }
+        UploaderKind::Immich => {
+            t.insert("server".into(), Value::String(String::new()));
         }
         UploaderKind::Shortener => {
             t.insert("service".into(), Value::String("is.gd".into()));
@@ -512,6 +549,39 @@ pub fn has_plaintext_secret(kind: UploaderKind, t: &Table) -> Vec<&'static str> 
         .collect()
 }
 
+/// The value to store for the secret field `key` of a `kind` table, from what was typed.
+/// Immich takes a pasted share link and keeps only its key or slug; a link of the other form,
+/// or a value with a `/` in it, is refused with a message that says where it belongs, since
+/// sending a whole URL as the key would only fail later as "invalid, expired or deleted".
+/// Messages never repeat the value.
+pub fn secret_value(kind: UploaderKind, key: &str, typed: &str) -> Result<String, String> {
+    use upload::immich::{Credential, ShareLink};
+    if kind != UploaderKind::Immich || !matches!(key, "share_key" | "share_slug") {
+        return Ok(typed.to_owned());
+    }
+    let typed = typed.trim();
+    if !typed.contains("://") {
+        if typed.contains('/') {
+            return Err(format!(
+                "paste the whole share link, or only the part after /{}/",
+                if key == "share_key" { "share" } else { "s" }
+            ));
+        }
+        return Ok(typed.to_owned());
+    }
+    let link = ShareLink::parse(typed).map_err(|e| e.to_string())?;
+    match (link.credential(), key) {
+        (Credential::Key(k), "share_key") => Ok(k.clone()),
+        (Credential::Slug(s), "share_slug") => Ok(s.clone()),
+        (Credential::Key(_), _) => {
+            Err("this is a /share/<key> link: store it under Share key".to_owned())
+        }
+        (Credential::Slug(_), _) => {
+            Err("this is a /s/<slug> link: store it under Share slug".to_owned())
+        }
+    }
+}
+
 /// Asks the real builder whether the table works; the message is a complete sentence.
 pub fn check(name: &str, table: &Table, config_dir: &Path) -> Result<(), String> {
     toolkit_services::upload::config::build(name, table, config_dir).map(|_| ())
@@ -584,6 +654,7 @@ mod tests {
                     (_, "host") => "files.example.com".to_owned(),
                     (UploaderKind::S3, "endpoint") => "https://s3.example.com".to_owned(),
                     (UploaderKind::Http, "url") => "https://example.com/up".to_owned(),
+                    (UploaderKind::Immich, "server") => "https://photos.example.com".to_owned(),
                     (UploaderKind::Shortener, "endpoint") => "https://s.example.com/api".to_owned(),
                     (_, "result") => "body".to_owned(),
                     (_, "response") => "text".to_owned(),
@@ -614,6 +685,16 @@ mod tests {
                 UploaderKind::Shortener => {
                     t.remove("service");
                     t.insert("method".into(), Value::String("get".into()));
+                }
+                UploaderKind::Immich => {
+                    // exactly one of the two; the other is checked on its own below
+                    t.remove("share_slug");
+                    let mut slug = t.clone();
+                    slug.remove("share_key");
+                    slug.insert("share_slug".into(), Value::String("keyring:s".into()));
+                    if let Err(e) = check("sample", &slug, &dir()) {
+                        panic!("{kind:?} with a slug: {e}\n{slug}");
+                    }
                 }
                 _ => {}
             }
@@ -687,7 +768,7 @@ mod tests {
                             UploaderKind::Ftp => {
                                 t.insert("host".into(), Value::String("h".into()));
                             }
-                            UploaderKind::Local => {}
+                            UploaderKind::Local | UploaderKind::Immich => {}
                         }
                         if let Err(e) = check("c", &t, &dir()) {
                             panic!("{kind:?}.{} = {o}: {e}", spec.key);
@@ -696,6 +777,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn immich_secrets_take_a_pasted_link_and_refuse_the_wrong_form() {
+        let k = UploaderKind::Immich;
+        assert_eq!(secret_value(k, "share_key", " abc ").unwrap(), "abc");
+        assert_eq!(secret_value(k, "share_key", "https://h/share/abc/photos/x").unwrap(), "abc");
+        assert_eq!(
+            secret_value(k, "share_slug", "https://h/s/family%20trip").unwrap(),
+            "family trip"
+        );
+        let e = secret_value(k, "share_key", "https://h/s/secretslug").unwrap_err();
+        assert!(e.contains("Share slug") && !e.contains("secretslug"), "{e}");
+        let e = secret_value(k, "share_slug", "https://h/share/secretkey").unwrap_err();
+        assert!(e.contains("Share key") && !e.contains("secretkey"), "{e}");
+        let e = secret_value(k, "share_key", "h/share/secretkey").unwrap_err();
+        assert!(e.contains("/share/") && !e.contains("secretkey"), "{e}");
+        let e = secret_value(k, "share_key", "https://h/albums/secretkey").unwrap_err();
+        assert!(!e.contains("secretkey"), "{e}");
+        // Other secrets are stored as typed.
+        assert_eq!(secret_value(UploaderKind::S3, "secret_access_key", " a/b ").unwrap(), " a/b ");
     }
 
     #[test]

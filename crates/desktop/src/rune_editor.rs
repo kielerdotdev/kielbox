@@ -51,8 +51,8 @@ pub struct State {
         Arc<core::JobProgress>,
         mpsc::Receiver<Result<PathBuf, String>>,
     )>,
-    export_consent: Option<crate::rune_cloud::CaptureConsent>,
-    exported: Option<(PathBuf, Option<crate::rune_cloud::CaptureConsent>)>,
+    export_consent: Option<crate::rune_uploads::CaptureConsent>,
+    exported: Option<(PathBuf, Option<crate::rune_uploads::CaptureConsent>)>,
     export_microseconds: u64,
     save: Option<SaveWorker>,
     save_path: Option<PathBuf>,
@@ -358,7 +358,7 @@ impl State {
     }
     pub(crate) fn take_exported(
         &mut self,
-    ) -> Option<(PathBuf, Option<crate::rune_cloud::CaptureConsent>)> {
+    ) -> Option<(PathBuf, Option<crate::rune_uploads::CaptureConsent>)> {
         self.exported.take()
     }
     fn undo(&mut self, redo: bool) {
@@ -544,7 +544,7 @@ impl State {
         &mut self,
         path: PathBuf,
         wake: rune::Waker,
-        consent: Option<crate::rune_cloud::CaptureConsent>,
+        consent: Option<crate::rune_uploads::CaptureConsent>,
     ) {
         if self.export.is_some() {
             return;
@@ -1091,7 +1091,7 @@ pub fn view(s: &AppState) -> El {
                 .disabled(!has_timeline)
                 .on(|s, tx| {
                     let requested_path = s.editor.path.clone();
-                    let consent = crate::rune_cloud::capture_consent(s);
+                    let consent = crate::rune_uploads::capture_consent(s);
                     tx.save_file(
                         rune::FileDialogOptions {
                             file_name: Some("clip.mp4".into()),

@@ -1352,7 +1352,8 @@ fn start_reupload(
             *p.lock().unwrap_or_else(PoisonError::into_inner) = Some((pr.sent, pr.total));
         })?;
         let info = UploadInfo {
-            url: Some(outcome.url.clone()),
+            // Never the key of an Immich share link: history keeps the key-free form.
+            url: Some(outcome.stored_url.clone().unwrap_or_else(|| outcome.url.clone())),
             thumbnail_url: outcome.thumbnail_url,
             deletion_url: outcome.deletion_url,
             uploader: Some(name),

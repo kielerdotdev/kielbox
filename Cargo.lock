@@ -1371,28 +1371,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cloud"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "futures-util",
- "getrandom 0.4.3",
- "reqwest 0.13.5",
- "serde",
- "serde_json",
- "telemetry",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
- "upload",
- "url",
- "wiremock",
-]
-
-[[package]]
 name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1925,11 +1903,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-channel",
- "bytes",
- "cloud",
+ "async-trait",
  "disk",
  "editor-core",
  "embed-resource",
+ "getrandom 0.3.4",
  "image",
  "media-core",
  "media-io",
@@ -1950,6 +1928,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "toml 0.9.12+spec-1.1.0",
  "toolkit",
  "toolkit-services",
  "tracing",

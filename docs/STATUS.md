@@ -19,8 +19,8 @@ recording, project, settings and installation formats.
 | Images | Existing annotation actor, all tool choices, drag input, text labels, crop, rotate, undo/redo, image/project save. Curved lines/arrows (drag the middle handle), smart eraser, canvas growth past the edges (switchable), smart padding and saved effect presets with text/logo watermarks |
 | Disk | Existing cancellable directory/NTFS scanner, progress, directory navigation and size bars |
 | Utilities | 17 task-specific forms, capture handoff, result-bound copy/save/reveal and format selection |
-| Settings | Capture folder, resolution/FPS, audio flags, replay microphone cleanup, tray behavior, shortcuts, updates and network proxy (Cloud and update checks) |
-| Cloud | Background uploads, Cloud settings, library share links and optional auto-upload to a self-hosted Cloudflare library. See [setup](CLOUD.md); Windows and live deployment validation are pending |
+| Settings | Capture folder, resolution/FPS, audio flags, replay microphone cleanup, tray behavior, shortcuts, updates and network proxy (uploads and update checks) |
+| Uploads | Background uploads to your own Immich server through a shared link: Uploads settings with Check connection, separate auto-upload switches for screenshots and recordings, library Upload/cancel/Retry and Copy link; uploads use the network proxy setting. See [Uploads](UPLOADS.md); Windows validation is pending. Other uploader types are set up in the CLI or the ssx settings window, not in Rune. The former Cloud companion was removed |
 | Packaging | Application-owned DPI manifest, Rune/font licenses, embedded shader metadata; no separate FXC build step |
 
 Workers own media/filesystem operations. Screenshot failures retain their
@@ -49,7 +49,7 @@ desktop app does not use it. Nothing has been built or run on macOS.
 | Disk usage | Directory and NTFS scanner | Not started | Directory scanner; not wired in a UI | Same as X11 |
 | ShareX settings import ([details](IMPORT_SHAREX.md)) | Yes, CLI and Settings → Storage; DPAPI secrets decrypted; not yet run against a real ShareX install | Not started | Builds and tests with synthetic fixtures; DPAPI secrets reported, not decrypted | Same as X11 |
 | Developer cleanup CLI (`clean`) | Yes | Not started | Builds and tests | Same as X11 |
-| Kielbox Cloud upload | Yes, unvalidated on Windows | Not started | Client library only | Client library only |
+| Immich uploads ([details](UPLOADS.md)) | Settings → Uploads, auto-upload and library actions; unvalidated on Windows | Not started | Library and CLI only | Library and CLI only |
 | Upload destinations library (Imgur, S3, HTTP, `.sxcu`, SFTP, FTP/FTPS) | Library and ssx settings window; not wired in the Rune app; SFTP/FTP cross-compile only | Not started | Library tests (SFTP and FTP against in-process servers; FTPS not automated) | Same as X11 |
 | File-manager integration | Backend only (Send To, sparse package) | Code only, never built | Backend only (Nautilus, Dolphin, Nemo, Thunar) | Same as X11 |
 | Installer and updates | Inno installer, preview channel | Not started | Not started | Not started |

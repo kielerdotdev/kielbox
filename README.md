@@ -5,17 +5,17 @@ replace the handful of utilities I install and configure on every machine.
 
 Currently Windows only. macOS and Linux are planned. The Rune frontend is an
 experimental preview with incomplete parity; see [current capabilities and gaps](docs/STATUS.md).
-Configured upload destinations (the generic uploader library) and the former watch/share
-windows are not wired in Rune. The one upload target that is wired is Kielbox Cloud, a personal
-Cloudflare-hosted library you deploy yourself; see [the setup guide](docs/CLOUD.md). It is new
-and has not yet run on Windows or against a real deployment.
+Uploads to your own Immich server are wired in Rune; see [Uploads](docs/UPLOADS.md). They are
+new and not yet validated on Windows. The other configured uploader types (Imgur, S3, HTTP,
+SFTP, FTP/FTPS, ShareX `.sxcu`) are set up through the CLI or the ssx settings window, not in
+Rune, and the former watch/share windows are not wired in Rune.
+Kielbox Cloud was removed in favour of these uploads.
 
 - Screen recording and instant replay, with separate audio tracks.
 - Screenshots and annotations with local image/project output.
 - Clip trimming, audio editing, and video export.
 - A local library with search, filters, favorites and video thumbnails.
-- Optional Kielbox Cloud: upload captures to your own Cloudflare account, browse them on the
-  web and share revocable links ([setup](docs/CLOUD.md)).
+- Optional uploads to your own Immich server through a shared link ([setup](docs/UPLOADS.md)).
 - Disk usage views and a CLI for cleaning old development files.
 
 This is early software. Game recording requires an NVIDIA GPU with AV1 encoding.
@@ -67,13 +67,12 @@ installer requires .NET or a PowerShell launcher.
 
 ## Details
 
-[Utilities](docs/UTILITIES.md) · [Import from ShareX](docs/IMPORT_SHAREX.md) · [Development](docs/DEVELOPMENT.md) ·
+[Utilities](docs/UTILITIES.md) · [Uploads](docs/UPLOADS.md) · [Import from ShareX](docs/IMPORT_SHAREX.md) · [Development](docs/DEVELOPMENT.md) ·
 [Desktop status](docs/STATUS.md) · [Dependencies and licenses](THIRD_PARTY.md)
 
 The desktop app is GPL-3.0-or-later. Original RCR core packages are Apache-2.0.
 See [LICENSE-GPL-3.0](LICENSE-GPL-3.0) and [LICENSE](LICENSE).
 The public marketing website is a separate [Astro project](site/README.md),
-configured for [box.kieler.dev](https://box.kieler.dev). The cloud companion
-remains a separate deployment in `cloud/`.
+configured for [box.kieler.dev](https://box.kieler.dev).
 
 Optional performance tracing: [collector setup and logging policy](docs/TELEMETRY.md).

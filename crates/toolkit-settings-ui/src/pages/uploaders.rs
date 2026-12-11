@@ -30,8 +30,8 @@ use crate::{
     ui_kit::{self, Answer, Field},
     uploader_forms::{
         FieldKind, FieldSpec, UploaderKind, check, fields, free_name, get_bool, get_map,
-        get_port, get_text, host_key_to_trust, name_problem, new_table, set_bool, set_map,
-        set_port, set_required_text, set_text, trust_host_key,
+        get_port, get_text, host_key_to_trust, name_problem, new_table, secret_value, set_bool,
+        set_map, set_port, set_required_text, set_text, trust_host_key,
     },
     uploader_registry::{
         Collision, ImportPreview, Registry, Source, TestJob, import, import_collision,
@@ -832,10 +832,16 @@ fn secret_field(
                         default_secret_name(uploader, spec.key)
                     }
                 });
-                let (v, value) = (vault.clone(), std::mem::take(input));
+                let (v, typed) = (vault.clone(), std::mem::take(input));
                 let (u, f) = (uploader.to_owned(), spec.key.to_owned());
+                let kind = UploaderKind::of(table);
                 st.secret_slot.start(cx.wake, move || {
-                    let result = v.set(&name, &value);
+                    // An Immich share link pasted whole is reduced to its key or slug here.
+                    let value = kind.map_or_else(
+                        || Ok(typed.clone()),
+                        |kind| secret_value(kind, &f, &typed),
+                    );
+                    let result = value.and_then(|value| v.set(&name, &value));
                     SecretMsg::Stored { uploader: u, field: f, name, result }
                 });
             }

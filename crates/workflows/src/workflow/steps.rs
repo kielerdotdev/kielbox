@@ -523,7 +523,8 @@ impl Run<'_> {
                     format!("the {uploader} uploader reported success but returned no URL, so the upload is not confirmed"),
                 ));
             }
-            let detail = format!("uploaded via {uploader}: {}", out.url);
+            let shown = out.stored_url.as_deref().unwrap_or(&out.url);
+            let detail = format!("uploaded via {uploader}: {shown}");
             item.delivery = match (&out.delivery, stamp) {
                 (Some(Delivery::Remote), Some(source)) => Some(DeletionReceipt {
                     source,
@@ -953,7 +954,9 @@ impl Run<'_> {
             };
             e.thumbnail = self.thumbnail(item);
             e.local_path = local;
-            e.upload_url = item.upload.as_ref().map(|u| u.url.clone());
+            // An Immich share link carries the album's key; history keeps the key-free form.
+            e.upload_url =
+                item.upload.as_ref().map(|u| u.stored_url.clone().unwrap_or_else(|| u.url.clone()));
             e.thumbnail_url = item.upload.as_ref().and_then(|u| u.thumbnail_url.clone());
             e.deletion_url = item.upload.as_ref().and_then(|u| u.deletion_url.clone());
             e.uploader.clone_from(&item.uploader);

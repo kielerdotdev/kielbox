@@ -85,6 +85,11 @@ jobs:
           cargo test --locked --release -p disk -p clean -j1
           if ($LASTEXITCODE -ne 0) { throw 'Disk tool tests failed' }
 
+      - name: Test uploaders and telemetry
+        run: |
+          cargo test --locked --release -p upload -p toolkit-services -p telemetry -j1
+          if ($LASTEXITCODE -ne 0) { throw 'Uploader and telemetry tests failed' }
+
       - name: Build release executable
         run: |
           cargo build --locked --release -p desktop -p clean -j1

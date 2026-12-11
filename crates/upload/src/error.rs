@@ -72,6 +72,16 @@ pub enum UploadError {
         /// The rejected kind.
         kind: UploadKind,
     },
+    /// The uploader handles the kind but not this file format (refused before sending).
+    #[error("uploader '{uploader}' does not accept .{extension} files; it takes {accepted}")]
+    UnsupportedFormat {
+        /// Uploader name.
+        uploader: String,
+        /// The rejected extension, lowercase, without the dot (empty when there is none).
+        extension: String,
+        /// What it accepts, for the message.
+        accepted: String,
+    },
     /// Local I/O failure (reading the file to upload, writing a destination...).
     #[error("I/O error while {context}: {source}")]
     Io {
@@ -133,6 +143,7 @@ impl UploadError {
             | Self::InvalidResponse { .. }
             | Self::Config { .. }
             | Self::Unsupported { .. }
+            | Self::UnsupportedFormat { .. }
             | Self::Io { .. } => false,
         }
     }

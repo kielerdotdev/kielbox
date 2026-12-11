@@ -16,16 +16,5 @@
       "busy_ns": "104099706",
       "idle_ns": "12454"
     }
-  },
-  {
-    "ServiceName": "kielbox-cloud",
-    "SpanName": "cloud.request",
-    "StatusCode": "Unset",
-    "EventsName": [],
-    "SpanAttributes": {
-      "http.request.method": "GET",
-      "http.route": "/api/me",
-      "http.response.status_code": "200"
-    }
   }
 ]

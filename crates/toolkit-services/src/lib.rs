@@ -72,5 +72,5 @@ pub use overlay::{OverlaySelector, PickMode};
 pub use production::{ProductionOptions, ProductionServices};
 pub use runtime::SharedRuntime;
 pub use secrets::{LayeredSecretStore, LazySecrets, SecretStatus};
-pub use upload::{UploadService, UploaderInfo};
+pub use upload::{TestOutcome, UploadService, UploaderInfo};
 pub use zipper::{FolderZipper, ZipLimits};

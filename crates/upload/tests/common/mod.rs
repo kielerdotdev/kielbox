@@ -10,11 +10,8 @@ use wiremock::{MockServer, Request};
 /// A context whose client ignores `HTTP(S)_PROXY` (the sandbox and CI set them; the mock
 /// servers live on loopback).
 pub fn ctx() -> UploadContext {
-    let http = upload::http::client_builder()
-        .expect("client builder")
-        .no_proxy()
-        .build()
-        .expect("client");
+    let http =
+        upload::http::client_builder().expect("client builder").no_proxy().build().expect("client");
     UploadContext::new(http)
 }
 

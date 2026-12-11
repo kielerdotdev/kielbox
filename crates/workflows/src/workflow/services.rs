@@ -296,6 +296,9 @@ pub enum Delivery {
 pub struct UploadOutcome {
     /// Public URL. Must not be empty.
     pub url: String,
+    /// What history keeps instead of `url` when `url` carries a credential (an Immich share
+    /// link's key); `None` keeps `url`.
+    pub stored_url: Option<String>,
     /// Proof of a separate copy, when available.
     pub delivery: Option<Delivery>,
     /// Thumbnail URL, if the service makes one.
@@ -309,6 +312,7 @@ impl UploadOutcome {
     pub fn url(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
+            stored_url: None,
             delivery: None,
             thumbnail_url: None,
             deletion_url: None,

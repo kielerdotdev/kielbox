@@ -2,7 +2,7 @@
 use crate::{
     preferences::Preferences,
     quick_recording,
-    rune_cloud::CaptureConsent,
+    rune_uploads::CaptureConsent,
     rune_theme::{self as theme, Btn, icons},
     rune_ui::{self as ui, State as AppState, color},
     tray::QuickState,
