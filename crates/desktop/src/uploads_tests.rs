@@ -1096,6 +1096,47 @@ async fn a_proxy_change_applies_to_the_next_upload_and_spares_the_running_one() 
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proxy_password_fixed_in_the_keyring_applies_without_a_restart() {
+    let built = Arc::new(AtomicUsize::new(0));
+    let count = built.clone();
+    let mut rig = rig_with(
+        SHUTDOWN_GRACE,
+        None,
+        None,
+        Arc::new(move |proxy| {
+            count.fetch_add(1, Ordering::SeqCst);
+            upload::build_http_client_with(proxy)
+                .map(UploadContext::new)
+                .map_err(|e| e.to_string())
+        }),
+    );
+    rig.loaded().await;
+    rig.store.set("corp-proxy", "wrong").unwrap();
+    rig.handle.send(Command::Configure {
+        destination: Some(destination()),
+        proxy: upload::ProxyConfig {
+            username: "me".into(),
+            password: "keyring:corp-proxy".into(),
+            ..manual_proxy("http://127.0.0.1:9")
+        },
+    });
+    let first = rig.file("first.png", 10);
+    rig.handle.send(Command::Upload(first.clone()));
+    rig.uploaded(&first).await;
+    let second = rig.file("second.png", 10);
+    rig.handle.send(Command::Upload(second.clone()));
+    rig.uploaded(&second).await;
+    assert_eq!(built.load(Ordering::SeqCst), 1, "same password: the client is reused");
+
+    // The configuration still names only `keyring:corp-proxy`; the secret behind it changes.
+    rig.store.set("corp-proxy", "right").unwrap();
+    let third = rig.file("third.png", 10);
+    rig.handle.send(Command::Upload(third.clone()));
+    rig.uploaded(&third).await;
+    assert_eq!(built.load(Ordering::SeqCst), 2, "a new password builds a new client");
+}
+
 /// Upload a new file `name` in `dir` and wait for the asset id or the failure message.
 async fn outcome(handle: &Handle, dir: &Path, name: &str) -> Result<String, String> {
     let shot = dir.join(name);

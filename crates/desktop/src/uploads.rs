@@ -776,8 +776,9 @@ struct Worker {
     make_context: ContextFactory,
     /// Proxy of the HTTP client; [`Command::Configure`] sets it.
     proxy: upload::ProxyConfig,
-    /// Built for `proxy` on first use; dropped when the proxy changes.
-    context: Option<UploadContext>,
+    /// Built for `proxy` on first use, with the resolved proxy it was built for; dropped when
+    /// the proxy changes, and rebuilt when the proxy password in the keyring changes.
+    context: Option<(upload::ResolvedProxy, UploadContext)>,
     events: mpsc::Sender<Event>,
     wake: rune::Waker,
     grace: Duration,
@@ -1099,17 +1100,20 @@ impl Worker {
     }
 
     fn context(&mut self) -> Result<UploadContext, String> {
-        if let Some(context) = &self.context {
-            return Ok(context.clone());
-        }
         // A manual proxy's password is a keyring reference: a missing one fails the upload
-        // with a clear message instead of going out unauthenticated.
+        // with a clear message instead of going out unauthenticated. It is looked up on every
+        // upload and check, so a password corrected in the keyring applies without a restart.
         let proxy = self
             .proxy
             .resolve(Some(&*self.secrets.store))
             .map_err(|e| e.to_string())?;
+        if let Some((built_for, context)) = &self.context
+            && *built_for == proxy
+        {
+            return Ok(context.clone());
+        }
         let context = (self.make_context)(&proxy)?.with_secrets(self.secrets.store.clone());
-        self.context = Some(context.clone());
+        self.context = Some((proxy, context.clone()));
         Ok(context)
     }
 
