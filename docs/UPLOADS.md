@@ -94,7 +94,8 @@ duplicate and Kielbox treats that as success.
   link without the password; Kielbox does not rely on that.)
 - **API keys** are not supported yet. API-key mode, with private per-capture links,
   deletion and an album picker, is planned.
-- Only Immich can be set up in Rune. The other uploader types below are CLI-only for now.
+- Only Immich can be set up in Rune. The other uploader types below are set up in the CLI
+  or the ssx settings window.
 - **Proxy.** Uploads and Check connection use Settings → App → Network proxy
   (System, None or Manual). A change applies to the next upload; one already running
   finishes through the proxy it started with. The CLI reads `[network.proxy]` from its
@@ -135,5 +136,5 @@ cli upload --to photos shot.png clip.mp4
 ```
 
 `cli uploaders list` shows every destination and why one failed to load. The other types
-(`imgur`, `s3`, `http`, `local`, `sxcu` and `shortener`) are described in the
+(`imgur`, `s3`, `http`, `sftp`, `ftp`, `local`, `sxcu` and `shortener`) are described in the
 [toolkit-services README](../crates/toolkit-services/README.md#uploader-configuration).

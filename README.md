@@ -7,7 +7,8 @@ Currently Windows only. macOS and Linux are planned. The Rune frontend is an
 experimental preview with incomplete parity; see [current capabilities and gaps](docs/STATUS.md).
 Uploads to your own Immich server are wired in Rune; see [Uploads](docs/UPLOADS.md). They are
 new and not yet validated on Windows. The other configured uploader types (Imgur, S3, HTTP,
-ShareX `.sxcu`) are CLI-only for now, and the former watch/share windows are not wired in Rune.
+SFTP, FTP/FTPS, ShareX `.sxcu`) are set up through the CLI or the ssx settings window, not in
+Rune, and the former watch/share windows are not wired in Rune.
 Kielbox Cloud was removed in favour of these uploads.
 
 - Screen recording and instant replay, with separate audio tracks.

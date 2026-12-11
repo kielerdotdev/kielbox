@@ -20,7 +20,7 @@ recording, project, settings and installation formats.
 | Disk | Existing cancellable directory/NTFS scanner, progress, directory navigation and size bars |
 | Utilities | 17 task-specific forms, capture handoff, result-bound copy/save/reveal and format selection |
 | Settings | Capture folder, resolution/FPS, audio flags, replay microphone cleanup, tray behavior, shortcuts, updates and network proxy (uploads and update checks) |
-| Uploads | Background uploads to your own Immich server through a shared link: Uploads settings with Check connection, separate auto-upload switches for screenshots and recordings, library Upload/cancel/Retry and Copy link; uploads use the network proxy setting. See [Uploads](UPLOADS.md); Windows validation is pending. Other uploader types are CLI-only. The former Cloud companion was removed |
+| Uploads | Background uploads to your own Immich server through a shared link: Uploads settings with Check connection, separate auto-upload switches for screenshots and recordings, library Upload/cancel/Retry and Copy link; uploads use the network proxy setting. See [Uploads](UPLOADS.md); Windows validation is pending. Other uploader types are set up in the CLI or the ssx settings window, not in Rune. The former Cloud companion was removed |
 | Packaging | Application-owned DPI manifest, Rune/font licenses, embedded shader metadata; no separate FXC build step |
 
 Workers own media/filesystem operations. Screenshot failures retain their
