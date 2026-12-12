@@ -843,11 +843,14 @@ mod tests {
         let before = SystemTime::UNIX_EPOCH - Duration::from_millis(1500);
         assert_eq!(unix_millis(before), -1500);
         assert_eq!(rfc3339(before), "1969-12-31T23:59:58.500Z");
-        // Out of chrono's range: now, instead of a panic.
-        let far = SystemTime::UNIX_EPOCH + Duration::from_hours(2_500_000_000);
-        let now = rfc3339(far);
-        assert!(now.starts_with("20"), "{now}");
-        assert!(form_fields("a.png", 1, far, DEVICE_ID)[0].1.starts_with("kielbox-a.png-1-"));
+        // Out of chrono's range: now, instead of a panic. Windows `SystemTime` ends in
+        // year 30828, before chrono's limit, so such a time cannot exist there.
+        if let Some(far) = SystemTime::UNIX_EPOCH.checked_add(Duration::from_hours(2_500_000_000))
+        {
+            let now = rfc3339(far);
+            assert!(now.starts_with("20"), "{now}");
+            assert!(form_fields("a.png", 1, far, DEVICE_ID)[0].1.starts_with("kielbox-a.png-1-"));
+        }
     }
 
     #[test]
