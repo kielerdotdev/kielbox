@@ -23,7 +23,6 @@ jobs:
       run:
         shell: pwsh
     env:
-      CARGO_BUILD_JOBS: '1'
       CARGO_INCREMENTAL: '0'
       CARGO_TERM_COLOR: always
     steps:
@@ -51,6 +50,8 @@ jobs:
             "--remap-path-prefix=$($env:GITHUB_WORKSPACE.Replace('\', '/'))=/kielbox"
           )
           "CARGO_ENCODED_RUSTFLAGS=$($flags -join [char]31)" | Add-Content $env:GITHUB_ENV
+          # .cargo/config.toml keeps the development machine at one job; use every runner core.
+          "CARGO_BUILD_JOBS=$env:NUMBER_OF_PROCESSORS" | Add-Content $env:GITHUB_ENV
 
       - name: Restore Cargo cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -64,6 +65,7 @@ jobs:
           key: windows-x64-release-v2-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'Cargo.toml', '.cargo/config.toml') }}-${{ github.sha }}
           restore-keys: |
             windows-x64-release-v2-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'Cargo.toml', '.cargo/config.toml') }}-
+            windows-x64-release-v2-
 
       - name: Test packaging
         run: ./scripts/test-package-windows.ps1
@@ -80,19 +82,9 @@ jobs:
           $installerVersion = if ($baseVersion.Contains('-')) { "$baseVersion.$suffix" } else { "$baseVersion-$suffix" }
           "KIELBOX_BUILD_VERSION=$installerVersion" | Add-Content $env:GITHUB_ENV
 
-      - name: Test shared disk tools and cleanup CLI
-        run: |
-          cargo test --locked --release -p disk -p clean -j1
-          if ($LASTEXITCODE -ne 0) { throw 'Disk tool tests failed' }
-
-      - name: Test uploaders and telemetry
-        run: |
-          cargo test --locked --release -p upload -p toolkit-services -p telemetry -j1
-          if ($LASTEXITCODE -ne 0) { throw 'Uploader and telemetry tests failed' }
-
       - name: Build release executable
         run: |
-          cargo build --locked --release -p desktop -p clean -j1
+          cargo build --locked --release -p desktop -p clean
           if ($LASTEXITCODE -ne 0) { throw 'Windows release build failed' }
 
       - name: Package application
@@ -136,9 +128,55 @@ jobs:
           'Run Kielbox-Setup.exe. The wizard offers installation location, optional desktop shortcut and startup. Video editing requires FFmpeg/FFprobe on PATH.' |
             Add-Content $env:GITHUB_STEP_SUMMARY
 
+  test:
+    name: Windows x64 tests
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup show
+          if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed' }
+
+      - name: Configure Windows build
+        run: |
+          # Same static CRT as the shipped build; tests use the unoptimised test profile.
+          "CARGO_ENCODED_RUSTFLAGS=-Ctarget-feature=+crt-static" | Add-Content $env:GITHUB_ENV
+          "CARGO_BUILD_JOBS=$env:NUMBER_OF_PROCESSORS" | Add-Content $env:GITHUB_ENV
+
+      - name: Restore Cargo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            target/debug
+          key: windows-x64-test-v1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'Cargo.toml', '.cargo/config.toml') }}-${{ github.sha }}
+          restore-keys: |
+            windows-x64-test-v1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'Cargo.toml', '.cargo/config.toml') }}-
+            windows-x64-test-v1-
+
+      - name: Test disk tools, cleanup CLI, uploaders and telemetry
+        run: |
+          cargo test --locked --no-fail-fast -p disk -p clean -p upload -p toolkit-services -p telemetry
+          if ($LASTEXITCODE -ne 0) { throw 'Windows tests failed' }
+
   publish-preview:
     name: Publish preview installer and updates
-    needs: build
+    needs: [build, test]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'kielerdotdev/kielbox'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
