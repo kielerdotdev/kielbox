@@ -25,9 +25,6 @@ jobs:
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_TERM_COLOR: always
-      # Pull requests do not publish, so they skip the single-codegen-unit link
-      # the shipped preview build uses. Same thin LTO, much less serial work.
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ github.event_name == 'pull_request' && '16' || '1' }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
