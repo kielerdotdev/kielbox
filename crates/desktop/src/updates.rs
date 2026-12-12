@@ -873,8 +873,9 @@ impl Updates {
         }
     }
 
-    /// Poll from the existing UI tick. The idle flag gates only automatic work;
-    /// explicit Check/Download never restart the app or affect active capture.
+    /// Poll from the existing UI tick. The idle flag gates only automatic downloads;
+    /// an automatic check is one small request, so it also runs during replay or
+    /// recording. Explicit Check/Download never restart the app or affect active capture.
     pub fn poll(&mut self, now: Instant, app_idle: bool) -> bool {
         let previous = self.status.clone();
         let previous_progress = self.reported_progress;
@@ -904,9 +905,11 @@ impl Updates {
                 );
             }
         }
-        if self.worker.is_none() && app_idle {
-            if self.settings.automatic_downloads && matches!(self.status, Status::Available(_)) {
-                self.download();
+        if self.worker.is_none() {
+            if matches!(self.status, Status::Available(_)) {
+                if self.settings.automatic_downloads && app_idle {
+                    self.download();
+                }
             } else if self.settings.automatic_checks && self.can_check() && now >= self.next_check {
                 self.check_now();
             }

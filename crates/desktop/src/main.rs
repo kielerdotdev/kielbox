@@ -23,8 +23,11 @@ mod rune_fixtures;
 #[cfg(windows)]
 mod rune_gpu;
 #[cfg(windows)]
-static PENDING_UPDATE: std::sync::Mutex<Option<(updates::PreparedUpdate, std::path::PathBuf)>> =
-    std::sync::Mutex::new(None);
+/// The verified installer to start once the GUI has shut down: (update, data folder,
+/// relaunch Kielbox afterwards).
+static PENDING_UPDATE: std::sync::Mutex<
+    Option<(updates::PreparedUpdate, std::path::PathBuf, bool)>,
+> = std::sync::Mutex::new(None);
 mod rune_palette;
 mod rune_screen_tools;
 #[cfg(windows)]
@@ -287,12 +290,12 @@ fn main() {
         return;
     }
     #[cfg(windows)]
-    if let Some((update, root)) = PENDING_UPDATE
+    if let Some((update, root, restart)) = PENDING_UPDATE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take()
     {
-        if let Err(error) = update.apply_after_shutdown(true, &root) {
+        if let Err(error) = update.apply_after_shutdown(restart, &root) {
             tracing::error!("Could not apply update: {error}");
             show_windows_error(
                 "Kielbox update could not start",

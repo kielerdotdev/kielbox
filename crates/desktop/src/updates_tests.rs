@@ -199,15 +199,16 @@ fn one_inflight_worker_keeps_repeated_check_and_download_admission_bounded() {
 }
 
 #[test]
-fn automatic_check_waits_for_startup_delay_and_idle_and_download_also_waits_for_idle() {
+fn automatic_check_waits_for_startup_delay_but_not_idle_and_download_waits_for_idle() {
     let now = Instant::now();
     let backend = FakeBackend::new();
     let mut updates = controller(now, backend.clone());
     updates.poll(now + Duration::from_secs(29), true);
-    updates.poll(now + Duration::from_secs(31), false);
     assert_eq!(backend.checks.load(Ordering::SeqCst), 0);
-    updates.poll(now + Duration::from_secs(31), true);
+    // Replay or recording running: the check still happens.
+    updates.poll(now + Duration::from_secs(31), false);
     finish(&mut updates, now + Duration::from_secs(31));
+    assert_eq!(backend.checks.load(Ordering::SeqCst), 1);
     assert!(matches!(updates.status(), Status::Available(_)));
     updates.poll(now + Duration::from_secs(32), false);
     assert_eq!(backend.downloads.load(Ordering::SeqCst), 0);
