@@ -66,7 +66,7 @@ fn copy_text(text: &str) -> Result<(), String> {
 /// Measure on the frozen screen; the measurement goes to the clipboard.
 pub fn ruler(s: &mut AppState) {
     #[cfg(windows)]
-    s.job(|| match run_overlay(screenshot_overlay::SelectMode::Ruler)? {
+    s.feature_job(crate::features::Feature::Utilities, || match run_overlay(screenshot_overlay::SelectMode::Ruler)? {
         screenshot_overlay::OverlayOutcome::Measured(m) => {
             let (text, notice) = measurement_texts(&m);
             copy_text(&text)
@@ -89,7 +89,7 @@ pub fn pick_color(s: &mut AppState) {
     {
         let ticket = s.tools.capture_ticket();
         let app = s.handle.clone();
-        s.job(move || match run_overlay(screenshot_overlay::SelectMode::ColorPicker)? {
+        s.feature_job(crate::features::Feature::Utilities, move || match run_overlay(screenshot_overlay::SelectMode::ColorPicker)? {
             screenshot_overlay::OverlayOutcome::ColorPicked(color) => {
                 let (hex, notice) = color_texts(&color);
                 if let Some(app) = app {

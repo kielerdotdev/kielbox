@@ -1,13 +1,9 @@
 //! Native tray commands feed the existing UI loop; capture stays on its worker.
 use crate::rune_capture::NativeMode;
-use std::sync::mpsc;
 use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
     menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu},
 };
-
-/// Sent for a left click on the icon; [`Tray::take_events`] turns it into a command.
-const LEFT_CLICK: &str = "tray-left-click";
 
 /// What a left click on the icon does: while a screencast or a native recording runs it
 /// stops and saves it (the same commands as the menu items) instead of opening the menu.
@@ -35,7 +31,6 @@ pub struct Tray {
     presentation: Presentation,
     /// Whether a left click currently opens the menu (no recording to stop).
     menu_on_left_click: bool,
-    events: mpsc::Receiver<String>,
 }
 
 /// Owned, inexpensive snapshot: callers never lend pipeline state to the tray.
@@ -196,7 +191,8 @@ impl Presentation {
 }
 
 impl Tray {
-    pub fn new() -> anyhow::Result<Self> {
+    pub fn new(features: &crate::features::Features) -> anyhow::Result<Self> {
+        use crate::features::Feature;
         let menu = Menu::new();
         let presentation = Presentation::new(
             TrayState::default(),
@@ -215,13 +211,14 @@ impl Tray {
         menu.append(&MenuItem::with_id("settings", "Settings", true, None))?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&status)?;
-        menu.append(&toggle_replay)?;
-        menu.append(&replay)?;
-        menu.append(&record)?;
+        if features.allows(Feature::Recording) {
+            menu.append(&toggle_replay)?;
+            menu.append(&replay)?;
+            menu.append(&record)?;
+        }
         menu.append(&PredefinedMenuItem::separator())?;
-        menu.append(&region)?;
-        menu.append(&fullscreen)?;
-        menu.append(&quick_record)?;
+        if features.allows(Feature::Screenshots) { menu.append(&region)?; menu.append(&fullscreen)?; }
+        if features.allows(Feature::Screencasts) { menu.append(&quick_record)?; }
         menu.append(&PredefinedMenuItem::separator())?;
         let tools = Submenu::new("Tools", true);
         for (id, label) in [
@@ -244,28 +241,13 @@ impl Tray {
                 None,
             ))?;
         }
-        menu.append(&tools)?;
+        if features.allows(Feature::Utilities) { menu.append(&tools)?; }
         menu.append(&MenuItem::with_id("quit", "Quit Kielbox", true, None))?;
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_tooltip(format!("Kielbox — {}", presentation.status))
             .with_icon(state_icon(presentation.mode)?)
             .build()?;
-        let (tx, events) = mpsc::channel();
-        let click = tx.clone();
-        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-            let _ = tx.send(event.id.0);
-        }));
-        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                let _ = click.send(LEFT_CLICK.into());
-            }
-        }));
         Ok(Self {
             icon,
             status,
@@ -279,20 +261,32 @@ impl Tray {
             quick_state: QuickState::Idle,
             presentation,
             menu_on_left_click: true,
-            events,
         })
     }
 
-    /// Menu commands and icon clicks since the last call. A left click becomes the command
-    /// that stops the running recording; with nothing recording the menu opened instead.
+    /// Menu commands and icon clicks since the last call. Uses the libraries' queues: their
+    /// custom handlers can only be installed once and would retain the first tray's sender
+    /// after a feature-driven rebuild. A left click becomes the command that stops the
+    /// running recording; with nothing recording the menu opened instead.
     pub fn take_events(&self) -> Vec<String> {
         let stop = left_click_command(self.quick_state, self.presentation.mode);
-        self.events
+        let clicks = TrayIconEvent::receiver()
             .try_iter()
-            .filter_map(|event| match event.as_str() {
-                LEFT_CLICK => stop.map(str::to_owned),
-                _ => Some(event),
+            .filter(|event| {
+                matches!(
+                    event,
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    }
+                )
             })
+            .filter_map(|_| stop.map(str::to_owned));
+        MenuEvent::receiver()
+            .try_iter()
+            .map(|event| event.id.0)
+            .chain(clicks)
             .collect()
     }
 

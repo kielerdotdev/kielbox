@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro))]
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod diagnostics_io;
+mod features;
 #[cfg(windows)]
 mod elevated_disk;
 #[cfg(windows)]
