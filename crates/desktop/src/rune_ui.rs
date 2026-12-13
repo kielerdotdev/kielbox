@@ -532,7 +532,31 @@ impl State {
                 handle.open();
             }
         } else {
+            #[cfg(windows)]
+            if self.updates.as_ref().is_some_and(|u| u.settings.install_on_quit) {
+                self.queue_update(false);
+            }
             tx.quit();
+        }
+    }
+
+    /// Hand the downloaded, verified update to `main` to start after shutdown.
+    /// Call only after [`Self::prepare_shutdown`] succeeded.
+    #[cfg(windows)]
+    fn queue_update(&mut self, restart: bool) -> bool {
+        let Some(update) = self.updates.as_ref().and_then(|u| u.prepare_ready()) else {
+            return false;
+        };
+        match std::env::current_dir() {
+            Ok(root) => {
+                *crate::PENDING_UPDATE.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((update, root, restart));
+                true
+            }
+            Err(e) => {
+                self.notify(NoticeKind::Error, format!("Cannot install the update: {e}"));
+                false
+            }
         }
     }
     pub fn prepare_shutdown(&mut self) -> bool {
@@ -2848,8 +2872,37 @@ fn settings_app(s: &State) -> El {
                 update_actions(updates, ""),
                 true,
             ));
+        if updates.installed() {
+            let set = updates.settings.clone();
+            section = section
+                .child(update_switch("update-auto-check", "Check for updates automatically", set.automatic_checks, |u| &mut u.automatic_checks))
+                .child(update_switch("update-auto-download", "Download updates when Kielbox is idle", set.automatic_downloads, |u| &mut u.automatic_downloads))
+                .child(update_switch("update-install-on-quit", "Install downloaded updates when I quit", set.install_on_quit, |u| &mut u.install_on_quit));
+        }
     }
     section
+}
+
+/// Flips one update setting in both the preferences file and the running updater.
+#[cfg(windows)]
+fn update_switch(
+    key: &'static str,
+    title: &str,
+    on: bool,
+    field: fn(&mut crate::updates::Settings) -> &mut bool,
+) -> El {
+    theme::switch(key, title, on, move |s, _| {
+        let previous = s.preferences.updates.clone();
+        let value = field(&mut s.preferences.updates);
+        *value = !*value;
+        if s.save_preferences() {
+            if let Some(u) = &mut s.updates {
+                u.settings = s.preferences.updates.clone();
+            }
+        } else {
+            s.preferences.updates = previous;
+        }
+    })
 }
 
 /// Proxy for uploads and update checks. Credentials are not edited here: set
@@ -2989,22 +3042,8 @@ fn update_actions(updates: &crate::updates::Updates, key_prefix: &str) -> El {
                 .disabled(!updates.ready())
                 .on(|s, tx| {
                     s.update_dialog_open = false;
-                    if !s.prepare_shutdown() {
-                        return;
-                    }
-                    if let Some(update) =
-                        s.updates.as_ref().and_then(|u| u.prepare_ready())
-                    {
-                        match std::env::current_dir() {
-                            Ok(root) => {
-                                *crate::PENDING_UPDATE
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner()) =
-                                    Some((update, root));
-                                tx.quit();
-                            }
-                            Err(e) => s.notice = e.to_string(),
-                        }
+                    if s.prepare_shutdown() && s.queue_update(true) {
+                        tx.quit();
                     }
                 })
                 .build(),

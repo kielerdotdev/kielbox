@@ -34,7 +34,9 @@ projects, exports, the selected data folder, and bootstrap settings are retained
 
 Settings shows the installed version, channel, last check, available download,
 and **Restart to update** when a verified installer is ready. Automatic checks,
-idle downloads, and installation on Quit are independently configurable.
+idle downloads, and installation on Quit are independently configurable. Checks
+also run while replay or recording is on; downloads wait until capture stops.
+**Quit Kielbox** from the tray installs a downloaded update without relaunching.
 Checks and hashing run in a background worker, with bounded network operations.
 An update does not start a recording or upload recordings, paths, or preferences.
 
