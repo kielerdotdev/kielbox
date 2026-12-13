@@ -736,20 +736,21 @@ fn capture_utility(s: &mut AppState) {
                 Ok(())
             };
             let windows = snap_targets(&capturer);
-            if crate::rune_shot::supports_inline_capture(&frame, &monitors) {
-                crate::rune_shot::begin_for_utility(&overlay, frame, folder, monitors, windows, complete);
-            } else {
-                let app = app.ok_or("The utility window is unavailable.")?;
-                let Some(frame) = select_frozen_region(frame, monitors, windows)? else {
-                    return Ok(JobResult::Notice("Capture cancelled.".into()));
-                };
-                let path = save_screenshot(&folder, &frame)?;
-                app.update(move |s, _| {
-                    s.refresh();
-                    if let Err(message) = complete(s, path) {
-                        s.notice = message;
-                    }
-                });
+            match crate::rune_shot::inline_capture(frame, monitors, crate::rune_shot::display_under_pointer()) {
+                Ok(capture) => crate::rune_shot::begin_for_utility(&overlay, capture, folder, windows, complete),
+                Err((frame, monitors)) => {
+                    let app = app.ok_or("The utility window is unavailable.")?;
+                    let Some(frame) = select_frozen_region(frame, monitors, windows)? else {
+                        return Ok(JobResult::Notice("Capture cancelled.".into()));
+                    };
+                    let path = save_screenshot(&folder, &frame)?;
+                    app.update(move |s, _| {
+                        s.refresh();
+                        if let Err(message) = complete(s, path) {
+                            s.notice = message;
+                        }
+                    });
+                }
             }
             Ok(JobResult::Quiet)
         });
@@ -1868,13 +1869,22 @@ pub(crate) fn screenshot_with_window(
             }
             if matches!(target, CaptureTarget::Region | CaptureTarget::LastRegion) {
                 let monitors = capturer.monitors().unwrap_or_default();
-                if let Some(overlay) = overlay
-                    && crate::rune_shot::supports_inline_capture(&frame, &monitors)
-                {
-                    let windows = snap_targets(&capturer);
-                    crate::rune_shot::begin(&overlay, frame, folder, monitors, windows, consent);
-                    return Ok(ScreenshotResult::OverlayOpened);
-                }
+                // Select and annotate in place, like ShareX; the picker is the fallback.
+                let (frame, monitors) = match overlay {
+                    Some(overlay) => match crate::rune_shot::inline_capture(
+                        frame,
+                        monitors,
+                        crate::rune_shot::display_under_pointer(),
+                    ) {
+                        Ok(capture) => {
+                            let windows = snap_targets(&capturer);
+                            crate::rune_shot::begin(&overlay, capture, folder, windows, consent);
+                            return Ok(ScreenshotResult::OverlayOpened);
+                        }
+                        Err(inputs) => inputs,
+                    },
+                    None => (frame, monitors),
+                };
                 return match select_frozen_region(frame, monitors, snap_targets(&capturer))? {
                     Some(frame) => Ok(ScreenshotResult::Region(frame, folder, consent)),
                     None => Ok(ScreenshotResult::Cancelled),
