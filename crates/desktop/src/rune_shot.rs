@@ -198,52 +198,116 @@ pub fn install(app: &mut rune::App<AppState>) -> OverlayHandle<Shot> {
     overlay
 }
 
-/// Keep the inline annotator on a single display. Multi-display selections use
-/// the native picker, whose window is placed in virtual-desktop pixels.
+/// Keep the inline annotator on a single display. With one display it covers the desktop;
+/// with several it covers the display under the pointer (see [`inline_capture`]).
 pub fn supports_inline_capture(frame: &Frame, monitors: &[Monitor]) -> bool {
     let [monitor] = monitors else {
         return false;
     };
-    monitor.primary
-        && monitor.rect == frame.rect()
-        && frame.width() <= 8192
+    monitor.primary && monitor.rect == frame.rect() && fits_inline(frame)
+}
+
+fn fits_inline(frame: &Frame) -> bool {
+    frame.width() <= 8192
         && frame.height() <= 8192
         && u64::from(frame.width()) * u64::from(frame.height()) * 4 <= 128 * 1024 * 1024
+}
+
+/// A display found under the pointer: its bounds in desktop pixels and its native handle.
+#[derive(Clone, Copy, Debug)]
+pub struct PointerDisplay {
+    pub rect: Rect,
+    pub display: rune::NativeDisplayId,
+}
+
+/// What the in-place annotator shows: the frozen frame, its displays, and the display to
+/// cover (`None`: the single primary display, placed as one desktop rect).
+pub struct InlineCapture {
+    pub frame: Frame,
+    pub monitors: Vec<Monitor>,
+    pub display: Option<rune::NativeDisplayId>,
+}
+
+/// Annotate in place wherever possible, as ShareX does. One display: the whole desktop. Several:
+/// the display under the pointer, so each display keeps its own scale; a selection cannot
+/// cross displays there. `Err` returns the inputs for the full-desktop picker (no pointer
+/// display, or a display too large for the overlay surface).
+pub fn inline_capture(
+    frame: Frame,
+    monitors: Vec<Monitor>,
+    pointer: Option<PointerDisplay>,
+) -> Result<InlineCapture, (Frame, Vec<Monitor>)> {
+    if supports_inline_capture(&frame, &monitors) {
+        return Ok(InlineCapture { frame, monitors, display: None });
+    }
+    let Some(pointer) = pointer else {
+        return Err((frame, monitors));
+    };
+    match frame.crop_desktop(pointer.rect) {
+        Ok(crop) if crop.rect() == pointer.rect && fits_inline(&crop) => Ok(InlineCapture {
+            frame: crop,
+            monitors: monitors.into_iter().filter(|m| m.rect == pointer.rect).collect(),
+            display: Some(pointer.display),
+        }),
+        _ => Err((frame, monitors)),
+    }
+}
+
+/// The display under the pointer, in desktop pixels.
+#[cfg(windows)]
+pub fn display_under_pointer() -> Option<PointerDisplay> {
+    use windows::Win32::{
+        Foundation::POINT,
+        Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
+        UI::WindowsAndMessaging::GetCursorPos,
+    };
+    let mut point = POINT::default();
+    // SAFETY: plain Win32 queries with valid out-pointers; the HMONITOR is only read.
+    unsafe {
+        GetCursorPos(&mut point).ok()?;
+        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        let r = info.rcMonitor;
+        Some(PointerDisplay {
+            rect: Rect::new(
+                r.left,
+                r.top,
+                (r.right - r.left).max(1) as u32,
+                (r.bottom - r.top).max(1) as u32,
+            ),
+            display: rune::NativeDisplayId::Windows(monitor.0 as isize),
+        })
+    }
 }
 
 /// Freeze the complete desktop and start selecting. Any thread.
 pub fn begin(
     handle: &OverlayHandle<Shot>,
-    frame: Frame,
+    capture: InlineCapture,
     folder: PathBuf,
-    monitors: Vec<Monitor>,
     windows: Vec<WindowInfo>,
     consent: Option<crate::rune_uploads::CaptureConsent>,
 ) {
-    begin_with_destination(
-        handle,
-        frame,
-        folder,
-        monitors,
-        windows,
-        CaptureDestination::Library,
-        consent,
-    );
+    begin_with_destination(handle, capture, folder, windows, CaptureDestination::Library, consent);
 }
 
 pub fn begin_for_utility(
     handle: &OverlayHandle<Shot>,
-    frame: Frame,
+    capture: InlineCapture,
     folder: PathBuf,
-    monitors: Vec<Monitor>,
     windows: Vec<WindowInfo>,
     complete: impl FnOnce(&mut AppState, PathBuf) -> Result<(), String> + Send + 'static,
 ) {
     begin_with_destination(
         handle,
-        frame,
+        capture,
         folder,
-        monitors,
         windows,
         CaptureDestination::Utility(Box::new(complete)),
         None,
@@ -252,13 +316,13 @@ pub fn begin_for_utility(
 
 fn begin_with_destination(
     handle: &OverlayHandle<Shot>,
-    frame: Frame,
+    capture: InlineCapture,
     folder: PathBuf,
-    mut monitors: Vec<Monitor>,
     windows: Vec<WindowInfo>,
     destination: CaptureDestination,
     consent: Option<crate::rune_uploads::CaptureConsent>,
 ) {
+    let InlineCapture { frame, mut monitors, display } = capture;
     let rgba = frame
         .clone()
         .into_rgba8()
@@ -280,7 +344,18 @@ fn begin_with_destination(
             {
                 s.escape_down = escape_pressed();
             }
-            show.set_placement(Some(desktop_placement(desktop, scale)));
+            match display {
+                // One display: the desktop rect, in primary-display points.
+                None => {
+                    show.set_display(DisplayTarget::Primary);
+                    show.set_placement(Some(desktop_placement(desktop, scale)));
+                }
+                // Several: cover the display under the pointer at its own scale.
+                Some(native) => {
+                    show.set_display(DisplayTarget::Native(native));
+                    show.set_placement(Some(OverlayPlacement::FullScreen));
+                }
+            }
             show.show();
             show.request_keys();
             tx.instant();
@@ -1622,6 +1697,38 @@ mod tests {
         assert!(supports_inline_capture(&single, std::slice::from_ref(&primary)));
         assert!(!supports_inline_capture(&single, &[primary, other]));
         assert!(!supports_inline_capture(&single, &[]));
+    }
+
+    #[test]
+    fn several_displays_annotate_in_place_on_the_display_under_the_pointer() {
+        let desktop = frame();
+        let (w, h) = (desktop.width(), desktop.height());
+        let display = |x: i32, primary| Monitor {
+            id: format!("{x}"),
+            name: String::new(),
+            rect: Rect::new(desktop.rect().x + x, desktop.rect().y, w / 2, h),
+            scale_factor: if primary { 1.0 } else { 1.5 },
+            primary,
+            refresh_hz: None,
+            hdr: None,
+        };
+        let (left, right) = (display(0, true), display((w / 2) as i32, false));
+        let native = rune::NativeDisplayId::Windows(7);
+        let pointer = PointerDisplay { rect: right.rect, display: native };
+
+        let Ok(capture) = inline_capture(desktop.clone(), vec![left.clone(), right.clone()], Some(pointer))
+        else {
+            panic!("the display under the pointer should annotate in place");
+        };
+        assert_eq!(capture.frame.rect(), right.rect);
+        assert_eq!(capture.display, Some(native));
+        assert_eq!(capture.monitors.len(), 1);
+        assert_eq!(capture.monitors[0].rect, right.rect);
+
+        // No pointer display, or one outside the captured desktop: the desktop picker.
+        assert!(inline_capture(desktop.clone(), vec![left.clone(), right.clone()], None).is_err());
+        let outside = PointerDisplay { rect: Rect::new(100_000, 0, w, h), display: native };
+        assert!(inline_capture(desktop, vec![left, right], Some(outside)).is_err());
     }
 
     #[test]
