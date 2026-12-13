@@ -230,23 +230,27 @@ impl Actor {
     pub fn new(source: Source) -> Result<Self> {
         Self::with_view(source, View::default())
     }
-    /// Preserve native desktop pixels for common multi-monitor layouts, with a 64 MiB raster budget.
+    /// Preserve native desktop pixels (up to four 4K monitors), so the region overlay can draw
+    /// the preview 1:1 over the frozen desktop. The work budget leaves room for effect halos
+    /// (blur, pixelate) so the preview density stays at 1 while annotating; a varying density
+    /// visibly rescales the whole desktop.
     pub fn desktop(frame: Frame) -> Result<Self> {
-        const DESKTOP_WORK_PIXELS: u64 = 16 * 1024 * 1024;
+        const DESKTOP_VIEW_PIXELS: u64 = 36 * 1024 * 1024;
         let mut width = frame.width().clamp(1, 16384);
         let mut height = frame.height().clamp(1, 16384);
         let pixels = width as u64 * height as u64;
-        if pixels > DESKTOP_WORK_PIXELS {
-            let scale = (DESKTOP_WORK_PIXELS as f64 / pixels as f64).sqrt();
+        if pixels > DESKTOP_VIEW_PIXELS {
+            let scale = (DESKTOP_VIEW_PIXELS as f64 / pixels as f64).sqrt();
             width = (width as f64 * scale).floor().max(1.) as u32;
             height = (height as f64 * scale).floor().max(1.) as u32;
         }
+        let work_pixels = (width as u64 * height as u64 * 2).max(16 * 1024 * 1024);
         Self::with_view(
             Source::Image(frame),
             View {
                 width,
                 height,
-                work_pixels: DESKTOP_WORK_PIXELS,
+                work_pixels,
                 ..View::default()
             },
         )

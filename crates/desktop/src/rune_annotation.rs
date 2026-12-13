@@ -128,6 +128,11 @@ impl Annotation {
             draft: vec![],
         })
     }
+    /// Whether the latest preview is the image at exactly one raster pixel per image pixel.
+    pub fn pixel_exact(&self) -> bool {
+        let g = self.geometry;
+        g.scale == 1.0 && g.density == 1.0 && g.raster_offset == (0.0, 0.0)
+    }
     /// Maps a point in the displayed raster back to the original image coordinates.
     pub fn image_point(&self, x: f32, y: f32, element: (f32, f32)) -> a::PointF {
         let g = self.geometry;

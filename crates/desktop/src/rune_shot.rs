@@ -792,8 +792,10 @@ impl Session {
         Rect::new(0, 0, self.size.0 as u32, self.size.1 as u32)
     }
     /// The snap target a press or Enter at this pixel would select: none over the selection.
-    fn snap_at(&self, x: f32, y: f32) -> Option<Rect> {
-        if self.contains(x, y) || self.edges(x, y).is_some() {
+    /// The window or control a click at this pixel would select. Like ShareX, snapping
+    /// stops once there is a selection, unless a press would add another region.
+    fn snap_at(&self, x: f32, y: f32, adding: bool) -> Option<Rect> {
+        if (self.selection.is_some() && !adding) || self.contains(x, y) || self.edges(x, y).is_some() {
             return None;
         }
         regions::snap_target_at(&self.targets, px_point(x, y))
@@ -823,7 +825,7 @@ impl Session {
     /// A press outside the selection starts a new one. With `add` the old selection is kept
     /// as a region; otherwise every region is dropped.
     fn begin_new(&mut self, x: f32, y: f32, add: bool) -> Gesture {
-        let target = self.snap_at(x, y);
+        let target = self.snap_at(x, y, add);
         let added = add && self.selection.is_some_and(|r| self.current_of(r));
         if added {
             self.commit();
@@ -1380,7 +1382,8 @@ fn hover(s: &mut Core, p: rune::PointerEvent, tx: &mut Tx) {
     let (px, py) = (p.x / k, p.y / k);
     let was_keyboard = session.cursor.is_keyboard();
     session.cursor.follow_pointer(px_point(px, py));
-    let hover = if session.tool.is_none() { session.snap_at(px, py) } else { None };
+    let adding = session.multi || tx.mods().shift;
+    let hover = if session.tool.is_none() { session.snap_at(px, py, adding) } else { None };
     if hover != session.hover || was_keyboard != session.cursor.is_keyboard() {
         session.hover = hover;
         tx.instant();
@@ -1683,9 +1686,11 @@ fn render(session: &Session, pane: &Shot) -> El {
     root = root.child(match pane.monitor {
         // Every pane reads the same retained preview frame (the surface keeps its latest
         // frame for any renderer), drawn over the whole desktop and clipped by the window.
-        _ if session.annotation.has_objects => {
-            background.native_surface(&session.annotation.surface, rune::SurfaceFit::Fit)
-        }
+        // Pixel-exact like the frozen slices when it can be, so the first annotation doesn't
+        // rescale the screens.
+        _ if session.annotation.has_objects => background
+            .native_surface(&session.annotation.surface, rune::SurfaceFit::Fit)
+            .surface_unscaled(pane.monitor.is_some() && session.annotation.pixel_exact()),
         Some(m) => el()
             .absolute(m.x as f32 * k, m.y as f32 * k)
             .size(m.width as f32 * k, m.height as f32 * k)
@@ -2239,9 +2244,9 @@ mod tests {
             ],
             frame().rect(),
         );
-        assert_eq!(session.snap_at(5.0, 5.0), Some(Rect::new(4, 4, 6, 4)));
-        assert_eq!(session.snap_at(15.0, 15.0), Some(Rect::new(2, 2, 20, 16)));
-        assert_eq!(session.snap_at(30.0, 20.0), None);
+        assert_eq!(session.snap_at(5.0, 5.0, false), Some(Rect::new(4, 4, 6, 4)));
+        assert_eq!(session.snap_at(15.0, 15.0, false), Some(Rect::new(2, 2, 20, 16)));
+        assert_eq!(session.snap_at(30.0, 20.0, false), None);
         // A click (press and release in place) selects the control under it.
         let Gesture::New { target, added, .. } = session.begin_new(5.0, 5.0, false) else {
             unreachable!()
@@ -2249,7 +2254,10 @@ mod tests {
         session.end_new(target, added);
         assert_eq!(session.selection, Some([4.0, 4.0, 6.0, 4.0]));
         // Over the selection there is nothing to snap to.
-        assert_eq!(session.snap_at(5.0, 5.0), None);
+        assert_eq!(session.snap_at(5.0, 5.0, true), None);
+        // Once there is a selection, snapping stops elsewhere too, unless adding a region.
+        assert_eq!(session.snap_at(21.0, 17.5, false), None);
+        assert_eq!(session.snap_at(21.0, 17.5, true), Some(Rect::new(2, 2, 20, 16)));
         // A real drag ignores the target.
         let Gesture::New { target, added, .. } = session.begin_new(15.0, 15.0, false) else {
             unreachable!()
