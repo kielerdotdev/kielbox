@@ -1855,7 +1855,11 @@ pub(crate) fn screenshot_with_window(
 ) {
     use crate::rune_ui::ScreenshotResult;
     use toolkit::core::workflow::CaptureTarget;
-    if s.screenshot_pending || s.selected_region.is_some() || crate::rune_shot::shutdown_blocked() {
+    // Only one region overlay at a time; full-screen, window and remembered-region captures
+    // still run while it is open (they capture what is under it).
+    let region = target == CaptureTarget::Region
+        || (target == CaptureTarget::LastRegion && s.last_region.is_none());
+    if s.screenshot_pending || (region && crate::rune_shot::shutdown_blocked()) {
         s.notice = "Finish or cancel the current screenshot first.".into();
         return;
     }
@@ -1904,7 +1908,14 @@ pub(crate) fn screenshot_with_window(
                     None => (frame, monitors),
                 };
                 return match select_frozen_region(frame, monitors, snap_targets(&capturer))? {
-                    Some(frame) => Ok(ScreenshotResult::Region(frame, folder, consent)),
+                    // No dialog afterwards: the picker's region is saved and copied at once.
+                    Some(frame) => {
+                        let path = save_screenshot(&folder, &frame)?;
+                        if let Err(error) = crate::rune_shot::copy_capture(&frame) {
+                            tracing::warn!(%error, "region screenshot saved but not copied");
+                        }
+                        Ok(ScreenshotResult::Saved(path, consent))
+                    }
                     None => Ok(ScreenshotResult::Cancelled),
                 };
             }
@@ -1912,45 +1923,6 @@ pub(crate) fn screenshot_with_window(
         })();
         Ok(JobResult::ScreenshotFinished(result))
     });
-}
-
-#[cfg(windows)]
-pub(crate) fn deliver_selected_region(s: &mut AppState, action: RegionDelivery) {
-    if s.region_delivery_pending {
-        return;
-    }
-    let Some((frame, folder, consent)) = s.selected_region.clone() else {
-        return;
-    };
-    s.region_delivery_pending = s.try_feature_job(Feature::Screenshots, move || {
-        let deliver = || match &action {
-            RegionDelivery::Copy => crate::rune_shot::copy_capture(&frame).map(|()| None),
-            RegionDelivery::Save | RegionDelivery::Edit => {
-                save_screenshot(&folder, &frame).map(|path| {
-                    Some((
-                        path,
-                        consent.clone(),
-                        matches!(action, RegionDelivery::Edit),
-                    ))
-                })
-            }
-            RegionDelivery::SaveAs(path) => util::save_image(path, &frame)
-                .map(|()| Some((path.clone(), consent.clone(), false)))
-                .map_err(|error| error.to_string()),
-        };
-        Ok(match deliver() {
-            Ok(output) => JobResult::RegionDelivered(output),
-            Err(error) => JobResult::RegionDeliveryFailed(error),
-        })
-    });
-}
-
-#[cfg(windows)]
-pub(crate) enum RegionDelivery {
-    Copy,
-    Save,
-    Edit,
-    SaveAs(PathBuf),
 }
 
 /// Windows, client areas and controls the multi-display picker snaps to. Best effort: a

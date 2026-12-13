@@ -81,7 +81,6 @@ pub(crate) fn start(s: &mut AppState) {
         return;
     }
     if s.screenshot_pending
-        || s.selected_region.is_some()
         || s.capture.picking
         || crate::rune_shot::shutdown_blocked()
     {

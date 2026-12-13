@@ -834,7 +834,6 @@ pub(crate) fn pick_target(s: &mut AppState, mode: screenshot_overlay::SelectMode
     }
     if s.capture.picking
         || s.screenshot_pending
-        || s.selected_region.is_some()
         || crate::rune_shot::shutdown_blocked()
     {
         s.notice = "Finish or cancel the current capture first.".into();
