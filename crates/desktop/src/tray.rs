@@ -2,9 +2,24 @@
 use crate::rune_capture::NativeMode;
 use std::sync::mpsc;
 use tray_icon::{
-    Icon, TrayIcon, TrayIconBuilder,
+    Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
     menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu},
 };
+
+/// Sent for a left click on the icon; [`Tray::take_events`] turns it into a command.
+const LEFT_CLICK: &str = "tray-left-click";
+
+/// What a left click on the icon does: while a screencast or a native recording runs it
+/// stops and saves it (the same commands as the menu items) instead of opening the menu.
+fn left_click_command(quick: QuickState, mode: Mode) -> Option<&'static str> {
+    match quick {
+        QuickState::Countdown | QuickState::Starting | QuickState::Recording | QuickState::Paused => {
+            Some("quick-record")
+        }
+        _ if mode == Mode::Recording => Some("record"),
+        _ => None,
+    }
+}
 
 pub struct Tray {
     icon: TrayIcon,
@@ -18,7 +33,9 @@ pub struct Tray {
     quick_label: String,
     quick_state: QuickState,
     presentation: Presentation,
-    pub events: mpsc::Receiver<String>,
+    /// Whether a left click currently opens the menu (no recording to stop).
+    menu_on_left_click: bool,
+    events: mpsc::Receiver<String>,
 }
 
 /// Owned, inexpensive snapshot: callers never lend pipeline state to the tray.
@@ -235,8 +252,19 @@ impl Tray {
             .with_icon(state_icon(presentation.mode)?)
             .build()?;
         let (tx, events) = mpsc::channel();
+        let click = tx.clone();
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
             let _ = tx.send(event.id.0);
+        }));
+        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let _ = click.send(LEFT_CLICK.into());
+            }
         }));
         Ok(Self {
             icon,
@@ -250,8 +278,22 @@ impl Tray {
             quick_label: String::new(),
             quick_state: QuickState::Idle,
             presentation,
+            menu_on_left_click: true,
             events,
         })
+    }
+
+    /// Menu commands and icon clicks since the last call. A left click becomes the command
+    /// that stops the running recording; with nothing recording the menu opened instead.
+    pub fn take_events(&self) -> Vec<String> {
+        let stop = left_click_command(self.quick_state, self.presentation.mode);
+        self.events
+            .try_iter()
+            .filter_map(|event| match event.as_str() {
+                LEFT_CLICK => stop.map(str::to_owned),
+                _ => Some(event),
+            })
+            .collect()
     }
 
     /// Safe to call each UI poll: identical visible state performs no native work.
@@ -288,6 +330,11 @@ impl Tray {
     }
     pub fn update(&mut self, state: TrayState, hotkeys: &[String; 7]) -> anyhow::Result<()> {
         let next = Presentation::new(state, hotkeys).with_screencast(self.quick_state);
+        let menu = left_click_command(self.quick_state, next.mode).is_none();
+        if menu != self.menu_on_left_click {
+            self.icon.set_show_menu_on_left_click(menu);
+            self.menu_on_left_click = menu;
+        }
         let previous = &self.presentation;
         if *previous == next {
             return Ok(());
@@ -511,6 +558,21 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn left_click_stops_what_is_recording_and_otherwise_opens_the_menu() {
+        use QuickState::*;
+        for quick in [Countdown, Starting, Recording, Paused] {
+            assert_eq!(left_click_command(quick, Mode::Off), Some("quick-record"));
+            assert_eq!(left_click_command(quick, Mode::Recording), Some("quick-record"));
+        }
+        for quick in [Idle, Failed, Finishing] {
+            assert_eq!(left_click_command(quick, Mode::Recording), Some("record"));
+            for mode in [Mode::Off, Mode::Starting, Mode::Replay, Mode::Stopping] {
+                assert_eq!(left_click_command(quick, mode), None, "{quick:?} {mode:?}");
             }
         }
     }

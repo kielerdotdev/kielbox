@@ -1088,7 +1088,7 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         let events: Vec<_> = s
             .tray
             .as_ref()
-            .map(|t| t.events.try_iter().collect())
+            .map(|t| t.take_events())
             .unwrap_or_default();
         for event in events {
             let span = tracing::info_span!(parent: None, "desktop.command");
