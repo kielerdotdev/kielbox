@@ -174,9 +174,9 @@ jobs:
           cargo test --locked --no-fail-fast -p disk -p clean -p upload -p toolkit-services -p telemetry
           if ($LASTEXITCODE -ne 0) { throw 'Windows tests failed' }
 
-      - name: Test the updater and update handoff
+      - name: Test the updater, update handoff and tray
         run: |
-          cargo test --locked -p desktop -- updates:: update_handoff::
+          cargo test --locked -p desktop -- updates:: update_handoff:: tray::
           if ($LASTEXITCODE -ne 0) { throw 'Updater tests failed' }
 
   publish-preview:
