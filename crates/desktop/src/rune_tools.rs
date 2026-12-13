@@ -1,3 +1,4 @@
+use crate::features::Feature;
 use crate::{
     rune_theme::{self as theme, Btn, c, icons},
     rune_ui::{self as ui, JobResult, State as AppState},
@@ -418,6 +419,14 @@ pub struct Disk {
     message: String,
 }
 impl Disk {
+    /// Cancels a scan and forgets its result (storage analysis turned off).
+    pub fn close(&mut self) {
+        self.cancel.cancel();
+        self.job = None;
+        self.tree = None;
+        self.root = 0;
+        self.message.clear();
+    }
     fn start(&mut self, path: PathBuf, wake: rune::Waker) {
         self.cancel.cancel();
         self.tree = None;
@@ -590,6 +599,7 @@ const GROUPS: [(&str, &[util::Tool]); 5] = [
 ];
 
 pub fn open_tool(s: &mut AppState, tool: util::Tool) {
+    if !s.require(Feature::Utilities) { return; }
     if s.tools.tool != tool || !s.tools.open {
         s.tools.reset(tool);
     }
@@ -622,6 +632,9 @@ pub fn view(s: &AppState) -> El {
             .child(theme::section_label(group).px(10.0).pb(6.0));
         let mut any = false;
         for &tool in tools {
+            if !s.allows(Feature::Utilities) {
+                continue;
+            }
             let key = format!("tools-{tool:?}");
             let i = tool_icon(tool);
             let title = tool_title(tool);
@@ -717,12 +730,13 @@ fn back(key: &str, title: &str, action: impl Fn(&mut AppState, &mut rune::Tx) + 
 
 /// Routes the reviewed screenshot overlay back to the originating utility, never the editor.
 fn capture_utility(s: &mut AppState) {
+    if !s.require(Feature::Utilities) { return; }
     #[cfg(windows)]
     if let Some(overlay) = s.shot.clone() {
         let ticket = s.tools.capture_ticket();
         let folder = s.preferences.folder.clone();
         let app = s.handle.clone();
-        s.job(move || {
+        s.feature_job(Feature::Utilities, move || {
             let capturer = toolkit::services::ScreenCapturer::detect(None, toolkit::services::LastRegionStore::none());
             let frame = capturer.with(|source| source.capture_desktop(&Default::default())).map_err(|e| e.to_string())?;
             let monitors = capturer.monitors().unwrap_or_default();
@@ -1225,7 +1239,7 @@ fn tool_page(s: &AppState) -> El {
             Btn::new("utility-run", "Run")
                 .primary()
                 .disabled(t.job.is_some())
-                .on(|s, _| s.tools.run(s.wake.clone()))
+                .on(|s, _| { if s.require(Feature::Utilities) { s.tools.run(s.wake.clone()); } })
                 .build(),
         )
         .child(
@@ -1272,7 +1286,7 @@ fn tool_page(s: &AppState) -> El {
             .on(move |s, _| {
                 let image = image.clone();
                 let text = text.clone();
-                s.job(move || {
+                s.feature_job(Feature::Utilities, move || {
                     use toolkit::core::workflow::Clipboard;
                     let clipboard = toolkit::services::SystemClipboard::new(Default::default());
                     if let Some(frame) = image {
@@ -1433,7 +1447,11 @@ pub fn disk_view(s: &AppState) -> El {
             let path = PathBuf::from(drive);
             Btn::new(format!("disk-drive-{drive}"), drive.clone())
                 .disabled(d.job.is_some())
-                .on(move |s, _| s.disk.start(path.clone(), s.wake.clone()))
+                .on(move |s, _| {
+                    if s.require(Feature::StorageAnalysis) {
+                        s.disk.start(path.clone(), s.wake.clone());
+                    }
+                })
                 .build()
         }));
     } else {
@@ -1464,7 +1482,11 @@ pub fn disk_view(s: &AppState) -> El {
                 tx.open_folder(
                     Default::default(),
                     |s: &mut AppState, result, _| match result {
-                        Ok(Some(path)) => s.disk.start(path, s.wake.clone()),
+                        Ok(Some(path)) => {
+                            if s.require(Feature::StorageAnalysis) {
+                                s.disk.start(path, s.wake.clone());
+                            }
+                        }
                         Err(e) => s.notice = e.to_string(),
                         _ => {}
                     },
@@ -1797,7 +1819,7 @@ pub fn screenshot(s: &mut AppState, target: toolkit::core::workflow::CaptureTarg
 #[cfg(windows)]
 pub(crate) fn choose_screenshot_window(s: &mut AppState) {
     let revision = s.begin_window_picker();
-    s.job(move || {
+    s.feature_job(Feature::Screenshots, move || {
         let capturer = toolkit::services::ScreenCapturer::detect(
             None,
             toolkit::services::LastRegionStore::none(),
@@ -1842,7 +1864,7 @@ pub(crate) fn screenshot_with_window(
     let consent = crate::rune_uploads::capture_consent(s);
     // Without a remembered region, "Last region" asks for one like Region does.
     let last_region = s.last_region.filter(|_| target == CaptureTarget::LastRegion);
-    s.screenshot_pending = s.try_job(move || {
+    s.screenshot_pending = s.try_feature_job(Feature::Screenshots, move || {
         let result = (|| {
             let capturer = toolkit::services::ScreenCapturer::detect(
                 None,
@@ -1904,7 +1926,7 @@ pub(crate) fn deliver_selected_region(s: &mut AppState, action: RegionDelivery) 
     let Some((frame, folder, consent)) = s.selected_region.clone() else {
         return;
     };
-    s.region_delivery_pending = s.try_job(move || {
+    s.region_delivery_pending = s.try_feature_job(Feature::Screenshots, move || {
         let deliver = || match &action {
             RegionDelivery::Copy => crate::rune_shot::copy_capture(&frame).map(|()| None),
             RegionDelivery::Save | RegionDelivery::Edit => {

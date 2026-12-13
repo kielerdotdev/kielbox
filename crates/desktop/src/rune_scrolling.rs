@@ -74,6 +74,9 @@ fn settings(p: &ScrollingPreferences) -> (ScrollSettings, StitchOptions) {
 
 /// Starts a scrolling capture: hide Kielbox, pick on the frozen screen, scroll and stitch.
 pub(crate) fn start(s: &mut AppState) {
+    if !s.require(crate::features::Feature::Screenshots) {
+        return;
+    }
     if s.scrolling.busy() {
         return;
     }
@@ -95,7 +98,7 @@ pub(crate) fn start(s: &mut AppState) {
     if let Some(handle) = &s.handle {
         handle.hide();
     }
-    let started = s.try_job(move || {
+    let started = s.try_feature_job(crate::features::Feature::Screenshots, move || {
         let result = run(&job, &wake, scroll, stitch).and_then(|capture| {
             let Some(capture) = capture else { return Ok(Outcome::Cancelled) };
             let path = crate::rune_tools::save_screenshot(&folder, &capture.frame)?;
