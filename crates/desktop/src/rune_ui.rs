@@ -88,10 +88,6 @@ pub enum JobResult {
     #[cfg(windows)]
     WindowTargets(u64, Result<Vec<toolkit::types::WindowInfo>, String>),
     #[cfg(windows)]
-    RegionDelivered(Option<(PathBuf, Option<crate::rune_uploads::CaptureConsent>, bool)>),
-    #[cfg(windows)]
-    RegionDeliveryFailed(String),
-    #[cfg(windows)]
     ScreenshotFinished(Result<ScreenshotResult, String>),
     /// The quick screencast target picker closed (`None`: cancelled).
     #[cfg(windows)]
@@ -105,11 +101,6 @@ pub enum JobResult {
 #[cfg(windows)]
 pub(crate) enum ScreenshotResult {
     Saved(PathBuf, Option<crate::rune_uploads::CaptureConsent>),
-    Region(
-        toolkit::types::Frame,
-        PathBuf,
-        Option<crate::rune_uploads::CaptureConsent>,
-    ),
     Cancelled,
     OverlayOpened,
 }
@@ -234,18 +225,6 @@ pub struct State {
     /// this session only.
     pub(crate) last_region: Option<toolkit::types::Rect>,
     #[cfg(windows)]
-    pub(crate) selected_region: Option<(
-        std::sync::Arc<toolkit::types::Frame>,
-        PathBuf,
-        Option<crate::rune_uploads::CaptureConsent>,
-    )>,
-    #[cfg(windows)]
-    pub(crate) region_delivery_pending: bool,
-    #[cfg(windows)]
-    region_delivery_error: Option<String>,
-    #[cfg(windows)]
-    region_save_dialog: bool,
-    #[cfg(windows)]
     pub(crate) screenshot_pending: bool,
     #[cfg(windows)]
     pub(crate) scrolling: crate::rune_scrolling::Scrolling,
@@ -336,14 +315,6 @@ impl State {
             #[cfg(windows)]
             window_picker_open: false,
             last_region: None,
-            #[cfg(windows)]
-            selected_region: None,
-            #[cfg(windows)]
-            region_delivery_pending: false,
-            #[cfg(windows)]
-            region_delivery_error: None,
-            #[cfg(windows)]
-            region_save_dialog: false,
             #[cfg(windows)]
             screenshot_pending: false,
             #[cfg(windows)]
@@ -589,7 +560,7 @@ impl State {
                 );
                 return false;
             }
-            if self.selected_region.is_some() || crate::rune_shot::shutdown_blocked() {
+            if crate::rune_shot::shutdown_blocked() {
                 self.notify(
                     NoticeKind::Error,
                     "Finish or cancel the screenshot, then try again.",
@@ -616,7 +587,7 @@ impl State {
             || crate::rune_shot::shutdown_blocked();
         #[cfg(windows)]
         {
-            blocked |= self.capture.status().0 != Status::Off || self.selected_region.is_some();
+            blocked |= self.capture.status().0 != Status::Off;
         }
         blocked
     }
@@ -975,30 +946,6 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
                 }
             }
             #[cfg(windows)]
-            Ok(JobResult::RegionDelivered(output)) => {
-                if let Some((frame, ..)) = s.selected_region.take() {
-                    s.last_region = Some(frame.rect());
-                }
-                s.region_delivery_pending = false;
-                if let Some((path, consent, open)) = output {
-                    s.finalized_capture(path.clone(), consent);
-                    s.notify(
-                        NoticeKind::Success,
-                        format!("Screenshot saved to {}.", path.display()),
-                    );
-                    if open {
-                        s.open(path);
-                    }
-                } else {
-                    s.notify(NoticeKind::Success, "Screenshot copied.");
-                }
-            }
-            #[cfg(windows)]
-            Ok(JobResult::RegionDeliveryFailed(error)) => {
-                s.region_delivery_pending = false;
-                s.region_delivery_error = Some(error);
-            }
-            #[cfg(windows)]
             Ok(JobResult::ScreenshotFinished(outcome)) => {
                 s.screenshot_pending = false;
                 match outcome {
@@ -1006,13 +953,6 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
                         let message = format!("Screenshot saved to {}.", path.display());
                         s.finalized_capture(path, consent);
                         s.notify(NoticeKind::Success, message);
-                    }
-                    Ok(ScreenshotResult::Region(frame, folder, consent)) => {
-                        s.selected_region = Some((std::sync::Arc::new(frame), folder, consent));
-                        s.region_delivery_error = None;
-                        if let Some(handle) = &s.handle {
-                            handle.open();
-                        }
                     }
                     Ok(ScreenshotResult::Cancelled) => {
                         s.notify(NoticeKind::Success, "Capture cancelled.")
@@ -1045,14 +985,6 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     #[cfg(windows)]
     if s.jobs.is_empty() && s.screenshot_pending {
         s.screenshot_pending = false;
-        changed = true;
-    }
-    #[cfg(windows)]
-    if s.jobs.is_empty() && s.region_delivery_pending {
-        s.region_delivery_pending = false;
-        s.region_delivery_error = Some(
-            "Screenshot delivery stopped unexpectedly. Your selection is still available.".into(),
-        );
         changed = true;
     }
     #[cfg(windows)]
@@ -1254,99 +1186,6 @@ fn window_picker(s: &State) -> El {
         .child(row().w_full().pt(60.0).justify_center().child(panel))
 }
 
-#[cfg(windows)]
-fn region_delivery(s: &State) -> El {
-    use crate::rune_tools::{RegionDelivery, deliver_selected_region};
-    let close = |s: &mut State| {
-        if !s.region_delivery_pending && !s.region_save_dialog {
-            s.selected_region = None;
-        }
-    };
-    let frame = &s.selected_region.as_ref().unwrap().0;
-    let busy = s.region_delivery_pending || s.region_save_dialog;
-    let mut panel = theme::floating(
-        col()
-            .key("screenshot-region-delivery")
-            .role("dialog")
-            .label("Finish screenshot")
-            .modal(true, close)
-            .w(480.0)
-            .padding(16.0)
-            .gap(12.0),
-    )
-    .on_press(|_: &mut State| {})
-    .child(theme::h1("Finish screenshot"))
-    .child(theme::small(format!(
-        "{} × {} px selected",
-        frame.width(),
-        frame.height()
-    )));
-    if let Some(error) = &s.region_delivery_error {
-        panel = panel.child(theme::small(error.clone()).wrap().role("alert"));
-    }
-    if busy {
-        panel = panel.child(theme::small("Finishing screenshot…").role("status"));
-    }
-    panel = panel.child(
-        row()
-            .gap(8.0)
-            .flex_wrap()
-            .child(
-                Btn::new("region-delivery-copy", "Copy only")
-                    .disabled(busy)
-                    .on(|s, _| deliver_selected_region(s, RegionDelivery::Copy))
-                    .build(),
-            )
-            .child(
-                Btn::new("region-delivery-save", "Save")
-                    .disabled(busy)
-                    .on(|s, _| deliver_selected_region(s, RegionDelivery::Save))
-                    .build(),
-            )
-            .child(
-                Btn::new("region-delivery-save-as", "Save elsewhere…")
-                    .disabled(busy)
-                    .on(|s, tx| {
-                        if s.region_save_dialog {
-                            return;
-                        }
-                        s.region_save_dialog = true;
-                        tx.save_file(
-                            rune::FileDialogOptions::default().filter("PNG", &["png"]),
-                            |s: &mut State, answer, _| {
-                                s.region_save_dialog = false;
-                                match answer {
-                                    Ok(Some(path)) => {
-                                        deliver_selected_region(s, RegionDelivery::SaveAs(path))
-                                    }
-                                    Err(error) => s.region_delivery_error = Some(error.to_string()),
-                                    _ => {}
-                                }
-                            },
-                        );
-                    })
-                    .build(),
-            )
-            .child(
-                Btn::new("region-delivery-edit", "Save and edit")
-                    .primary()
-                    .disabled(busy)
-                    .on(|s, _| deliver_selected_region(s, RegionDelivery::Edit))
-                    .build(),
-            )
-            .child(
-                Btn::new("region-delivery-cancel", "Cancel")
-                    .ghost()
-                    .disabled(busy)
-                    .on(move |s, _| close(s))
-                    .build(),
-            ),
-    );
-    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(theme::black(0.45))
-        .on_press(close)
-        .child(row().w_full().pt(60.0).justify_center().child(panel))
-}
 #[tracing::instrument(skip_all, parent = None, name = "ui.keyboard")]
 pub fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     #[cfg(windows)]
@@ -1365,7 +1204,7 @@ pub fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     #[cfg(windows)]
-    if s.window_picker_open || s.selected_region.is_some() || s.update_dialog_open {
+    if s.window_picker_open || s.update_dialog_open {
         return false;
     }
     if matches!(event.key, Key::Command('k')) {
@@ -1455,10 +1294,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     #[cfg(windows)]
     if s.window_picker_open {
         root = root.child(window_picker(s));
-    }
-    #[cfg(windows)]
-    if s.selected_region.is_some() {
-        root = root.child(region_delivery(s));
     }
     if let Some(palette) = crate::rune_palette::view(s) {
         root = root.child(palette);

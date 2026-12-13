@@ -23,7 +23,9 @@ use rune::{
     text,
 };
 use std::{
+    cell::RefCell,
     path::PathBuf,
+    rc::Rc,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -137,7 +139,7 @@ pub enum CaptureDestination {
 type Delivery = Result<(Option<PathBuf>, Option<String>), String>;
 
 struct DeliveryWorker(std::thread::JoinHandle<Delivery>);
-impl Drop for Shot {
+impl Drop for Core {
     fn drop(&mut self) {
         // The worker never queues UI updates or waits for the UI thread.
         if let Some(worker) = self.worker.take() {
@@ -149,10 +151,11 @@ impl Drop for Shot {
     }
 }
 
+/// Capture state shared by every pane: the session, delivery and the panes themselves.
 #[derive(Default)]
-pub struct Shot {
-    handle: Option<OverlayHandle<Shot>>,
+pub struct Core {
     app: Option<AppHandle<AppState>>,
+    /// Wakes pane 0, which polls the session (annotation actor, delivery, Escape).
     wake: Option<rune::Waker>,
     session: Option<Session>,
     /// Scripted fixture runs wait for the annotation worker each frame, so virtual time
@@ -162,11 +165,92 @@ pub struct Shot {
     last_region: Option<(Rect, Rect)>,
     #[cfg(windows)]
     escape_down: bool,
+    /// One overlay per monitor, pane 0 first; extra panes are created as needed and reused.
+    panes: Vec<OverlayHandle<Shot>>,
+    /// Each pane's waker, by pane index, so a change in one redraws the others.
+    wakers: Vec<Option<rune::Waker>>,
+    /// Bumped on every change; a pane redraws when it differs from what it last drew.
+    generation: u64,
 }
 
-/// Adds the overlay, hidden until a region capture starts.
-pub fn install(app: &mut rune::App<AppState>) -> OverlayHandle<Shot> {
-    let spec = OverlaySpec {
+impl Core {
+    /// Marks the shared state changed and wakes every pane except `from`.
+    fn changed(&mut self, from: usize) {
+        self.generation = self.generation.wrapping_add(1);
+        for (i, wake) in self.wakers.iter().enumerate() {
+            if i != from
+                && let Some(wake) = wake
+            {
+                wake();
+            }
+        }
+    }
+}
+
+std::thread_local! {
+    /// The core of the installed overlay, for panes created later on the UI thread.
+    static INSTALLED: std::cell::RefCell<Option<Rc<RefCell<Core>>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// One overlay window. Every pane shows the same capture: the whole desktop laid out in this
+/// pane's points and shifted so its own monitor fills the window (as ShareX does, one window
+/// per monitor). Pointer positions are element-local, so they arrive in desktop points.
+pub struct Shot {
+    core: Rc<RefCell<Core>>,
+    pane: usize,
+    /// This pane's monitor in desktop-local pixels; `None` fits the whole desktop to the
+    /// window (the fixture app).
+    monitor: Option<Rect>,
+    /// The window's size in points, from layout (estimated from the monitor's scale first).
+    window: (f32, f32),
+    /// The core generation this pane last drew.
+    seen: u64,
+    /// This pane's slice of the frozen desktop.
+    frozen: rune::Pixels,
+}
+
+impl Default for Shot {
+    fn default() -> Self {
+        Self::pane(Rc::default(), 0)
+    }
+}
+
+impl Shot {
+    fn pane(core: Rc<RefCell<Core>>, pane: usize) -> Self {
+        Self { core, pane, monitor: None, window: (0.0, 0.0), seen: u64::MAX, frozen: rune::Pixels::new() }
+    }
+
+    /// Points per desktop pixel in this pane, if its monitor and window size are known.
+    fn pane_k(&self) -> Option<f32> {
+        let m = self.monitor?;
+        (m.width > 0 && self.window.0 > 0.0).then(|| self.window.0 / m.width as f32)
+    }
+
+    /// Sets the session's view to the whole desktop in this pane's points, so
+    /// [`Session::k`] is this pane's scale.
+    fn apply(&self, core: &mut Core) {
+        let Some(session) = &mut core.session else {
+            return;
+        };
+        session.view = match (self.monitor, self.pane_k()) {
+            (Some(_), Some(k)) => (session.size.0 * k, session.size.1 * k),
+            (Some(_), None) => (0.0, 0.0),
+            (None, _) => self.window,
+        };
+    }
+
+    /// Runs `f` on the shared core with this pane's geometry, then redraws the other panes.
+    fn with<R>(&self, f: impl FnOnce(&mut Core) -> R) -> R {
+        let mut core = self.core.borrow_mut();
+        self.apply(&mut core);
+        let result = f(&mut core);
+        core.changed(self.pane);
+        result
+    }
+}
+
+fn spec(display: DisplayTarget) -> rune::ConfiguredOverlay<Shot> {
+    OverlaySpec {
         name: "Kielbox screenshot",
         size: (640.0, 480.0),
         edge: ScreenEdge::Top,
@@ -178,112 +262,156 @@ pub fn install(app: &mut rune::App<AppState>) -> OverlayHandle<Shot> {
     }
     .options(OverlayOptions {
         placement: Some(OverlayPlacement::FullScreen),
-        display: DisplayTarget::Primary,
+        display,
         keys: KeyPolicy::OnDemand,
         input: OverlayInput::All,
         level: rune::OverlayLevel::AboveOverlays,
         exclude_from_capture: true,
         ..Default::default()
     })
-    .on_key(on_key)
-    .poll(poll)
-    .setup(|s: &mut Shot, wake| s.wake = Some(wake));
-    let overlay = app.overlay(spec, Shot::default());
-    let handle = overlay.clone();
-    let main = app.handle();
-    overlay.update(move |s, _| {
-        s.handle = Some(handle);
-        s.app = Some(main);
-    });
+    .on_key(pane_key)
+    .poll(pane_poll)
+    .setup(pane_setup)
+}
+
+fn pane_setup(s: &mut Shot, wake: rune::Waker) {
+    let mut core = s.core.borrow_mut();
+    if core.wakers.len() <= s.pane {
+        core.wakers.resize(s.pane + 1, None);
+    }
+    core.wakers[s.pane] = Some(wake.clone());
+    if s.pane == 0 {
+        core.wake = Some(wake);
+    }
+}
+
+fn pane_key(s: &mut Shot, event: &KeyEvent, tx: &mut Tx) -> bool {
+    s.with(|core| on_key(core, event, tx))
+}
+
+/// Pane 0 polls the session; every pane redraws when the shared state moved on.
+fn pane_poll(s: &mut Shot, t: f64, tx: &mut Tx) -> bool {
+    let mut core = s.core.borrow_mut();
+    s.apply(&mut core);
+    if s.pane == 0 && poll(&mut core, t, tx) {
+        core.changed(0);
+    }
+    let changed = s.seen != core.generation;
+    s.seen = core.generation;
+    changed
+}
+
+/// Adds the first pane, hidden until a region capture starts.
+pub fn install(app: &mut rune::App<AppState>) -> OverlayHandle<Shot> {
+    let shot = Shot::default();
+    let core = shot.core.clone();
+    INSTALLED.with(|installed| *installed.borrow_mut() = Some(core.clone()));
+    let overlay = app.overlay(spec(DisplayTarget::Primary), shot);
+    let mut c = core.borrow_mut();
+    c.app = Some(app.handle());
+    c.panes.push(overlay.clone());
     overlay
 }
 
-/// Keep the inline annotator on a single display. With one display it covers the desktop;
-/// with several it covers the display under the pointer (see [`inline_capture`]).
-pub fn supports_inline_capture(frame: &Frame, monitors: &[Monitor]) -> bool {
-    let [monitor] = monitors else {
-        return false;
-    };
-    monitor.primary && monitor.rect == frame.rect() && fits_inline(frame)
+/// Overlay surfaces stay within these limits, per monitor.
+fn fits_inline(width: u32, height: u32) -> bool {
+    width <= 8192 && height <= 8192 && u64::from(width) * u64::from(height) * 4 <= 128 * 1024 * 1024
 }
 
-fn fits_inline(frame: &Frame) -> bool {
-    frame.width() <= 8192
-        && frame.height() <= 8192
-        && u64::from(frame.width()) * u64::from(frame.height()) * 4 <= 128 * 1024 * 1024
-}
-
-/// A display found under the pointer: its bounds in desktop pixels and its native handle.
-#[derive(Clone, Copy, Debug)]
-pub struct PointerDisplay {
+/// One monitor's pane: its bounds in desktop pixels, its native display and its UI scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaneDisplay {
     pub rect: Rect,
     pub display: rune::NativeDisplayId,
+    pub scale: f32,
 }
 
-/// What the in-place annotator shows: the frozen frame, its displays, and the display to
-/// cover (`None`: the single primary display, placed as one desktop rect).
+/// The frozen desktop and one pane per monitor, the pane under the pointer first.
 pub struct InlineCapture {
     pub frame: Frame,
-    pub monitors: Vec<Monitor>,
-    pub display: Option<rune::NativeDisplayId>,
+    pub panes: Vec<PaneDisplay>,
 }
 
-/// Annotate in place wherever possible, as ShareX does. One display: the whole desktop. Several:
-/// the display under the pointer, so each display keeps its own scale; a selection cannot
-/// cross displays there. `Err` returns the inputs for the full-desktop picker (no pointer
-/// display, or a display too large for the overlay surface).
-pub fn inline_capture(
-    frame: Frame,
-    monitors: Vec<Monitor>,
-    pointer: Option<PointerDisplay>,
-) -> Result<InlineCapture, (Frame, Vec<Monitor>)> {
-    if supports_inline_capture(&frame, &monitors) {
-        return Ok(InlineCapture { frame, monitors, display: None });
+/// Plans one pane per monitor, the monitor under `pointer` first. `None` (use the full-desktop
+/// picker): no monitors, a monitor without a native display (`natives`, by monitor) or
+/// outside the captured desktop, or one larger than an overlay surface.
+fn plan_panes(
+    desktop: Rect,
+    monitors: &[Monitor],
+    natives: &[Option<rune::NativeDisplayId>],
+    pointer: Option<Point>,
+) -> Option<Vec<PaneDisplay>> {
+    if monitors.is_empty() || natives.len() != monitors.len() {
+        return None;
     }
-    let Some(pointer) = pointer else {
-        return Err((frame, monitors));
-    };
-    match frame.crop_desktop(pointer.rect) {
-        Ok(crop) if crop.rect() == pointer.rect && fits_inline(&crop) => Ok(InlineCapture {
-            frame: crop,
-            monitors: monitors.into_iter().filter(|m| m.rect == pointer.rect).collect(),
-            display: Some(pointer.display),
-        }),
-        _ => Err((frame, monitors)),
-    }
+    let mut panes = monitors
+        .iter()
+        .zip(natives)
+        .map(|(monitor, native)| {
+            let r = monitor.rect;
+            let inside = desktop.intersect(r) == Some(r);
+            (inside && fits_inline(r.width, r.height)).then_some(PaneDisplay {
+                rect: r,
+                display: (*native)?,
+                scale: monitor.scale_factor as f32,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let first = pointer
+        .and_then(|p| panes.iter().position(|pane| pane.rect.contains(p)))
+        .or_else(|| monitors.iter().position(|m| m.primary))
+        .unwrap_or(0);
+    let pointed = panes.remove(first);
+    panes.insert(0, pointed);
+    Some(panes)
 }
 
-/// The display under the pointer, in desktop pixels.
+/// Annotate in place on every monitor, as ShareX does: one overlay per monitor, all showing
+/// one capture, so a selection can cross monitors and each renders at its own scale. `Err`
+/// returns the inputs for the full-desktop picker.
 #[cfg(windows)]
-pub fn display_under_pointer() -> Option<PointerDisplay> {
+pub fn inline_capture(frame: Frame, monitors: Vec<Monitor>) -> Result<InlineCapture, (Frame, Vec<Monitor>)> {
+    let natives: Vec<_> = monitors.iter().map(|m| native_display(m.rect)).collect();
+    match plan_panes(frame.rect(), &monitors, &natives, pointer_position()) {
+        Some(panes) => Ok(InlineCapture { frame, panes }),
+        None => Err((frame, monitors)),
+    }
+}
+
+/// The HMONITOR whose bounds are exactly `rect` (desktop pixels).
+#[cfg(windows)]
+fn native_display(rect: Rect) -> Option<rune::NativeDisplayId> {
     use windows::Win32::{
-        Foundation::POINT,
-        Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
-        UI::WindowsAndMessaging::GetCursorPos,
+        Foundation::RECT,
+        Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect},
     };
-    let mut point = POINT::default();
-    // SAFETY: plain Win32 queries with valid out-pointers; the HMONITOR is only read.
+    let r = RECT {
+        left: rect.x,
+        top: rect.y,
+        right: rect.x + rect.width as i32,
+        bottom: rect.y + rect.height as i32,
+    };
+    // SAFETY: plain Win32 queries with valid in/out pointers; the HMONITOR is only read.
     unsafe {
-        GetCursorPos(&mut point).ok()?;
-        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+        let monitor = MonitorFromRect(&r, MONITOR_DEFAULTTONULL);
+        if monitor.is_invalid() {
             return None;
         }
-        let r = info.rcMonitor;
-        Some(PointerDisplay {
-            rect: Rect::new(
-                r.left,
-                r.top,
-                (r.right - r.left).max(1) as u32,
-                (r.bottom - r.top).max(1) as u32,
-            ),
-            display: rune::NativeDisplayId::Windows(monitor.0 as isize),
-        })
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() || info.rcMonitor != r {
+            return None;
+        }
+        Some(rune::NativeDisplayId::Windows(monitor.0 as isize))
     }
+}
+
+#[cfg(windows)]
+fn pointer_position() -> Option<Point> {
+    use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+    let mut point = POINT::default();
+    // SAFETY: GetCursorPos writes to a valid POINT.
+    unsafe { GetCursorPos(&mut point).ok()? };
+    Some(Point::new(point.x, point.y))
 }
 
 /// Freeze the complete desktop and start selecting. Any thread.
@@ -314,6 +442,9 @@ pub fn begin_for_utility(
     );
 }
 
+/// Each pane's slice of the frozen desktop, as tightly packed RGBA.
+type Slice = Option<(u32, u32, Vec<u8>)>;
+
 fn begin_with_destination(
     handle: &OverlayHandle<Shot>,
     capture: InlineCapture,
@@ -322,56 +453,81 @@ fn begin_with_destination(
     destination: CaptureDestination,
     consent: Option<crate::rune_uploads::CaptureConsent>,
 ) {
-    let InlineCapture { frame, mut monitors, display } = capture;
-    let rgba = frame
-        .clone()
-        .into_rgba8()
-        .map(|f| (f.width(), f.height(), f.into_data()));
-    let show = handle.clone();
+    let InlineCapture { frame, panes } = capture;
+    let slices: Vec<Slice> = panes
+        .iter()
+        .map(|pane| {
+            frame
+                .crop_desktop(pane.rect)
+                .ok()
+                .and_then(|f| f.into_rgba8().ok())
+                .map(|f| (f.width(), f.height(), f.into_data()))
+        })
+        .collect();
     handle.update(move |s, tx| {
         let desktop = frame.rect();
-        monitors.sort_by_key(|monitor| !monitor.primary);
-        let scale = monitors
-            .first()
-            .map_or(frame.scale_factor as f32, |monitor| monitor.scale_factor as f32);
-        if start(s, frame, rgba.ok(), folder, Some(desktop)) {
-            let session = s.session.as_mut().unwrap();
-            session.destination = destination;
-            session.consent = consent;
-            session.displays = monitors.into_iter().map(|monitor| monitor.rect).collect();
-            session.targets = regions::local_snap_targets(&windows, desktop);
-            #[cfg(windows)]
-            {
-                s.escape_down = escape_pressed();
-            }
-            match display {
-                // One display: the desktop rect, in primary-display points.
-                None => {
-                    show.set_display(DisplayTarget::Primary);
-                    show.set_placement(Some(desktop_placement(desktop, scale)));
-                }
-                // Several: cover the display under the pointer at its own scale.
-                Some(native) => {
-                    show.set_display(DisplayTarget::Native(native));
-                    show.set_placement(Some(OverlayPlacement::FullScreen));
-                }
-            }
-            show.show();
-            show.request_keys();
-            tx.instant();
+        let shared = s.core.clone();
+        let mut core = shared.borrow_mut();
+        if !start(&mut core, frame, None, folder, Some(desktop)) {
+            return;
         }
+        let session = core.session.as_mut().unwrap();
+        session.destination = destination;
+        session.consent = consent;
+        session.displays = panes.iter().map(|pane| pane.rect).collect();
+        session.targets = regions::local_snap_targets(&windows, desktop);
+        #[cfg(windows)]
+        {
+            core.escape_down = escape_pressed();
+        }
+        let count = panes.len();
+        for (i, (pane, slice)) in panes.into_iter().zip(slices).enumerate() {
+            let local = pane.rect.translate(-desktop.x, -desktop.y);
+            let window = (pane.rect.width as f32 / pane.scale.max(0.1), pane.rect.height as f32 / pane.scale.max(0.1));
+            let setup = move |p: &mut Shot| {
+                p.monitor = Some(local);
+                p.window = window;
+                p.seen = u64::MAX;
+                p.frozen = rune::Pixels::new();
+                if let Some((w, h, rgba)) = slice {
+                    p.frozen.set(w, h, rgba);
+                }
+            };
+            let overlay = if i == 0 {
+                setup(s);
+                core.panes[0].clone()
+            } else {
+                if core.panes.len() <= i {
+                    let Some(app) = core.app.clone() else { break };
+                    let pane_index = i;
+                    let created = app.overlay(move || {
+                        let core = INSTALLED.with(|installed| installed.borrow().clone()).unwrap_or_default();
+                        (spec(DisplayTarget::Primary), Shot::pane(core, pane_index))
+                    });
+                    core.panes.push(created);
+                }
+                let overlay = core.panes[i].clone();
+                overlay.update(move |p, _| setup(p));
+                overlay
+            };
+            overlay.set_display(DisplayTarget::Native(pane.display));
+            overlay.set_placement(Some(OverlayPlacement::FullScreen));
+            overlay.show();
+            if i == 0 {
+                // The pane under the pointer takes the keyboard; keys from any pane reach the core.
+                overlay.request_keys();
+            }
+        }
+        // Panes left over from a capture with more monitors stay hidden and empty.
+        for (i, overlay) in core.panes.iter().enumerate().skip(count) {
+            overlay.update(|p, _| p.monitor = None);
+            if i > 0 {
+                overlay.hide();
+            }
+        }
+        core.changed(0);
+        tx.instant();
     });
-}
-
-fn desktop_placement(desktop: Rect, scale: f32) -> OverlayPlacement {
-    // The Windows primary display starts at (0, 0). Rune takes offsets and size
-    // in the target display's points, while the captured desktop is in pixels.
-    OverlayPlacement::Rect {
-        x: desktop.x as f32 / scale,
-        y: desktop.y as f32 / scale,
-        width: desktop.width as f32 / scale,
-        height: desktop.height as f32 / scale,
-    }
 }
 
 #[cfg(windows)]
@@ -382,7 +538,7 @@ fn escape_pressed() -> bool {
 }
 
 fn start(
-    s: &mut Shot,
+    s: &mut Core,
     frame: Frame,
     rgba: Option<(u32, u32, Vec<u8>)>,
     folder: PathBuf,
@@ -443,8 +599,9 @@ fn start(
 pub fn run_fixture() {
     let spec = rune::AppSpec {
         setup: Some(|s: &mut Shot, wake| {
-            s.wake = Some(wake);
-            s.patient = true;
+            let mut core = s.core.borrow_mut();
+            core.wake = Some(wake);
+            core.patient = true;
             let path = std::env::var_os("KIELBOX_SHOT_FRAME").map(PathBuf::from);
             let Some(image) = path.and_then(|p| image::open(p).ok()) else {
                 tracing::error!("Set KIELBOX_SHOT_FRAME to a PNG.");
@@ -457,16 +614,16 @@ pub fn run_fixture() {
                 .map(PathBuf::from)
                 .unwrap_or_else(std::env::temp_dir)
                 .join("saved");
-            start(s, frame, Some(raw), folder, None);
+            start(&mut core, frame, Some(raw), folder, None);
         }),
-        poll: Some(poll),
-        on_key: Some(on_key),
+        poll: Some(pane_poll),
+        on_key: Some(pane_key),
         ..rune::AppSpec::new("Kielbox screenshot", (1200.0, 800.0), Shot::default, view)
     };
     rune::App::new(spec).run();
 }
 
-fn notify(s: &Shot, message: String) {
+fn notify(s: &Core, message: String) {
     if let Some(app) = &s.app {
         app.update(move |s, _| s.notice = message);
     }
@@ -558,11 +715,10 @@ impl Session {
             1.0
         }
     }
-    /// Keep controls on a physical screen, even where the desktop bounds include gaps.
-    fn controls_area(&self) -> [f32; 4] {
-        let Some(desktop) = self.desktop else {
-            return [0.0, 0.0, self.view.0, self.view.1];
-        };
+    /// The display that holds the controls, in desktop-local pixels: the one with most of
+    /// the capture region, else the first (the pane under the pointer). `None` without displays.
+    fn controls_display(&self) -> Option<Rect> {
+        let desktop = self.desktop?;
         let display = match self.region() {
             Some(region) => {
                 let region = Rect::new(
@@ -578,13 +734,20 @@ impl Session {
                 })
             }
             None => self.displays.first(),
-        }
-        .copied()
-        .unwrap_or(desktop);
+        }?;
+        Some(display.translate(-desktop.x, -desktop.y))
+    }
+    /// Keep controls on a physical screen, even where the desktop bounds include gaps.
+    fn controls_area(&self) -> [f32; 4] {
+        let Some(display) = self.desktop.map(|desktop| {
+            self.controls_display().unwrap_or(Rect::new(0, 0, desktop.width, desktop.height))
+        }) else {
+            return [0.0, 0.0, self.view.0, self.view.1];
+        };
         let k = self.k();
         [
-            (display.x - desktop.x) as f32 * k,
-            (display.y - desktop.y) as f32 * k,
+            display.x as f32 * k,
+            display.y as f32 * k,
             display.width as f32 * k,
             display.height as f32 * k,
         ]
@@ -724,14 +887,14 @@ impl Session {
 }
 
 /// Main-window shutdown/restart integration should defer while this is true.
-pub fn busy(s: &Shot) -> bool {
+pub fn busy(s: &Core) -> bool {
     s.worker.is_some()
         || s.session
             .as_ref()
             .is_some_and(|session| session.finishing.is_some() || session.choosing_path)
 }
 
-fn close(s: &mut Shot) {
+fn close(s: &mut Core) {
     if busy(s) {
         return;
     }
@@ -747,12 +910,13 @@ fn close(s: &mut Shot) {
     if s.session.take().is_some() {
         OPEN_CAPTURES.fetch_sub(1, Ordering::AcqRel);
     }
-    if let Some(h) = &s.handle {
-        h.hide();
+    for pane in &s.panes {
+        pane.update(|p, _| p.frozen = rune::Pixels::new());
+        pane.hide();
     }
 }
 
-fn finish(s: &mut Shot, how: Finish) {
+fn finish(s: &mut Core, how: Finish) {
     let Some(session) = &mut s.session else {
         return;
     };
@@ -776,9 +940,9 @@ fn finish(s: &mut Shot, how: Finish) {
     }
 }
 
-fn poll(s: &mut Shot, _: f64, tx: &mut Tx) -> bool {
+fn poll(s: &mut Core, _: f64, tx: &mut Tx) -> bool {
     #[cfg(windows)]
-    if s.handle.is_some() && s.session.is_some() {
+    if !s.panes.is_empty() && s.session.is_some() {
         // A global capture shortcut may open the overlay without foreground permission.
         let down = escape_pressed();
         let newly_pressed = down && !s.escape_down;
@@ -966,7 +1130,7 @@ fn keyboard_region(
     ]
 }
 
-fn on_key(s: &mut Shot, event: &KeyEvent, tx: &mut Tx) -> bool {
+fn on_key(s: &mut Core, event: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(session) = &mut s.session else {
         return false;
     };
@@ -1102,7 +1266,7 @@ fn on_key(s: &mut Shot, event: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
-fn pointer(s: &mut Shot, d: &mut rune::Drag, tx: &mut Tx) {
+fn pointer(s: &mut Core, d: &mut rune::Drag, tx: &mut Tx) {
     tx.instant();
     let Some(session) = &mut s.session else {
         return;
@@ -1205,7 +1369,7 @@ fn pointer(s: &mut Shot, d: &mut rune::Drag, tx: &mut Tx) {
 
 /// The pointer moving with no button held: highlight the snap target under it, and let the
 /// arrow keys continue from here.
-fn hover(s: &mut Shot, p: rune::PointerEvent, tx: &mut Tx) {
+fn hover(s: &mut Core, p: rune::PointerEvent, tx: &mut Tx) {
     let Some(session) = &mut s.session else {
         return;
     };
@@ -1228,7 +1392,7 @@ fn icon_button(
     label: String,
     icon: &'static rune::Icon,
     on: bool,
-    press: impl Fn(&mut Shot) + 'static,
+    press: impl Fn(&mut Core) + 'static,
 ) -> El {
     let mut b = el()
         .key(key)
@@ -1241,7 +1405,7 @@ fn icon_button(
         .center()
         .cursor(Cursor::Pointer)
         .hover(theme::white(0.08))
-        .on_press(move |s: &mut Shot| press(s))
+        .on_press(move |s: &mut Shot| s.with(|c| press(c)))
         .child(theme::glyph(
             icon,
             17.0,
@@ -1272,7 +1436,7 @@ fn text_button(
         .radius(7.0)
         .center_y()
         .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut Shot| finish(s, how))
+        .on_press(move |s: &mut Shot| s.with(|c| finish(c, how)))
         .child(theme::glyph(icon, 15.0, fg))
         .child(
             text(label.to_string())
@@ -1311,10 +1475,10 @@ fn save_elsewhere_button() -> El {
         .cursor(Cursor::Pointer)
         .hover(theme::white(0.08))
         .child(theme::small("Save elsewhere…"))
-        .on_press_tx(save_elsewhere)
+        .on_press_tx(|s: &mut Shot, tx| s.with(|c| save_elsewhere(c, tx)))
 }
 
-fn save_elsewhere(s: &mut Shot, tx: &mut Tx) {
+fn save_elsewhere(s: &mut Core, tx: &mut Tx) {
     if busy(s) {
         return;
     }
@@ -1324,23 +1488,25 @@ fn save_elsewhere(s: &mut Shot, tx: &mut Tx) {
     tx.save_file(
         rune::FileDialogOptions::default().filter("PNG", &["png"]),
         |s: &mut Shot, result, _| {
-            if let Some(session) = &mut s.session {
-                session.choosing_path = false;
-            }
-            match result {
-                Ok(Some(path)) => {
-                    if let Some(session) = &mut s.session {
-                        session.output_path = Some(path);
-                    }
-                    finish(s, Finish::Save);
+            s.with(|s| {
+                if let Some(session) = &mut s.session {
+                    session.choosing_path = false;
                 }
-                Err(e) => {
-                    if let Some(session) = &mut s.session {
-                        session.error = format!("Could not choose destination: {e}");
+                match result {
+                    Ok(Some(path)) => {
+                        if let Some(session) = &mut s.session {
+                            session.output_path = Some(path);
+                        }
+                        finish(s, Finish::Save);
                     }
+                    Err(e) => {
+                        if let Some(session) = &mut s.session {
+                            session.error = format!("Could not choose destination: {e}");
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            }
+            })
         },
     );
 }
@@ -1354,8 +1520,9 @@ fn toolbar(session: &Session) -> El {
         .px(6.0)
         .gap(2.0)
         .center_y()
+        // Only this pane shows the toolbar, so its width needs no redraw elsewhere.
         .on_layout(|s: &mut Shot, r| {
-            if let Some(session) = &mut s.session
+            if let Some(session) = &mut s.core.borrow_mut().session
                 && (session.bar_width - r[2]).abs() > 0.5
             {
                 session.bar_width = r[2];
@@ -1475,19 +1642,33 @@ fn toolbar(session: &Session) -> El {
 }
 
 pub fn view(s: &Shot, _: &mut Cx<Shot>) -> El {
-    let root = el()
+    let window = el()
         .key("shot")
         .w_full()
         .h_full()
-        .on_layout(|s: &mut Shot, r| {
-            if let Some(session) = &mut s.session {
-                session.view = (r[2], r[3]);
-            }
-        });
-    let Some(session) = &s.session else {
-        return root;
-    };
+        .on_layout(|s: &mut Shot, r| s.window = (r[2], r[3]));
+    let mut core = s.core.borrow_mut();
+    s.apply(&mut core);
+    match &core.session {
+        // A pane without a monitor this capture (more panes than monitors) stays empty.
+        Some(session) if s.monitor.is_some() || s.pane == 0 => window.child(render(session, s)),
+        _ => window,
+    }
+}
+
+/// The whole desktop in this pane's points, shifted so the pane's monitor fills its window.
+/// Controls (hint, size label, toolbar, errors) render only in the pane whose monitor holds
+/// them, so they can't be pressed through another pane.
+fn render(session: &Session, pane: &Shot) -> El {
     let k = session.k();
+    let canvas = el().key("shot-canvas");
+    let (root, controls_here) = match pane.monitor {
+        Some(m) => (
+            canvas.absolute(-(m.x as f32) * k, -(m.y as f32) * k).size(session.view.0, session.view.1),
+            session.controls_display().is_none_or(|d| d == m),
+        ),
+        None => (canvas.w_full().h_full(), true),
+    };
     let mut root = root
         .cursor(match session.tool {
             Some(a::Tool::Text) => Cursor::Text,
@@ -1496,15 +1677,23 @@ pub fn view(s: &Shot, _: &mut Cx<Shot>) -> El {
             None if session.selection.is_none() => Cursor::Crosshair,
             None => Cursor::Default,
         })
-        .on_drag(pointer)
-        .on_pointer_move_local(hover);
+        .on_drag(|s: &mut Shot, d: &mut rune::Drag, tx: &mut Tx| s.with(|c| pointer(c, d, tx)))
+        .on_pointer_move_local(|s: &mut Shot, p, tx: &mut Tx| s.with(|c| hover(c, p, tx)));
     let background = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
-    root = root.child(if session.annotation.has_objects {
-        background.native_surface(&session.annotation.surface, rune::SurfaceFit::Fit)
-    } else {
-        background
+    root = root.child(match pane.monitor {
+        // Every pane reads the same retained preview frame (the surface keeps its latest
+        // frame for any renderer), drawn over the whole desktop and clipped by the window.
+        _ if session.annotation.has_objects => {
+            background.native_surface(&session.annotation.surface, rune::SurfaceFit::Fit)
+        }
+        Some(m) => el()
+            .absolute(m.x as f32 * k, m.y as f32 * k)
+            .size(m.width as f32 * k, m.height as f32 * k)
+            .pixels_fit(&pane.frozen, rune::SurfaceFit::Fit)
+            .surface_unscaled(true),
+        None => background
             .pixels_fit(&session.frozen, rune::SurfaceFit::Fit)
-            .surface_unscaled(session.desktop.is_some())
+            .surface_unscaled(session.desktop.is_some()),
     });
     let dim = theme::black(0.35);
     let [screen_x, screen_y, screen_w, screen_h] = session.controls_area();
@@ -1544,6 +1733,9 @@ pub fn view(s: &Shot, _: &mut Cx<Shot>) -> El {
             .child(el().absolute(cx, screen_y).size(1.0, screen_h).fill(c(theme::ACCENT)).a11y_hidden());
     }
     let Some([sx, sy, sw, sh]) = session.selection.map(|r| r.map(|v| v * k)) else {
+        if !controls_here {
+            return root;
+        }
         return root
             .child(
                 row().absolute(screen_x, screen_y + 28.0).w(screen_w).justify_center().items_start().child(
@@ -1602,6 +1794,9 @@ pub fn view(s: &Shot, _: &mut Cx<Shot>) -> El {
     } else {
         " · Shift+drag adds a region".to_string()
     };
+    if !controls_here {
+        return finishing_note(root, session, [sx, sy, sw, sh]);
+    }
     root = root.child(
         text(format!("{} × {}{regions_note} · Arrows move region · Alt resizes · Tool + Enter draws · [ / ] select annotations", pw.round(), ph.round()))
             .font(theme::NUM)
@@ -1647,19 +1842,24 @@ pub fn view(s: &Shot, _: &mut Cx<Shot>) -> El {
             .absolute(screen_x + 16.0, screen_y + 16.0),
         );
     }
-    if session.finishing.is_some() {
-        root = root.child(
-            col().absolute(sx, sy).size(sw, sh).center().child(
-                theme::small(if session.finishing == Some(Finish::Copy) {
-                    "Copying…"
-                } else {
-                    "Saving…"
-                })
-                .color(c(theme::T1)),
-            ),
-        );
+    finishing_note(root, session, [sx, sy, sw, sh])
+}
+
+/// "Copying…" or "Saving…" over the selection while delivery runs (`r` in points).
+fn finishing_note(root: El, session: &Session, [sx, sy, sw, sh]: [f32; 4]) -> El {
+    if session.finishing.is_none() {
+        return root;
     }
-    root
+    root.child(
+        col().absolute(sx, sy).size(sw, sh).center().child(
+            theme::small(if session.finishing == Some(Finish::Copy) {
+                "Copying…"
+            } else {
+                "Saving…"
+            })
+            .color(c(theme::T1)),
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -1675,79 +1875,105 @@ mod tests {
         ))
     }
 
-    #[test]
-    fn inline_capture_is_only_used_for_a_single_display() {
-        let single = frame();
-        let primary = Monitor {
-            id: "primary".into(),
-            name: "Primary".into(),
-            rect: single.rect(),
-            scale_factor: 1.0,
-            primary: true,
-            refresh_hz: None,
-            hdr: None,
-        };
-        let other = Monitor {
-            id: "left".into(),
-            rect: Rect::new(-32, 0, 32, 24),
-            primary: false,
-            ..primary.clone()
-        };
-
-        assert!(supports_inline_capture(&single, std::slice::from_ref(&primary)));
-        assert!(!supports_inline_capture(&single, &[primary, other]));
-        assert!(!supports_inline_capture(&single, &[]));
-    }
-
-    #[test]
-    fn several_displays_annotate_in_place_on_the_display_under_the_pointer() {
-        let desktop = frame();
-        let (w, h) = (desktop.width(), desktop.height());
-        let display = |x: i32, primary| Monitor {
-            id: format!("{x}"),
+    fn monitor(rect: Rect, scale: f64, primary: bool) -> Monitor {
+        Monitor {
+            id: format!("{rect:?}"),
             name: String::new(),
-            rect: Rect::new(desktop.rect().x + x, desktop.rect().y, w / 2, h),
-            scale_factor: if primary { 1.0 } else { 1.5 },
+            rect,
+            scale_factor: scale,
             primary,
             refresh_hz: None,
             hdr: None,
-        };
-        let (left, right) = (display(0, true), display((w / 2) as i32, false));
-        let native = rune::NativeDisplayId::Windows(7);
-        let pointer = PointerDisplay { rect: right.rect, display: native };
-
-        let Ok(capture) = inline_capture(desktop.clone(), vec![left.clone(), right.clone()], Some(pointer))
-        else {
-            panic!("the display under the pointer should annotate in place");
-        };
-        assert_eq!(capture.frame.rect(), right.rect);
-        assert_eq!(capture.display, Some(native));
-        assert_eq!(capture.monitors.len(), 1);
-        assert_eq!(capture.monitors[0].rect, right.rect);
-
-        // No pointer display, or one outside the captured desktop: the desktop picker.
-        assert!(inline_capture(desktop.clone(), vec![left.clone(), right.clone()], None).is_err());
-        let outside = PointerDisplay { rect: Rect::new(100_000, 0, w, h), display: native };
-        assert!(inline_capture(desktop, vec![left, right], Some(outside)).is_err());
+        }
     }
 
     #[test]
-    fn desktop_placement_covers_monitors_left_and_above_primary() {
-        let desktop = Rect::new(-1920, -1080, 4480, 2520);
+    fn plans_one_pane_per_monitor_with_the_pointer_monitor_first() {
+        let desktop = Rect::new(-16, 0, 48, 24);
+        let left = monitor(Rect::new(-16, 0, 16, 24), 1.5, false);
+        let primary = monitor(Rect::new(0, 0, 32, 24), 1.0, true);
+        let id = |n| Some(rune::NativeDisplayId::Windows(n));
+        let monitors = [primary.clone(), left.clone()];
+        let natives = [id(1), id(2)];
+
+        let panes = plan_panes(desktop, &monitors, &natives, Some(Point::new(-3, 5))).unwrap();
+        assert_eq!(panes.iter().map(|p| p.rect).collect::<Vec<_>>(), vec![left.rect, primary.rect]);
+        assert_eq!(panes[0].display, rune::NativeDisplayId::Windows(2));
+        assert_eq!(panes[0].scale, 1.5);
+        // No pointer: the primary monitor first.
+        let panes = plan_panes(desktop, &[left.clone(), primary.clone()], &[id(2), id(1)], None).unwrap();
+        assert_eq!(panes[0].rect, primary.rect);
+        // One monitor is the same path with one pane.
+        assert_eq!(plan_panes(primary.rect, std::slice::from_ref(&primary), &[id(1)], None).unwrap().len(), 1);
+
+        // The desktop picker: a monitor without a native display, outside the desktop,
+        // too large for an overlay surface, or no monitors.
+        assert!(plan_panes(desktop, &monitors, &[id(1), None], None).is_none());
+        let outside = monitor(Rect::new(100, 0, 16, 24), 1.0, false);
+        assert!(plan_panes(desktop, &[primary.clone(), outside], &natives, None).is_none());
+        let huge = monitor(Rect::new(0, 0, 9000, 24), 1.0, true);
+        assert!(plan_panes(Rect::new(0, 0, 9000, 24), &[huge], &[id(1)], None).is_none());
+        assert!(plan_panes(desktop, &[], &[], None).is_none());
+    }
+
+    #[test]
+    fn each_pane_maps_its_own_scale_into_shared_desktop_pixels() {
+        // 32x24 desktop: left monitor 16 px at 1x, right monitor 16 px at 2x.
+        let core: Rc<RefCell<Core>> = Rc::default();
+        {
+            let mut c = core.borrow_mut();
+            c.wake = Some(std::sync::Arc::new(|| {}));
+            assert!(start(&mut c, frame(), None, PathBuf::new(), Some(frame().rect())));
+            let session = c.session.as_mut().unwrap();
+            session.selection = None;
+            session.displays = vec![Rect::new(0, 0, 16, 24), Rect::new(16, 0, 16, 24)];
+        }
+        let mut left = Shot::pane(core.clone(), 0);
+        left.monitor = Some(Rect::new(0, 0, 16, 24));
+        left.window = (16.0, 24.0);
+        let mut right = Shot::pane(core.clone(), 1);
+        right.monitor = Some(Rect::new(16, 0, 16, 24));
+        right.window = (8.0, 12.0);
+
+        // The right pane's canvas is the desktop at 0.5 pt/px, shifted left by its monitor.
+        right.with(|c| {
+            let session = c.session.as_ref().unwrap();
+            assert_eq!(session.k(), 0.5);
+            assert_eq!(session.view, (16.0, 12.0));
+        });
+        // A canvas-local point in the right pane is a desktop pixel on the right monitor.
+        let mut p = rune::PointerEvent::default();
+        (p.x, p.y) = (10.0, 3.0);
+        right.with(|c| hover(c, p, &mut Tx::default()));
         assert_eq!(
-            desktop_placement(desktop, 1.25),
-            OverlayPlacement::Rect {
-                x: -1536.0,
-                y: -864.0,
-                width: 3584.0,
-                height: 2016.0,
-            }
+            core.borrow().session.as_ref().unwrap().cursor.position(),
+            Some(Point::new(20, 6))
         );
+        // The same desktop pixel from the 1x pane.
+        (p.x, p.y) = (20.0, 6.0);
+        left.with(|c| {
+            assert_eq!(c.session.as_ref().unwrap().k(), 1.0);
+            hover(c, p, &mut Tx::default());
+        });
+        assert_eq!(
+            core.borrow().session.as_ref().unwrap().cursor.position(),
+            Some(Point::new(20, 6))
+        );
+        // Controls go to the monitor holding most of the selection.
+        core.borrow_mut().session.as_mut().unwrap().selection = Some([12.0, 2.0, 10.0, 6.0]);
+        assert_eq!(
+            core.borrow().session.as_ref().unwrap().controls_display(),
+            Some(Rect::new(16, 0, 16, 24))
+        );
+        // A change in one pane is news to the others.
+        let before = core.borrow().generation;
+        left.with(|_| {});
+        assert_ne!(core.borrow().generation, before);
     }
 
     #[test]
     fn escape_cancels_even_with_a_drawing_tool_active() {
-        let mut shot = Shot::default();
+        let mut shot = Core::default();
         shot.wake = Some(std::sync::Arc::new(|| {}));
         assert!(start(&mut shot, frame(), None, PathBuf::new(), None));
         shot.session.as_mut().unwrap().choose(Some(a::Tool::Freehand));
@@ -1906,7 +2132,7 @@ mod tests {
 
     #[test]
     fn only_successful_delivery_updates_the_last_region() {
-        let mut shot = Shot::default();
+        let mut shot = Core::default();
         shot.wake = Some(std::sync::Arc::new(|| {}));
         assert!(start(
             &mut shot,
@@ -1935,7 +2161,7 @@ mod tests {
     fn last_region_is_local_to_its_desktop_and_survives_cancellation() {
         let desktop = Rect::new(-1600, -900, 1600, 900);
         let saved = Rect::new(-350 - desktop.x, -100 - desktop.y, 240, 160);
-        let mut shot = Shot::default();
+        let mut shot = Core::default();
         shot.wake = Some(std::sync::Arc::new(|| {}));
         shot.last_region = Some((frame().rect(), saved));
         assert!(start(
@@ -1976,14 +2202,14 @@ mod tests {
         );
     }
 
-    fn session_shot() -> Shot {
-        let mut shot = Shot::default();
+    fn session_shot() -> Core {
+        let mut shot = Core::default();
         shot.wake = Some(std::sync::Arc::new(|| {}));
         assert!(start(&mut shot, frame(), None, PathBuf::new(), Some(frame().rect())));
         shot
     }
 
-    fn press(shot: &mut Shot, key: Key, shift: bool) {
+    fn press(shot: &mut Core, key: Key, shift: bool) {
         let mods = rune::Mods { shift, ..Default::default() };
         on_key(shot, &KeyEvent { key, mods }, &mut Tx::default());
     }
@@ -2144,7 +2370,7 @@ mod tests {
             worker_done.store(true, Ordering::Release);
             Ok((None, None))
         });
-        let mut shot = Shot::default();
+        let mut shot = Core::default();
         shot.worker = Some(DeliveryWorker(worker));
         drop(shot);
         assert!(done.load(Ordering::Acquire));
