@@ -736,7 +736,7 @@ fn capture_utility(s: &mut AppState) {
                 Ok(())
             };
             let windows = snap_targets(&capturer);
-            match crate::rune_shot::inline_capture(frame, monitors, crate::rune_shot::display_under_pointer()) {
+            match crate::rune_shot::inline_capture(frame, monitors) {
                 Ok(capture) => crate::rune_shot::begin_for_utility(&overlay, capture, folder, windows, complete),
                 Err((frame, monitors)) => {
                     let app = app.ok_or("The utility window is unavailable.")?;
@@ -1871,11 +1871,7 @@ pub(crate) fn screenshot_with_window(
                 let monitors = capturer.monitors().unwrap_or_default();
                 // Select and annotate in place, like ShareX; the picker is the fallback.
                 let (frame, monitors) = match overlay {
-                    Some(overlay) => match crate::rune_shot::inline_capture(
-                        frame,
-                        monitors,
-                        crate::rune_shot::display_under_pointer(),
-                    ) {
+                    Some(overlay) => match crate::rune_shot::inline_capture(frame, monitors) {
                         Ok(capture) => {
                             let windows = snap_targets(&capturer);
                             crate::rune_shot::begin(&overlay, capture, folder, windows, consent);
