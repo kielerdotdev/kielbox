@@ -20,6 +20,9 @@ pub const DOWNLOAD_PAGE: &str = "https://github.com/kielerdotdev/kielbox/release
 const INITIAL_DELAY: Duration = Duration::from_secs(30);
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const RETRY_DELAY: Duration = Duration::from_secs(15 * 60);
+/// Opening Settings checks again when the last check is older than this, so it never shows
+/// a day-old "You're up to date" while preview builds ship several times a day.
+const STALE_AFTER: Duration = Duration::from_secs(10 * 60);
 const MAX_FEED_BYTES: u64 = 64 * 1024;
 const MAX_PACKAGE_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -823,6 +826,18 @@ impl Updates {
         }
         self.status = Status::Checking;
         true
+    }
+
+    /// Checks now if automatic checks are on and the last result is older than
+    /// [`STALE_AFTER`]. An offered or downloaded update is kept as it is.
+    pub fn check_if_stale(&mut self) -> bool {
+        let stale = self
+            .last_checked
+            .is_none_or(|at| at.elapsed().is_ok_and(|age| age >= STALE_AFTER));
+        stale
+            && self.settings.automatic_checks
+            && !matches!(self.status, Status::Available(_))
+            && self.check_now()
     }
 
     pub fn download(&mut self) -> bool {
