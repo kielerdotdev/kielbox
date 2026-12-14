@@ -687,3 +687,29 @@ fn installed_process_filter_does_not_confuse_prefix_neighbors_or_other_installat
         Path::new(r"\\server\share-other\Kielbox\current\rcr.exe"),
     ));
 }
+
+#[test]
+fn opening_settings_rechecks_only_a_stale_result_and_keeps_an_offered_update() {
+    let now = Instant::now();
+    let backend = FakeBackend::new();
+    let mut updates = controller(now, backend.clone());
+    // Never checked: opening Settings checks.
+    assert!(updates.check_if_stale());
+    finish(&mut updates, now);
+    assert_eq!(backend.checks.load(Ordering::SeqCst), 1);
+    // An offered update stays offered, however old.
+    updates.last_checked = Some(SystemTime::now() - STALE_AFTER * 2);
+    assert!(!updates.check_if_stale());
+    // A recent "up to date" is kept; an old one is checked again.
+    updates.available = None;
+    updates.status = Status::UpToDate;
+    updates.last_checked = Some(SystemTime::now());
+    assert!(!updates.check_if_stale());
+    updates.last_checked = Some(SystemTime::now() - STALE_AFTER - Duration::from_secs(1));
+    updates.settings.automatic_checks = false;
+    assert!(!updates.check_if_stale(), "checked with automatic checks off");
+    updates.settings.automatic_checks = true;
+    assert!(updates.check_if_stale());
+    finish(&mut updates, now);
+    assert_eq!(backend.checks.load(Ordering::SeqCst), 2);
+}

@@ -673,6 +673,12 @@ impl State {
             self.set_binding_row(None);
         }
         self.page = page;
+        #[cfg(windows)]
+        if page == Page::Settings
+            && let Some(updates) = &mut self.updates
+        {
+            updates.check_if_stale();
+        }
         if matches!(
             page,
             Page::Library | Page::Capture | Page::Tools | Page::Disk | Page::Settings

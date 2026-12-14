@@ -612,14 +612,14 @@ fn settings_app(s: &State) -> El {
                 &format!("Kielbox {}", updates.current_version()),
                 Some(&update_status(updates)),
                 update_actions(updates, ""),
-                true,
+                !updates.installed(),
             ));
         if updates.installed() {
             let set = updates.settings.clone();
             section = section
-                .child(update_switch("update-auto-check", "Check for updates automatically", set.automatic_checks, |u| &mut u.automatic_checks))
-                .child(update_switch("update-auto-download", "Download updates when Kielbox is idle", set.automatic_downloads, |u| &mut u.automatic_downloads))
-                .child(update_switch("update-install-on-quit", "Install downloaded updates when I quit", set.install_on_quit, |u| &mut u.install_on_quit));
+                .child(theme::setting("Check for updates automatically", None, update_switch("update-auto-check", "Check for updates automatically", set.automatic_checks, |u| &mut u.automatic_checks), false))
+                .child(theme::setting("Download updates when Kielbox is idle", None, update_switch("update-auto-download", "Download updates when Kielbox is idle", set.automatic_downloads, |u| &mut u.automatic_downloads), false))
+                .child(theme::setting("Install downloaded updates when I quit", None, update_switch("update-install-on-quit", "Install downloaded updates when I quit", set.install_on_quit, |u| &mut u.install_on_quit), true));
         }
     }
     section
@@ -708,7 +708,10 @@ fn update_status(updates: &crate::updates::Updates) -> String {
         Status::NotInstalled => "Portable build. Download new versions manually.".into(),
         Status::Idle => "Ready to check for updates.".into(),
         Status::Checking => "Checking for updates…".into(),
-        Status::UpToDate => "You're up to date.".into(),
+        Status::UpToDate => match updates.last_checked().and_then(|at| at.elapsed().ok()) {
+            Some(age) => format!("You're up to date (checked {}).", checked_ago(age)),
+            None => "You're up to date.".into(),
+        },
         Status::NoReleases => "No releases are available on this channel.".into(),
         Status::Available(release) => format!("Kielbox {} is available.", release.version),
         Status::Downloading(release) => {
@@ -754,34 +757,35 @@ pub(super) fn update_dialog(updates: &crate::updates::Updates) -> El {
         .child(row().w_full().pt(72.0).justify_center().child(panel))
 }
 
+/// "3 min ago", "5 h ago": how long ago the last update check ran.
+#[cfg(windows)]
+fn checked_ago(age: std::time::Duration) -> String {
+    match age.as_secs() / 60 {
+        0 => "just now".into(),
+        m @ 1..60 => format!("{m} min ago"),
+        m @ 60..2880 => format!("{} h ago", m / 60),
+        m => format!("{} days ago", m / 1440),
+    }
+}
+
+/// The next step's button only when it can run (download an offered update, or restart into
+/// a downloaded one), so there is never a dimmed primary button that looks pressable.
 #[cfg(windows)]
 fn update_actions(updates: &crate::updates::Updates, key_prefix: &str) -> El {
-    row()
-        .gap(8.0)
-        .child(
-            Btn::new(format!("{key_prefix}check-updates"), "Check for updates")
-                .disabled(!updates.can_check())
-                .on(|s, _| {
-                    if let Some(u) = &mut s.updates {
-                        u.check_now();
-                    }
-                })
-                .build(),
-        )
-        .child(
-            Btn::new(format!("{key_prefix}download-update"), "Download")
-                .disabled(!updates.can_download())
-                .on(|s, _| {
-                    if let Some(u) = &mut s.updates {
-                        u.download();
-                    }
-                })
-                .build(),
-        )
-        .child(
+    let mut actions = row().gap(8.0).child(
+        Btn::new(format!("{key_prefix}check-updates"), "Check for updates")
+            .disabled(!updates.can_check())
+            .on(|s, _| {
+                if let Some(u) = &mut s.updates {
+                    u.check_now();
+                }
+            })
+            .build(),
+    );
+    if updates.ready() {
+        actions = actions.child(
             Btn::new(format!("{key_prefix}install-update"), "Restart to update")
                 .primary()
-                .disabled(!updates.ready())
                 .on(|s, tx| {
                     s.update_dialog_open = false;
                     if s.prepare_shutdown() && s.queue_update(true) {
@@ -789,6 +793,19 @@ fn update_actions(updates: &crate::updates::Updates, key_prefix: &str) -> El {
                     }
                 })
                 .build(),
-        )
+        );
+    } else if updates.can_download() {
+        actions = actions.child(
+            Btn::new(format!("{key_prefix}download-update"), "Download")
+                .primary()
+                .on(|s, _| {
+                    if let Some(u) = &mut s.updates {
+                        u.download();
+                    }
+                })
+                .build(),
+        );
+    }
+    actions
 }
 
