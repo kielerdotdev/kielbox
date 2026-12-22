@@ -8,9 +8,11 @@
 #   test   cargo test disk, clean, desktop and the CPU audio export fixture under Wine
 #   build  cargo build --release desktop and clean (static CRT)
 #   smoke  run the release desktop.exe under Wine (CLI paths that need no GPU)
-#   render draw each page of the release desktop.exe to target/wine-shots/*.png, through
-#          Wine's Vulkan on Mesa's software rasteriser under Xvfb
-# With no arguments, runs all five. Output: target/x86_64-pc-windows-msvc/release.
+#   render draw each page of a debug desktop.exe to target/wine-shots/*.png, through Wine's
+#          D3D12 on Mesa's software rasteriser under Xvfb. Release builds have no --snap: Rune
+#          leaves its headless tooling out of them, so they would open a window instead.
+# With no arguments, runs all five. Output: target/x86_64-pc-windows-msvc/release, and the
+# renders' debug build beside it.
 set -euo pipefail
 
 TARGET=x86_64-pc-windows-msvc
@@ -128,27 +130,29 @@ if want smoke; then
 fi
 
 if want render; then
-  exe="target/$TARGET/release/desktop.exe"
-  [ -f "$exe" ] || { echo "Build first: $exe is missing" >&2; exit 1; }
+  "${xwin[@]}" build --locked --target "$TARGET" -p desktop -j "${CARGO_BUILD_JOBS:-2}"
+  exe="target/$TARGET/debug/desktop.exe"
   out=target/wine-shots
   rm -rf "$out" && mkdir -p "$out"
-  # Without d3d12, Rune takes its Vulkan path, which Wine forwards to the host's Mesa
-  # (lavapipe). Wine's D3DCompile cannot build Rune's DX12 shaders.
-  export WINEDLLOVERRIDES="$WINEDLLOVERRIDES;d3d12,d3d12core="
   win_out="Z:$(cd "$out" && pwd -P | tr / '\\')"
+  scenes="library capture editor disk tools settings uploads-settings-fixture uploads-fixture"
   # Wine keeps one desktop per prefix: one started without a display (by the smoke step)
-  # would be reused and offer no Vulkan. Stop it, then render inside one Xvfb session.
-  wineserver -k 2>/dev/null || true
-  wineserver -w 2>/dev/null || true
-  export exe win_out wine_bin
+  # would be reused and offer no GPU. Stop it, then render inside one Xvfb session. The
+  # limits matter: a scene that fails to go headless opens a window and never returns.
+  timeout 30 wineserver -k 2>/dev/null || true
+  export exe out win_out wine_bin scenes
   xvfb-run -a bash -c '
-    for scene in library capture editor disk tools settings uploads-settings-fixture uploads-fixture; do
-      "$wine_bin" "$exe" --scene "$scene" --size 1200x800 --scale 1 \
-        --snap "$win_out\\$scene.png" 2>&1 | grep -v "^rune:" || true
-    done
-    wineserver -w'
-  for scene in library capture editor disk tools settings uploads-settings-fixture uploads-fixture; do
-    [ -s "$out/$scene.png" ] || { echo "Rendering $scene under Wine produced no image" >&2; exit 1; }
+    for scene in $scenes; do
+      timeout -k 5 120 "$wine_bin" "$exe" --scene "$scene" --size 1200x800 --scale 1 \
+        --snap "$win_out\\$scene.png" >"$out/$scene.log" 2>&1 || true
+    done'
+  timeout 30 wineserver -k 2>/dev/null || true
+  for scene in $scenes; do
+    [ -s "$out/$scene.png" ] || {
+      echo "Rendering $scene under Wine produced no image:" >&2
+      tail -5 "$out/$scene.log" >&2
+      exit 1
+    }
   done
-  ls -la "$out"
+  ls -la "$out"/*.png
 fi
