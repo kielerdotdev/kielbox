@@ -3,7 +3,8 @@
 //! Colours, sizes and weights follow the design canvas; views never pick raw colours.
 use crate::rune_ui::State;
 use rune::{
-    Color, El, Icon, Shadow, TextEdit, TextStyle, Tx, col, el, icon, row, text, text_input,
+    Color, El, HelpLook, Icon, PopupMenu, Shadow, TextEdit, TextStyle, Tx, col, el, icon, row,
+    text, text_input,
 };
 
 /// Window ground behind the rail and title bar.
@@ -95,6 +96,18 @@ pub fn spacer() -> El {
 }
 pub fn glyph(i: &'static Icon, size: f32, color: Color) -> El {
     icon(i, size).color(color).a11y_hidden()
+}
+
+/// Tooltips on the app's own floating surface.
+pub fn help_look() -> HelpLook {
+    HelpLook::system(true)
+        .fill(c(BG3))
+        .ink(c(T1))
+        .ring(0.5, white(0.16))
+        .radius(6.0)
+        .padding(8.0, 5.0)
+        .font(LABEL)
+        .max_width(Some(320.0))
 }
 
 fn raised(e: El) -> El {
@@ -266,6 +279,8 @@ impl Btn {
             fg
         };
         let large = self.height >= 40.0;
+        // An icon alone has to say what it does; a disabled one says so too.
+        let help = self.icon_only.then(|| self.title.clone());
         let mut b = row()
             .key(self.key)
             .role("button")
@@ -327,7 +342,7 @@ impl Btn {
             b = b.child(lead);
         }
         if let Some(i) = self.icon {
-            b = b.child(glyph(i, if self.icon_only { 16.0 } else { 16.0 }, fg));
+            b = b.child(glyph(i, 16.0, fg));
         }
         if !self.icon_only {
             let font = if large {
@@ -335,7 +350,7 @@ impl Btn {
             } else {
                 UI
             };
-            b = b.child(text(self.title).font(font).color(fg).single_line());
+            b = b.child(text(self.title).font(font).color(fg).single_line().truncate().shrink().min_w(0.0));
         }
         if let Some(i) = self.trailing {
             b = b.child(glyph(i, 14.0, fg));
@@ -347,6 +362,9 @@ impl Btn {
                 c(T3)
             };
             b = b.child(spacer()).child(kbd(hint).color(hint_color));
+        }
+        if let Some(help) = help {
+            b = b.help(help);
         }
         if self.disabled {
             b = b.disabled(true).opacity(0.45);
@@ -452,6 +470,42 @@ pub fn segmented(
         group = group.child(b);
     }
     group
+}
+
+/// A button showing the current choice that opens the others in a native menu.
+pub fn picker(
+    key: &str,
+    name: &str,
+    options: Vec<String>,
+    selected: Option<usize>,
+    pick: impl Fn(&mut State, usize) + Clone + 'static,
+) -> El {
+    let current = selected
+        .and_then(|i| options.get(i).cloned())
+        .unwrap_or_else(|| name.to_string());
+    let label = format!("{name}: {current}");
+    let anchor = key.to_string();
+    Btn::new(key, current)
+        .trailing(&icons::CHEVRON_DOWN)
+        .disabled(options.is_empty())
+        .on(move |s, tx| {
+            if !s.headless && !rune::popup_menu_supported() {
+                // No native menus on this platform (Linux): step to the next choice.
+                pick(s, selected.map_or(0, |i| (i + 1) % options.len()));
+                return;
+            }
+            let titles = options.iter().enumerate().map(|(i, title)| (i.to_string(), title.clone()));
+            let menu = PopupMenu::picker(titles, &selected.map_or(String::new(), |i| i.to_string()));
+            let pick = pick.clone();
+            tx.popup_menu(menu, anchor.as_str(), move |s: &mut State, picked, _| {
+                if let Some(i) = picked.and_then(|id| id.parse().ok()) {
+                    pick(s, i);
+                }
+            });
+        })
+        .build()
+        .label(label)
+        .help(name.to_string())
 }
 
 /// Filter chips: text buttons, the selected one raised.
@@ -805,12 +859,20 @@ pub mod icons {
         "<path d=\"M6 2.5V16a2 2 0 0 0 2 2h13.5\"/><path d=\"M18 21.5V8a2 2 0 0 0-2-2H2.5\"/>"
     );
     line_icon!(
+        SCROLLING,
+        "<path d=\"M5 3.5h14M5 20.5h14\"/><path d=\"M12 7v10M9 14.2l3 2.8 3-2.8\"/>"
+    );
+    line_icon!(
         RULER,
         "<rect x=\"2.5\" y=\"8\" width=\"19\" height=\"8\" rx=\"1.5\"/><path d=\"M6.5 8v3M10 8v4.5M13.5 8v3M17 8v4.5\"/>"
     );
     line_icon!(
         WINDOW,
         "<rect x=\"3\" y=\"4\" width=\"18\" height=\"16\" rx=\"2.5\"/><path d=\"M3 9h18\"/><path d=\"M6 6.5h.01M8.5 6.5h.01\"/>"
+    );
+    line_icon!(
+        MORE,
+        "<circle cx=\"5.5\" cy=\"12\" r=\"1.6\" fill=\"currentColor\" stroke=\"none\"/><circle cx=\"12\" cy=\"12\" r=\"1.6\" fill=\"currentColor\" stroke=\"none\"/><circle cx=\"18.5\" cy=\"12\" r=\"1.6\" fill=\"currentColor\" stroke=\"none\"/>"
     );
     line_icon!(CLOSE, "<path d=\"M6.5 6.5l11 11M17.5 6.5l-11 11\"/>");
     line_icon!(BACK, "<path d=\"M19 12H5M11 18l-6-6 6-6\"/>");

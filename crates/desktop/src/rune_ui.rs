@@ -4,9 +4,12 @@ use crate::rune_capture::NativeMode;
 use crate::features::Feature;
 #[path = "feature_controls.rs"]
 mod feature_controls;
+#[path = "rune_library.rs"]
+mod library;
+use library::{LibraryFilter, LibraryResults, visible_thumbnail_paths};
 #[path = "rune_settings.rs"]
 mod settings;
-pub(crate) use settings::settings_header;
+pub(crate) use settings::{SECTIONS, settings_header};
 use crate::rune_theme::{self as theme, Btn, icons};
 use crate::{
     library_scan::{LibraryScanner, ScanRequest},
@@ -17,7 +20,7 @@ use crate::{
 use rune::{AppHandle, Color, Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
 use toolkit::core::workflow::CancelToken;
 use std::{
-    cell::{Ref, RefCell},
+    cell::RefCell,
     collections::BTreeMap,
     path::PathBuf,
     sync::mpsc,
@@ -181,7 +184,8 @@ pub struct State {
     trash_page: usize,
     saved_preferences: Preferences,
     pub file_times: BTreeMap<PathBuf, SystemTime>,
-    pub library_width: f32,
+    /// Files from another app are being dragged over the Library.
+    library_drop: bool,
     pub settings_tab: usize,
     diagnostics: Diagnostics,
     pub sharex: crate::rune_sharex::SharexImport,
@@ -195,6 +199,8 @@ pub struct State {
     pub notice: String,
     notice_kind: NoticeKind,
     notice_explicit: String,
+    /// The last capture saved, and the notice that said so: its toast can open the file.
+    notice_file: Option<(String, PathBuf)>,
     notice_queue: std::collections::VecDeque<(NoticeKind, String)>,
     pub search: TextEdit,
     rename_path: Option<PathBuf>,
@@ -277,7 +283,7 @@ impl State {
             trash_page: 0,
             saved_preferences: preferences.clone(),
             file_times: BTreeMap::new(),
-            library_width: 0.0,
+            library_drop: false,
             settings_tab: 0,
             diagnostics: Diagnostics::default(),
             sharex: Default::default(),
@@ -289,6 +295,7 @@ impl State {
             notice: String::new(),
             notice_kind: NoticeKind::Error,
             notice_explicit: String::new(),
+            notice_file: None,
             notice_queue: Default::default(),
             search: TextEdit::new(""),
             rename_path: None,
@@ -376,6 +383,7 @@ impl State {
         consent: Option<crate::rune_uploads::CaptureConsent>,
     ) {
         self.refresh();
+        self.notice_file = Some((recordings::saved_message(&path), path.clone()));
         if let Some(consent) = consent
             && crate::preferences::lookup_key(&path)
                 .starts_with(crate::preferences::lookup_key(&self.preferences.folder))
@@ -674,6 +682,10 @@ impl State {
         }
         self.page = page;
         #[cfg(windows)]
+        if page == Page::Capture && !self.headless && self.allows(Feature::Recording) {
+            self.capture.refresh_sources();
+        }
+        #[cfg(windows)]
         if page == Page::Settings
             && let Some(updates) = &mut self.updates
         {
@@ -714,6 +726,9 @@ impl State {
             self.notice = message.clone();
             self.notice_explicit = message;
             self.notice_kind = kind;
+            // The same words again are news: show them for their full time.
+            self.notice_since = None;
+            self.notice_seen.clear();
         }
     }
     pub fn dismiss_notice(&mut self) {
@@ -915,7 +930,7 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
                     s.save_preferences();
                 }
                 s.removed = moved;
-                s.notify(NoticeKind::Success, "Moved to capture trash.");
+                s.notify(NoticeKind::Success, "Moved to Trash.");
                 s.refresh();
             }
             Ok(JobResult::Restored(remaining, message)) => {
@@ -941,7 +956,7 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
                 );
             }
             Ok(JobResult::Saved(path, consent)) => {
-                let message = format!("Saved {}.", path.display());
+                let message = recordings::saved_message(&path);
                 s.finalized_capture(path, consent);
                 s.notify(NoticeKind::Success, message);
             }
@@ -956,7 +971,7 @@ pub fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
                 s.screenshot_pending = false;
                 match outcome {
                     Ok(ScreenshotResult::Saved(path, consent)) => {
-                        let message = format!("Screenshot saved to {}.", path.display());
+                        let message = recordings::saved_message(&path);
                         s.finalized_capture(path, consent);
                         s.notify(NoticeKind::Success, message);
                     }
@@ -1189,7 +1204,7 @@ fn window_picker(s: &State) -> El {
     el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(theme::black(0.45))
         .on_press(close)
-        .child(row().w_full().pt(60.0).justify_center().child(panel))
+        .child(row().w_full().pt(60.0).justify_center().items_start().child(panel))
 }
 
 #[tracing::instrument(skip_all, parent = None, name = "ui.keyboard")]
@@ -1232,6 +1247,9 @@ pub fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     false
 }
+/// Width of the icon rail, and the space on either side of a page's content.
+pub const RAIL_W: f32 = 72.0;
+pub const PAGE_X: f32 = 32.0;
 /// Title-bar height; on Windows the caption buttons sit over its trailing edge.
 pub const TITLEBAR: f32 = 40.0;
 
@@ -1245,6 +1263,9 @@ pub fn clip_title(s: &State, path: &std::path::Path) -> String {
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     cx.foreground(theme::c(theme::T1));
     cx.caption_color(theme::c(theme::T2));
+    cx.focus_ring(2.0, 1.0, theme::c(theme::ACCENT));
+    cx.help_look(theme::help_look());
+    cx.tab_into_view();
     let trailing = cx.chrome_insets().trailing;
     let content = if !s.page_available(s.page) {
         page()
@@ -1252,9 +1273,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(theme::small("Choose your tools in Settings > Features."))
     } else {
         match s.page {
-            Page::Library => library(s),
-            Page::Capture => capture(s),
-            Page::Editor => crate::rune_editor::view(s),
+            Page::Library => library::view(s, cx.window_size().0),
+            Page::Capture => capture(s, cx.window_size().0),
+            Page::Editor => crate::rune_editor::view(s, cx.window_size().0),
             Page::Disk => crate::rune_tools::disk_view(s),
             Page::Tools => crate::rune_tools::view(s),
             Page::Settings => settings::view(s),
@@ -1342,7 +1363,7 @@ fn rail(s: &State) -> El {
         .key("rail")
         .role("tablist")
         .label("Main")
-        .w(72.0)
+        .w(RAIL_W)
         .h_full()
         .pt(10.0)
         .pb(12.0)
@@ -1612,6 +1633,27 @@ fn notice(s: &State) -> El {
             .wrap_anywhere()
             .shrink(),
     );
+    if let Some((message, path)) = &s.notice_file
+        && s.notice.starts_with(message.as_str())
+    {
+        let (open, show) = (path.clone(), path.clone());
+        toast = toast
+            .child(
+                Btn::new("notice-open", "Open")
+                    .h(26.0)
+                    .on(move |s, _| {
+                        s.dismiss_notice();
+                        s.open(open.clone());
+                    })
+                    .build(),
+            )
+            .child(
+                Btn::icon_only("notice-reveal", "Show in folder", &icons::FOLDER)
+                    .h(26.0)
+                    .on(move |s, tx| library::run(s, tx, &show, library::Action::Reveal))
+                    .build(),
+            );
+    }
     if !s.removed.is_empty() {
         toast = toast.child(
             Btn::new("undo-trash", "Undo")
@@ -1636,8 +1678,8 @@ pub fn page() -> El {
         .min_h(0.0)
         .min_w(0.0)
         .pt(22.0)
-        .px(32.0)
-        .pb(32.0)
+        .px(PAGE_X)
+        .pb(24.0)
         .gap(18.0)
 }
 pub fn scroll(e: El) -> El {
@@ -1648,529 +1690,23 @@ pub fn scroll(e: El) -> El {
     .min_h(0.0)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LibraryFilter {
-    All,
-    Kind(recordings::CaptureKind),
-    Favorites,
-}
-
-const FILTERS: [(LibraryFilter, &str); 5] = [
-    (LibraryFilter::All, "All"),
-    (LibraryFilter::Kind(recordings::CaptureKind::Replay), "Replays"),
-    (LibraryFilter::Kind(recordings::CaptureKind::Recording), "Recordings"),
-    (LibraryFilter::Kind(recordings::CaptureKind::Screenshot), "Screenshots"),
-    (LibraryFilter::Favorites, "Favorites"),
-];
-
-fn shown(s: &State, path: &std::path::Path) -> bool {
-    match s.filter {
-        LibraryFilter::Kind(kind) => recordings::capture_kind(path) == Some(kind),
-        LibraryFilter::Favorites => s.preferences.favorites.contains(path),
-        LibraryFilter::All => true,
-    }
-}
-
-const LIBRARY_PAGE_SIZE: usize = 100;
-struct LibraryResults {
-    query: String,
-    filter: LibraryFilter,
-    indices: Vec<usize>,
-}
-
-fn scan_library(s: &State, query: &str) -> Vec<usize> {
-    s.files
-        .iter()
-        .enumerate()
-        .filter(|(_, path)| {
-            shown(s, path)
-                && (query.is_empty()
-                    || clip_title(s, path).to_lowercase().contains(query)
-                    || path.to_string_lossy().to_lowercase().contains(query))
-        })
-        .map(|(i, _)| i)
-        .collect()
-}
-
-fn library_matches(s: &State) -> Ref<'_, [usize]> {
-    let query = s.search.text.to_lowercase();
-    let cached = s.library_results.borrow().as_ref()
-        .is_some_and(|results| results.query == query && results.filter == s.filter);
-    if !cached {
-        let indices = scan_library(s, &query);
-        *s.library_results.borrow_mut() = Some(LibraryResults { query, filter: s.filter, indices });
-    }
-    Ref::map(s.library_results.borrow(), |results| results.as_ref().unwrap().indices.as_slice())
-}
-
-fn library_offset(s: &State, total: usize) -> usize {
-    s.library_page.min(total.saturating_sub(1) / LIBRARY_PAGE_SIZE) * LIBRARY_PAGE_SIZE
-}
-
-fn visible_thumbnail_paths(s: &State) -> Vec<PathBuf> {
-    if s.page != Page::Library || s.trash_open {
-        return Vec::new();
-    }
-    let matches = library_matches(s);
-    let offset = library_offset(s, matches.len());
-    matches.iter().skip(offset).take(LIBRARY_PAGE_SIZE).map(|&i| s.files[i].clone()).collect()
-}
-
-fn library(s: &State) -> El {
-    if s.trash_open {
-        return trash_view(s);
-    }
-    let pending = s.scanner.as_ref().is_some_and(LibraryScanner::is_pending);
-    let header = row()
-        .w_full()
-        .gap(28.0)
-        .center_y()
-        .flex_wrap()
-        .child(theme::h1("Library"))
-        .child(theme::chips(
-            "library-filter",
-            &FILTERS.map(|(_, label)| label),
-            FILTERS.iter().position(|(filter, _)| *filter == s.filter).unwrap_or_default(),
-            |s, i| {
-                if let Some((filter, _)) = FILTERS.get(i) {
-                    s.filter = *filter;
-                    s.library_page = 0;
-                }
-            },
-        ))
-        .child(theme::spacer())
-        .child(
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    theme::field_shell(
-                        Some(theme::glyph(&icons::SEARCH, 14.0, theme::c(theme::T3))),
-                        theme::input("library-search", "Search clips", &s.search, |s| &mut s.search)
-                            .on_input_change(|s: &mut State, _| s.library_page = 0),
-                    )
-                    .w(220.0),
-                )
-                .child(
-                    Btn::icon_only("refresh", if pending { "Cancel Library scan" } else { "Refresh Library" }, if pending { &icons::CLOSE } else { &icons::RESCAN })
-                        .on(move |s, _| {
-                            if pending {
-                                s.scanner = None;
-                                s.library_scan_error = Some("Library scan cancelled. Refresh when your capture folder is available.".into());
-                            } else {
-                                s.thumbs.invalidate(|_| true);
-                                s.refresh();
-                            }
-                        })
-                        .build(),
-                )
-                .child(
-                    Btn::new("import", "Import")
-                        .hint("Ctrl O")
-                        .disabled(!s.page_available(Page::Editor))
-                        .on(|s, tx| s.browse(tx))
-                        .build(),
-                ),
-        );
-    let matches = library_matches(s);
-    let total = matches.len();
-    let offset = library_offset(s, total);
-    let now = recordings::local_time(SystemTime::now());
-    let yesterday = recordings::local_time(SystemTime::now() - Duration::from_secs(86_400));
-    let columns = (((s.library_width + 16.0) / (280.0 + 16.0)).floor() as usize).max(1);
-    let mut groups: Vec<(String, Vec<El>)> = Vec::new();
-    let mut count = 0;
-    for &i in matches.iter().skip(offset).take(LIBRARY_PAGE_SIZE) {
-        let path = &s.files[i];
-        let title = clip_title(s, path);
-        count += 1;
-        let when = s
-            .file_times
-            .get(path)
-            .and_then(|t| recordings::local_time(*t));
-        let group = match when {
-            Some(t) if Some(t.date()) == now.map(|n| n.date()) => "Today".to_string(),
-            Some(t) if Some(t.date()) == yesterday.map(|n| n.date()) => "Yesterday".to_string(),
-            _ => "Earlier".to_string(),
-        };
-        let stamp = match when {
-            Some(t) if group != "Earlier" => format!("{:02}:{:02}", t.hour, t.minute),
-            Some(t) => format!("{} {}", t.day, t.month_name()),
-            None => String::new(),
-        };
-        let card = clip_card(s, i, path, title, stamp);
-        match groups.last_mut() {
-            Some((name, cards)) if *name == group => cards.push(card),
-            _ => groups.push((group, vec![card])),
-        }
-    }
-    let mut body = col()
-        .key("library-grid")
-        .w_full()
-        .gap(18.0)
-        .on_layout(|s: &mut State, r| {
-            if (s.library_width - r[2]).abs() > 0.5 {
-                s.library_width = r[2];
-            }
-        });
-    for (name, cards) in groups {
-        body = body.child(
-            text(name.clone())
-                .font(TextStyleBold::GROUP)
-                .color(theme::c(theme::T2))
-                .role("heading")
-                .level(2)
-                .mt(6.0),
-        );
-        let mut grid = col().w_full().gap(26.0);
-        let mut cards = cards.into_iter().peekable();
-        while cards.peek().is_some() {
-            let mut line = row().w_full().gap(16.0).items_start();
-            for _ in 0..columns {
-                line = line.child(match cards.next() {
-                    Some(card) => card,
-                    None => el().grow(1.0).min_w(0.0),
-                });
-            }
-            grid = grid.child(line);
-        }
-        body = body.child(grid);
-    }
-    if count == 0 && !pending && s.library_scan_error.is_none() {
-        body = body.child(empty_library(s));
-    }
-    page()
-        .child(header)
-        .children(pending.then(|| theme::small(if s.files.is_empty() {
-            "Scanning your capture folder…"
-        } else {
-            "Refreshing Library… Showing the previous results."
-        }).wrap().role("status")))
-        .children(s.library_scan_error.as_ref().map(|error| theme::small(error.clone()).wrap().role("alert")))
-        .child(
-            row()
-                .gap(12.0)
-                .child(theme::small(format!(
-                    "{}–{} of {total} matches",
-                    if total == 0 { 0 } else { offset + 1 },
-                    offset + count
-                )))
-                .child(
-                    Btn::new("library-previous", "Previous")
-                        .disabled(offset == 0)
-                        .on(move |s, _| s.library_page = (offset / LIBRARY_PAGE_SIZE).saturating_sub(1))
-                        .build(),
-                )
-                .child(
-                    Btn::new("library-next", "Next")
-                        .disabled(offset + count >= total)
-                        .on(move |s, _| s.library_page = offset / LIBRARY_PAGE_SIZE + 1)
-                        .build(),
-                )
-                .child(
-                    Btn::new("library-trash", "Trash")
-                        .on(|s, _| {
-                            s.load_trash();
-                            s.trash_open = true;
-                        })
-                        .build(),
-                ),
-        )
-        .child(scroll(body))
-}
-
-struct TextStyleBold;
-impl TextStyleBold {
-    const GROUP: rune::TextStyle = rune::TextStyle::new(12.0, 600.0).lh(16.0);
-}
-
-fn empty_library(s: &State) -> El {
-    let (title, copy) = if s.files.is_empty() {
-        (
-            "No captures yet",
-            "Captured and imported media appear here. Choose the tools you use in Settings > Features.",
-        )
-    } else {
-        ("Nothing matches", "Try another filter or search.")
-    };
-    col()
-        .w_full()
-        .py(64.0)
-        .gap(8.0)
-        .items_center()
-        .child(theme::glyph(&icons::LIBRARY, 28.0, theme::c(theme::T3)))
-        .child(theme::h2(title))
-        .child(theme::small(copy))
-}
-
-fn clip_card(s: &State, i: usize, path: &std::path::Path, title: String, stamp: String) -> El {
-    let open = path.to_path_buf();
-    let favorite = path.to_path_buf();
-    let remove = path.to_path_buf();
-    let remove_reference = !crate::preferences::lookup_key(path)
-        .starts_with(crate::preferences::lookup_key(&s.preferences.folder));
-    let rename = path.to_path_buf();
-    let rename_title = title.clone();
-    let image = recordings::is_image(path);
-    let extension = path
-        .extension()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_uppercase();
-    let starred = s.preferences.favorites.contains(path);
-    let selected = s.editor.path.as_deref() == Some(path);
-    let mut meta = row()
-        .w_full()
-        .gap(6.0)
-        .center_y()
-        .child(
-            text(title.clone())
-                .font(TextStyle500::TITLE)
-                .color(theme::c(theme::T1))
-                .single_line()
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0),
-        )
-        .child(
-            text(stamp)
-                .font(TextStyle500::STAMP)
-                .color(theme::c(theme::T2))
-                .single_line(),
-        );
-    if let Some(button) = crate::rune_uploads::card_button(s, i, path) {
-        meta = meta.child(button);
-    }
-    if s.rename_path.as_deref() == Some(path) {
-        meta = meta.child(
-            Btn::new(format!("cancel-rename-{i}"), "Cancel")
-                .on(|s, _| s.rename_path = None)
-                .build(),
-        );
-    } else {
-        meta = meta.child(
-            Btn::new(format!("rename-{i}"), "Rename")
-                .h(24.0)
-                .on(move |s, tx| {
-                    s.rename_path = Some(rename.clone());
-                    s.rename_text = TextEdit::new(&rename_title);
-                    s.rename_error = None;
-                    tx.focus("clip-name", true);
-                })
-                .build(),
-        );
-    }
-    let rename_field = s.rename_path.as_deref().filter(|target| *target == path).map(|_| {
-        let input = theme::input("clip-name", "Clip name", &s.rename_text, |s| &mut s.rename_text)
-            .on_key(|s: &mut State, event, _| match event.key {
-                Key::Enter => { s.rename_clip(); true }
-                Key::Escape => { s.rename_path = None; true }
-                _ => false,
-            });
-        let controls = row().gap(6.0).center_y().w_full()
-            .child(theme::field_shell(None, input).grow(1.0).min_w(0.0))
-            .child(Btn::new(format!("save-rename-{i}"), "Save name")
-                .on(|s, _| s.rename_clip())
-                .build());
-        let mut field = col().w_full().gap(4.0).child(controls);
-        if let Some(error) = s.rename_error {
-            field = field.child(theme::small(error).role("alert").color(theme::c(theme::REC_T)));
-        }
-        field
-    });
-    let mut card = col()
-        .key(format!("capture-{i}"))
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(9.0)
-        .child(
-            col()
-                .key("open")
-                .role("button")
-                .label(format!("Open {title}"))
-                .focusable(true)
-                .w_full()
-                .on_press(move |s: &mut State| s.open(open.clone()))
-                .child(match s.thumbs.get(path) {
-                    Some(thumb) => theme::thumb_tile(
-                        &thumb.pixels,
-                        thumb.duration.map(clock).as_deref(),
-                        selected,
-                    ),
-                    None => theme::tile(
-                        if image { &icons::IMAGE } else { &icons::FILM },
-                        &extension,
-                        selected,
-                    ),
-                }),
-        )
-        .child(
-            meta.child(
-                    Btn::icon_only(
-                        format!("favorite-{i}"),
-                        if starred { "Unfavorite" } else { "Favorite" },
-                        if starred {
-                            &icons::STAR_FILLED
-                        } else {
-                            &icons::STAR
-                        },
-                    )
-                    .h(24.0)
-                    .checked(starred)
-                    .on(move |s, _| {
-                        if !s.preferences.favorites.remove(&favorite) {
-                            s.preferences.favorites.insert(favorite.clone());
-                        }
-                        s.save_preferences();
-                    })
-                    .build(),
-                )
-                .child(
-                    Btn::icon_only(format!("trash-{i}"), if remove_reference { "Remove from Library" } else { "Move to trash" }, &icons::TRASH)
-                        .h(24.0)
-                        .on(move |s, _| {
-                            let path = remove.clone();
-                            if remove_reference {
-                                let identity = crate::preferences::lookup_key(&path);
-                                s.preferences.imported_files.retain(|imported| crate::preferences::lookup_key(imported) != identity);
-                                if s.save_preferences() {
-                                    s.files.retain(|file| file != &path);
-                                    s.file_times.remove(&path);
-                                    s.library_results.get_mut().take();
-                                    s.notify(NoticeKind::Success, "Removed from Library. The source file is still in its original location.");
-                                    s.refresh();
-                                }
-                                return;
-                            }
-                            // Close/checkpoint the selected document before moving its recovery.
-                            if s.editor.path.as_ref() == Some(&path) && !s.editor.close() {
-                                s.page = Page::Editor;
-                                return;
-                            }
-                            let root = s.preferences.folder.clone();
-                            s.job(move || {
-                                recordings::trash(&[path], &root)
-                                    .map(JobResult::Trash)
-                                    .map_err(|e| format!("{e:#}"))
-                            });
-                        })
-                        .build(),
-                ),
-        );
-    if let Some(field) = rename_field {
-        card = card.child(field);
-    }
-    card
-}
-
-struct TextStyle500;
-impl TextStyle500 {
-    const TITLE: rune::TextStyle = rune::TextStyle::new(14.0, 500.0).lh(20.0);
-    const STAMP: rune::TextStyle = rune::TextStyle::new(12.0, 440.0)
-        .lh(16.0)
-        .features("'tnum' 1");
-}
-
-fn capture(s: &State) -> El {
+fn capture(s: &State, window: f32) -> El {
     #[cfg(windows)]
     {
-        crate::rune_capture::view(s)
+        crate::rune_capture::view(s, window)
     }
     #[cfg(not(windows))]
     {
-        let _ = s;
+        let _ = (s, window);
         page()
             .child(theme::h1("Capture"))
             .child(theme::small("Native recording is available on Windows."))
     }
 }
 
-fn trash_view(s: &State) -> El {
-    let total = s.recovery.len();
-    let page_size = 100;
-    let offset = s.trash_page.min(total.saturating_sub(1) / page_size) * page_size;
-    let mut body = col().gap(12.0);
-    if s.trash_scan.is_some() {
-        body = body.child(theme::small("Looking for recoverable captures…").role("status"));
-    }
-    if let Some(error) = &s.trash_error {
-        body = body.child(theme::small(error.clone()).wrap().role("alert"));
-    }
-    if total == 0 && s.trash_scan.is_none() && s.trash_error.is_none() {
-        body = body.child(theme::small("Trash is empty."));
-    }
-    for (i, entry) in s.recovery.iter().enumerate().skip(offset).take(page_size) {
-        let Some((source, _)) = entry.first() else {
-            continue;
-        };
-        let entry = entry.clone();
-        let label = if entry.len() > 1 {
-            "Restore capture and editable work"
-        } else {
-            "Restore"
-        };
-        body = body.child(
-            row()
-                .gap(12.0)
-                .child(
-                    theme::small(source.display().to_string())
-                        .wrap()
-                        .wrap_anywhere()
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(
-                    Btn::new(format!("restore-{i}"), label)
-                        .disabled(s.trash_scan.is_some() || !s.jobs.is_empty())
-                        .on(move |s, _| {
-                            let mut moves = entry.clone();
-                            s.job(move || {
-                                let message = match recordings::restore(&mut moves) {
-                                    Ok(()) => "Restored capture.".into(),
-                                    Err(error) => format!("Restore incomplete: {error:#}"),
-                                };
-                                Ok(JobResult::Restored(moves, message))
-                            });
-                        })
-                        .build(),
-                ),
-        );
-    }
-    page()
-        .child(heading("Trash"))
-        .child(
-            row()
-                .gap(8.0)
-                .flex_wrap()
-                .child(
-                    Btn::new("trash-back", "Back to Library")
-                        .on(|s, _| s.close_trash())
-                        .build(),
-                )
-                .child(
-                    Btn::new("trash-refresh", "Refresh Trash")
-                        .disabled(s.trash_scan.is_some())
-                        .on(|s, _| s.load_trash())
-                        .build(),
-                )
-                .child(
-                    Btn::new("trash-previous", "Previous")
-                        .disabled(offset == 0)
-                        .on(move |s, _| s.trash_page = (offset / page_size).saturating_sub(1))
-                        .build(),
-                )
-                .child(
-                    Btn::new("trash-next", "Next")
-                        .disabled(offset + page_size >= total)
-                        .on(move |s, _| s.trash_page = offset / page_size + 1)
-                        .build(),
-                ),
-        )
-        .child(scroll(body))
-}
-
 #[cfg(test)]
 mod rune_tests {
+    use super::library::{LIBRARY_PAGE_SIZE, library_matches, library_offset, scan_library};
     use super::*;
     use rune::{Env, Runtime};
     fn runtime() -> Runtime<State> {
@@ -2229,6 +1765,7 @@ mod rune_tests {
     fn disabled_features_disappear_from_navigation_and_remain_reachable_in_settings() {
         let mut rt = runtime();
         for f in Feature::ALL { rt.state.preferences.features.set(f, false); }
+        rt.invalidate();
         rt.frame(0.0);
         assert!(rt.find("nav-capture").is_none());
         assert!(rt.find("nav-tools").is_none());
@@ -2244,6 +1781,7 @@ mod rune_tests {
         let mut rt = runtime();
         for f in Feature::ALL { rt.state.preferences.features.set(f, false); }
         rt.state.preferences.features.set(Feature::StorageAnalysis, true);
+        rt.invalidate();
         rt.frame(0.0);
         assert!(rt.find("nav-tools").is_none());
         click(&mut rt, "nav-disk");
@@ -2272,6 +1810,17 @@ mod rune_tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+    /// Right-clicks `key` and picks `item` from the menu that opens.
+    fn pick(rt: &mut Runtime<State>, key: &str, item: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("Missing element: {key}"));
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.resolve_popup(Some(item)).unwrap_or_else(|e| panic!("{key} menu, {item}: {e}"));
+        for _ in 0..10 {
             rt.frame(1.0 / 60.0);
         }
     }
@@ -2415,6 +1964,7 @@ mod rune_tests {
         let mut rt = runtime();
         rt.state.page = Page::Settings;
         rt.state.settings_tab = 4;
+        rt.invalidate();
         rt.frame(0.0);
         assert!(rt.find("otel-url").is_some());
         rt.state.otel_url.text = "https://user:secret@collector".into();
@@ -2473,13 +2023,13 @@ mod rune_tests {
         for _ in 0..10 {
             rt.frame(1.0 / 60.0);
         }
-        click(&mut rt, "rename-0");
+        pick(&mut rt, "capture-0/open", "rename");
         assert_eq!(rt.state.rename_path.as_ref(), Some(&clip));
         rt.state.rename_text = TextEdit::new("Discard this");
         click(&mut rt, "cancel-rename-0");
         assert_eq!(rt.state.preferences.custom_display_name(&clip), None);
 
-        click(&mut rt, "rename-0");
+        pick(&mut rt, "capture-0/open", "rename");
         rt.state.rename_text = TextEdit::new("   ");
         click(&mut rt, "save-rename-0");
         assert!(rt.state.rename_path.is_some());

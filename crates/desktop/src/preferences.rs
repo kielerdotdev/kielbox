@@ -81,6 +81,27 @@ impl CapturePriority {
     }
 }
 
+/// The order the Library lists captures in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LibrarySort {
+    Oldest,
+    Name,
+    #[default]
+    #[serde(other)]
+    Newest,
+}
+impl LibrarySort {
+    pub const ALL: [Self; 3] = [Self::Newest, Self::Oldest, Self::Name];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Newest => "Newest first",
+            Self::Oldest => "Oldest first",
+            Self::Name => "Name",
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -106,6 +127,7 @@ pub struct Preferences {
     #[serde(deserialize_with = "deserialize_display_names")]
     pub display_names: BTreeMap<PathBuf, String>,
     pub list_view: bool,
+    pub library_sort: LibrarySort,
     pub close_to_tray: bool,
     #[serde(deserialize_with = "deserialize_hotkeys")]
     pub hotkeys: [String; 7],
@@ -240,6 +262,7 @@ impl Default for Preferences {
             imported_files: BTreeSet::new(),
             display_names: BTreeMap::new(),
             list_view: false,
+            library_sort: LibrarySort::default(),
             close_to_tray: true,
             hotkeys: default_hotkeys(),
             otel_url: String::new(),

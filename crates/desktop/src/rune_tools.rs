@@ -2001,13 +2001,7 @@ pub(crate) fn save_screenshot(
     frame: &toolkit::types::Frame,
 ) -> Result<std::path::PathBuf, String> {
     std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
-    let path = folder.join(format!(
-        "screenshot-{}.png",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
+    let path = crate::recordings::new_capture_path(folder, "Screenshot", "png");
     util::save_image(&path, frame).map_err(|e| format!("{e:#}"))?;
     Ok(path)
 }

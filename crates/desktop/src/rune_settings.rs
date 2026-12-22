@@ -1,14 +1,15 @@
 //! Desktop settings composition; capability selection lives in feature_controls.
 use super::*;
-const SETTINGS_TABS: [&str; 8] = [
-    "Capture",
-    "Audio",
-    "Shortcuts",
-    "Storage",
-    "App",
-    "Uploads",
-    "Diagnostics",
-    "Features",
+/// Each section's name, and what else people call the settings in it, for search.
+pub(crate) const SECTIONS: [(&str, &str); 8] = [
+    ("Capture", "resolution fps frame rate quality bitrate replay length scrolling video"),
+    ("Audio", "microphone desktop sound noise clean up device"),
+    ("Shortcuts", "hotkeys keyboard keys bindings print screen"),
+    ("Storage", "folder location workspace data import sharex"),
+    ("App", "updates version tray startup close network proxy tracing telemetry"),
+    ("Uploads", "immich share link album server cloud"),
+    ("Diagnostics", "checks ffmpeg ffprobe setup troubleshoot problems"),
+    ("Features", "enable disable tools turn off"),
 ];
 pub(super) const SHORTCUTS: [&str; 7] = [
     "Turn replay on or off",
@@ -28,7 +29,7 @@ pub(super) fn view(s: &State) -> El {
         .w(200.0)
         .gap(2.0)
         .child(theme::h1("Settings").px(10.0).pb(14.0));
-    for (i, title) in SETTINGS_TABS.iter().enumerate() {
+    for (i, (title, _)) in SECTIONS.iter().enumerate() {
         let on = s.settings_tab == i;
         nav = nav.child(
             row()
@@ -175,7 +176,7 @@ fn settings_capture(s: &State) -> El {
     let lengths = [30, 60, 120, 300];
     // Average AV1 output size per hour at the chosen bitrate.
     let per_hour = p.bitrate as f64 * 3_600.0 / 8.0 / 1e9;
-    col()
+    let section = col()
         .w_full()
         .child(settings_header("Capture", note))
         .child(theme::setting(
@@ -262,8 +263,17 @@ fn settings_capture(s: &State) -> El {
                 |s, i| s.preferences.replay_seconds = [30, 60, 120, 300][i],
             ),
             true,
-        ))
+        ));
+    #[cfg(windows)]
+    if s.allows(Feature::Screenshots) {
+        return section
+            .child(el().h(36.0))
+            .child(settings_header("Scrolling capture", None))
+            .child(crate::rune_scrolling::options(s));
+    }
+    section
 }
+
 
 fn pref_switch(
     key: &'static str,
@@ -563,6 +573,7 @@ fn settings_storage(s: &State) -> El {
 }
 
 fn settings_app(s: &State) -> El {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut section = col()
         .w_full()
         .child(settings_header("App", None))
@@ -577,32 +588,6 @@ fn settings_app(s: &State) -> El {
             ),
             true,
         ));
-    section = section
-        .child(el().h(36.0))
-        .child(settings_header("Performance tracing", None))
-        .child(col().w_full().gap(10.0).py(12.0)
-            .child(theme::t1("OTEL collector URL"))
-            .child(theme::small("Optional. Leave blank to disable. Sends operation timings and diagnostic events to your collector.").max_w(560.0))
-            .child(theme::small("Save and restart Kielbox to apply changes."))
-            .child(
-            col().gap(8.0).w(320.0)
-                .child(theme::field_shell(None, theme::input(
-                    "otel-url", "OTEL collector URL", &s.otel_url, |s| &mut s.otel_url)))
-                .child(Btn::new("otel-save", "Save tracing settings").on(|s, _| {
-                    let url = s.otel_url.text.trim().to_owned();
-                    if let Err(message) = telemetry::endpoint(&url) {
-                        s.notify(NoticeKind::Error, message);
-                        return;
-                    }
-                    s.preferences.otel_url = url;
-                    if s.save_preferences() {
-                        s.notify(NoticeKind::Success, "Tracing settings saved. Restart Kielbox to apply.");
-                    }
-                }).build())
-            ))
-        .child(el().h(36.0))
-        .child(settings_header("Network proxy", None))
-        .child(proxy_settings(s));
     #[cfg(windows)]
     if let Some(updates) = &s.updates {
         section = section
@@ -623,6 +608,44 @@ fn settings_app(s: &State) -> El {
         }
     }
     section
+        .child(el().h(36.0))
+        .child(settings_header("Network proxy", None))
+        .child(proxy_settings(s))
+        .child(el().h(36.0))
+        .child(settings_header("Performance tracing", None))
+        .child(
+            col()
+                .w_full()
+                .gap(10.0)
+                .py(12.0)
+                .child(theme::small("For debugging Kielbox: sends operation timings and diagnostic events to an OpenTelemetry collector you run. Leave blank to send nothing. Applies after a restart.").wrap())
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(
+                            theme::field_shell(
+                                None,
+                                theme::input("otel-url", "Collector URL", &s.otel_url, |s| &mut s.otel_url),
+                            )
+                            .w(320.0),
+                        )
+                        .child(
+                            Btn::new("otel-save", "Save")
+                                .on(|s, _| {
+                                    let url = s.otel_url.text.trim().to_owned();
+                                    if let Err(message) = telemetry::endpoint(&url) {
+                                        s.notify(NoticeKind::Error, message);
+                                        return;
+                                    }
+                                    s.preferences.otel_url = url;
+                                    if s.save_preferences() {
+                                        s.notify(NoticeKind::Success, "Tracing settings saved. Restart Kielbox to apply.");
+                                    }
+                                })
+                                .build(),
+                        ),
+                ),
+        )
 }
 
 /// Flips one update setting in both the preferences file and the running updater.
@@ -656,28 +679,39 @@ fn proxy_settings(s: &State) -> El {
     let mode = s.proxy_mode;
     let options = MODES.iter().map(|(m, t)| ((*t).to_owned(), *m == mode)).collect();
     let mut section = col().w_full().gap(10.0).py(12.0)
-        .child(theme::small("Used for uploads and update checks. System follows Windows and the HTTPS_PROXY / NO_PROXY variables. NTLM and Kerberos proxies are not supported.").max_w(560.0))
-        .child(theme::segmented("proxy-mode", "Proxy", options, |s, i| {
+        .child(theme::small("Used for uploads and update checks. System follows Windows and the HTTPS_PROXY and NO_PROXY variables. NTLM and Kerberos proxies are not supported.").wrap())
+        .child(row().child(theme::segmented("proxy-mode", "Proxy", options, |s, i| {
             s.proxy_mode = MODES[i].0;
             if MODES[i].0 != ProxyMode::Manual {
                 let mut proxy = s.preferences.proxy.clone();
                 proxy.mode = MODES[i].0;
                 apply_proxy(s, proxy);
             }
-        }));
+        })));
     if mode == ProxyMode::Manual {
-        section = section.child(
-            col().gap(8.0).w(320.0)
-                .child(theme::small("http://, https://, socks5:// or socks5h:// with host and port"))
-                .child(theme::field_shell(None, theme::input(
-                    "proxy-url", "Proxy address", &s.proxy_url, |s| &mut s.proxy_url)))
-                .child(Btn::new("proxy-save", "Save proxy settings").on(|s, _| {
-                    let mut proxy = s.preferences.proxy.clone();
-                    proxy.mode = ProxyMode::Manual;
-                    proxy.url = s.proxy_url.text.trim().to_owned();
-                    apply_proxy(s, proxy);
-                }).build()),
-        );
+        section = section
+            .child(
+                row()
+                    .gap(8.0)
+                    .child(
+                        theme::field_shell(
+                            None,
+                            theme::input("proxy-url", "Proxy address", &s.proxy_url, |s| &mut s.proxy_url),
+                        )
+                        .w(320.0),
+                    )
+                    .child(
+                        Btn::new("proxy-save", "Save")
+                            .on(|s, _| {
+                                let mut proxy = s.preferences.proxy.clone();
+                                proxy.mode = ProxyMode::Manual;
+                                proxy.url = s.proxy_url.text.trim().to_owned();
+                                apply_proxy(s, proxy);
+                            })
+                            .build(),
+                    ),
+            )
+            .child(theme::small("Host and port with http://, https://, socks5:// or socks5h://").wrap());
     }
     section
 }
@@ -754,7 +788,7 @@ pub(super) fn update_dialog(updates: &crate::updates::Updates) -> El {
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(theme::black(0.45))
         .on_press(close)
-        .child(row().w_full().pt(72.0).justify_center().child(panel))
+        .child(row().w_full().pt(72.0).justify_center().items_start().child(panel))
 }
 
 /// "3 min ago", "5 h ago": how long ago the last update check ran.

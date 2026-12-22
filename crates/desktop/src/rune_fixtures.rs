@@ -4,7 +4,7 @@
 //! read preferences, scan the capture folder, or touch the screen. The two upload scenes
 //! (`uploads-settings-fixture`, `uploads-fixture`) are synthetic and need no media.
 use crate::{
-    rune_ui::{Page, State},
+    rune_ui::{NoticeKind, Page, State},
     rune_uploads::{Activity, Check},
     uploads::{self, Known},
 };
@@ -43,7 +43,7 @@ pub fn library(s: &mut State) {
     let wake = s.wake.clone();
     s.thumbs.sync(&s.files, &wake);
     s.thumbs.wait(Duration::from_secs(30));
-    s.notice = "Moved to capture trash.".into();
+    s.notify(NoticeKind::Success, "Moved to Trash.");
     s.fixture_trash();
 }
 

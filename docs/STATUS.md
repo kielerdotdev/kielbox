@@ -9,8 +9,8 @@ recording, project, settings and installation formats.
 | Area | Rune frontend |
 | --- | --- |
 | Shell | Six pages, keyboard focus, native file dialogs, existing tray and global shortcut service |
-| Library | Background scanning, imports, search, filters, favorites, open, 100-item paging, persistent Trash recovery, visible-page thumbnails with video length |
-| Capture | NVIDIA AV1 recording, instant replay/save, display/audio selectors, saved endpoint identities, GPU preview |
+| Library | Background scanning, imports (dialog or files dropped on the page), search, filters, sorting, favorites, rename, open, 100-item paging, persistent Trash recovery, visible-page thumbnails with video length. Right-click or **…** on a capture copies the file or its path, shows it in its folder or opens it in its default app; arrows, F2, Delete and Ctrl+C work on the focused capture |
+| Capture | NVIDIA AV1 recording, instant replay/save, display/audio menus listed when the page opens, saved endpoint identities, GPU preview |
 | Screencast | Existing WGC/FFmpeg worker with primary display, region, window and screen targets picked on the frozen-screen selector; optional 3/5/10 s countdown (Esc cancels); click-through region outline and capture-excluded floating controls (elapsed time, pause/resume, stop); finalization |
 | Screenshots | Full desktop and active window save straight to the library. Region capture freezes the desktop in Rune overlays, one per monitor at that monitor's scale, sharing one selection that can cross monitors: drag to select or click the highlighted window, client area or child control, move/resize it, annotate with the toolbar under the selection (including annotation select with curve handles and the smart eraser), then copy, save or open in the editor. Before a selection, arrows move a keyboard cursor (Shift: 10 px) and Space/Enter start and end a pixel-exact selection. Shift at the press (or the add-regions toggle) keeps the selection and adds another region; Delete/Backspace removes the last; the capture is the regions' bounding box with everything else transparent. The overlay starts on the previous region; **Last region** (Capture page, command palette) saves that region again without an overlay. The full-desktop picker (fallback when a monitor can't be matched to its display) has the same snapping, keyboard cursor and multi-region capture (Shift at the press or `M`), then saves and copies the region with no dialog. Full-screen and window captures still work while a region overlay is open; screencast target picking stays single-region |
 | Scrolling capture | **Scrolling capture** (Capture page, command palette) picks a region or window on the frozen screen, hides Kielbox, scrolls it (mouse wheel, scroll messages or Page Down; settle delay, max frames, optional scroll to top) and stitches one tall screenshot. Scrollbar margins, sticky headers/footers and a blinking caret are ignored; frames that do not line up are reused and reported as partial. Esc or Cancel stops it. Saved to the library, optionally opened in the editor. Windows only |
@@ -57,8 +57,8 @@ desktop app does not use it. Nothing has been built or run on macOS.
 
 ## Remaining parity work
 
-- Custom-name editing, sort controls, grid/list layout,
-  and watch queues. Paging and persistent Trash recovery are now implemented.
+- Grid/list layout, multi-selection and watch queues. Dragging a capture out into another app
+  waits for Rune, which starts such drags on macOS only.
 - Application-audio selectors and capture recovery presentation. Existing
   saved recording display and endpoint identities are still honored. Quick
   screencast targets, countdown, region outline and floating controls are
