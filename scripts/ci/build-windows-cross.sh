@@ -17,16 +17,15 @@ set -euo pipefail
 
 TARGET=x86_64-pc-windows-msvc
 CARGO_XWIN_VERSION=0.23.1
-# Windows FFmpeg for the recording/editor tests (libx264 + AAC), pinned by checksum.
-FFMPEG_VERSION=9.0.2
-FFMPEG_URL=https://github.com/GyanD/codexffmpeg/releases/download/$FFMPEG_VERSION/ffmpeg-$FFMPEG_VERSION-essentials_build.zip
-FFMPEG_SHA256=60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba
 # Portable Git for Windows, for the disk crate's worktree-cleanup tests.
 MINGIT_VERSION=2.56.0.4
 MINGIT_URL=https://github.com/git-for-windows/git/releases/download/v2.56.0.windows.4/MinGit-$MINGIT_VERSION-64-bit.zip
 MINGIT_SHA256=e3bf78351fe777fba47ddee5950082f8a98bb0f02604fdc7ba3ee2cb68ffa877
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
+# The recording and editor tests use the FFmpeg build that ships with Kielbox.
+# shellcheck source=scripts/ffmpeg-windows.env
+. scripts/ffmpeg-windows.env
 
 steps=("$@")
 [ ${#steps[@]} -eq 0 ] && steps=(setup test build smoke render)
@@ -80,7 +79,7 @@ if want setup; then
     mkdir -p "$ffmpeg_dir"
     curl -sSfL -o "$ffmpeg_dir.zip" "$FFMPEG_URL"
     echo "$FFMPEG_SHA256  $ffmpeg_dir.zip" | sha256sum -c -
-    unzip -q -j -o "$ffmpeg_dir.zip" '*/bin/ffmpeg.exe' '*/bin/ffprobe.exe' -d "$ffmpeg_dir/bin"
+    unzip -q -j -o "$ffmpeg_dir.zip" '*/bin/*' -d "$ffmpeg_dir/bin"
     rm "$ffmpeg_dir.zip"
   fi
   if [ ! -x "$mingit_dir/cmd/git.exe" ]; then

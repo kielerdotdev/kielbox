@@ -46,8 +46,8 @@ Reveal/Copy path. Failed saves retain the generated result for retry.
 | Folder index | Folder picker, depth and text/HTML/JSON/XML selection |
 
 OCR uses the [offline engine](OCR.md) (PaddleOCR models and ONNX Runtime, installed
-separately) or, without it, Windows OCR with an installed language pack. Video tools need FFmpeg;
-editing/probing also need FFprobe. Utilities do not upload output. Image/video
+separately) or, without it, Windows OCR with an installed language pack. Video tools use
+the FFmpeg that comes with Kielbox. Utilities do not upload output. Image/video
 publication refuses existing destinations. Split and conversion use temporary
 outputs rather than publishing partial final files. Pinning and borderless
 controls in the historical guide are not current Rune UI.

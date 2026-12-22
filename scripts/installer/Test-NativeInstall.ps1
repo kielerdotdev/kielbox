@@ -134,7 +134,7 @@ try {
     foreach ($build in @(@('A', '0.0.0'), @('B', '0.1.0-native.1'))) {
         $arguments = @('-NoProfile', '-File', (Join-Path $kielboxRepository 'scripts/package-installer-windows.ps1'), '-PackageDirectory', $PackageDirectory, '-Version', $build[1], '-ProofId', $kielboxProofId, '-OutputDirectory', (Join-Path $kielboxRoot $build[0]))
         if ($IsccExecutable) { $arguments += @('-IsccExecutable', $IsccExecutable) }
-        Invoke-KielboxChild $pwsh $arguments "build-$($build[0])" 300
+        Invoke-KielboxChild $pwsh $arguments "build-$($build[0])" 600
     }
     $setupA = Join-Path $kielboxRoot 'A/Kielbox-Setup.exe'
     Invoke-KielboxChild $setupA @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOAUTORUN', '/TASKS=', "/DIR=$kielboxApp", "/LOG=$(Join-Path $kielboxRoot 'install-A.log')") 'install-A'

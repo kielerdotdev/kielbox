@@ -12,6 +12,10 @@ The default folder is `%LOCALAPPDATA%\Programs\Kielbox`. Neither the app nor its
 installer needs .NET or PowerShell. The release executables link the C runtime
 statically, so there is no separate Visual C++ runtime installer.
 
+FFmpeg and FFprobe come with Kielbox, in the `ffmpeg` folder of the installation, and
+are used instead of a copy on `PATH`. To use your own, set `RCR_FFMPEG` and
+`RCR_FFPROBE` to the full paths of its executables.
+
 Current previews are unsigned. On first launch, existing users can choose
 **Use existing data** and select their RCR/Kielbox working folder. Files are not
 moved or merged. User data is separate from the application installation and
@@ -37,7 +41,8 @@ doctor from a separate data folder before compiling the installer.
 [Inno Setup 6.7.4](https://github.com/jrsoftware/issrc/releases/tag/is-6_7_4)
 compiles the installation wizard. The official distribution is pinned by SHA256
 and verified with Authenticode before extracting its build tool in portable mode
-under `.downloads/`. It does not install a global compiler. The app executable
+under `.downloads/`. It does not install a global compiler. FFmpeg is downloaded and
+pinned by SHA256 the same way, from `scripts/ffmpeg-windows.env`. The app executable
 is named `Kielbox.exe` inside the installation; Cargo crate names stay unchanged.
 
 Installer versions are `<Cargo version>-ci.<run number>.<run attempt>`.
@@ -94,6 +99,19 @@ portable PowerShell launchers. It does not install, launch or publish the app.
 
 Commit changes before making a distributable `git archive HEAD`; uncommitted
 changes are not included. CI additionally requires clean source provenance.
+
+## Updating FFmpeg
+
+1. Pick a release from [gyan.dev](https://github.com/GyanD/codexffmpeg/releases). Use
+   `full_build-shared`: the `essentials` builds decode AV1 with libaom, which cannot play
+   1440p60 recordings in real time.
+2. Change all four values in `scripts/ffmpeg-windows.env`. The commit is in the archive's
+   `README.txt`.
+3. Update `scripts/packaging/FFMPEG-SOURCE.txt`. `scripts/test-package-windows.ps1` fails
+   until it names the same version, archive and commit.
+4. Run the Wine tests, which use the new build.
+
+FFmpeg reads files from anywhere, so take its security releases promptly.
 
 ## Advanced: portable and source builds
 

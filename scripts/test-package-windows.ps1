@@ -27,7 +27,23 @@ Assert-PackageTest (-not $rcrTestManifest.debug_shaders_require_checkout -and $r
 Assert-PackageTest (Test-Path -LiteralPath (Join-Path $rcrTestDestination 'licenses/Rune-MIT.txt')) 'Rune license is missing.'
 Assert-PackageTest ($rcrTestManifest.files.Count -ge 20) 'License/helper payload inventory incomplete.'
 Assert-PackageTest ((Get-FileHash -LiteralPath $rcrTestSource).Hash -eq (Get-FileHash -LiteralPath (Join-Path $rcrTestDestination 'rcr.exe')).Hash) 'Executable copy changed.'
-Assert-PackageTest (-not (Test-Path -LiteralPath (Join-Path $rcrTestDestination 'ffmpeg.exe'))) 'FFmpeg must not be bundled.'
+Assert-PackageTest (-not $rcrTestManifest.ffmpeg_included -and -not (Test-Path -LiteralPath (Join-Path $rcrTestDestination 'ffmpeg'))) 'A development package fetched FFmpeg.'
+# FFmpeg: every program and library, its license and where its source is, all inventoried.
+$rcrTestFfmpeg = Join-Path $rcrTestRoot 'prepared ffmpeg'
+[IO.Directory]::CreateDirectory($rcrTestFfmpeg) | Out-Null
+foreach ($rcrTestName in @('ffmpeg.exe', 'ffprobe.exe', 'avcodec-63.dll', 'LICENSE', 'README.txt', 'unrelated.pdb')) { [IO.File]::WriteAllText((Join-Path $rcrTestFfmpeg $rcrTestName), "fixture $rcrTestName") }
+$rcrTestBundled = Join-Path $rcrTestRoot 'package with ffmpeg'
+& $rcrTestPackager -DevelopmentExecutable $rcrTestSource -OutputDirectory $rcrTestBundled -FfmpegDirectory $rcrTestFfmpeg | Out-Null
+& (Join-Path $rcrTestBundled 'Verify-package.ps1') | Out-Null
+$rcrTestBundledManifest = Get-Content -LiteralPath (Join-Path $rcrTestBundled 'package-manifest.json') -Raw | ConvertFrom-Json
+$rcrTestBundledNames = @($rcrTestBundledManifest.files | ForEach-Object { $_.path } | Where-Object { $_ -like 'ffmpeg/*' } | Sort-Object)
+Assert-PackageTest ($rcrTestBundledManifest.ffmpeg_included -and ($rcrTestBundledNames -join ' ') -eq 'ffmpeg/avcodec-63.dll ffmpeg/ffmpeg.exe ffmpeg/ffprobe.exe ffmpeg/LICENSE ffmpeg/README.txt ffmpeg/SOURCE.txt') "Unexpected FFmpeg inventory: $rcrTestBundledNames"
+[IO.File]::Delete((Join-Path $rcrTestFfmpeg 'LICENSE'))
+Expect-PackageFailure { & $rcrTestPackager -DevelopmentExecutable $rcrTestSource -OutputDirectory (Join-Path $rcrTestRoot 'unlicensed') -FfmpegDirectory $rcrTestFfmpeg } 'FFmpeg folder has no LICENSE'
+. (Join-Path $PSScriptRoot 'Get-Ffmpeg.ps1')
+$rcrTestPin = Get-KielboxFfmpegPin (Split-Path -Parent $PSScriptRoot)
+$rcrTestDirections = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'packaging/FFMPEG-SOURCE.txt') -Raw
+foreach ($rcrTestFact in @("FFmpeg $($rcrTestPin.FFMPEG_VERSION),", $rcrTestPin.FFMPEG_URL, "/commit/$($rcrTestPin.FFMPEG_COMMIT)")) { Assert-PackageTest ($rcrTestDirections.Contains($rcrTestFact)) "FFMPEG-SOURCE.txt does not match the pinned build: $rcrTestFact" }
 $rcrTestData = Join-Path $rcrTestRoot 'existing data'
 [IO.Directory]::CreateDirectory((Join-Path $rcrTestData 'recordings')) | Out-Null
 [IO.Directory]::CreateDirectory((Join-Path $rcrTestData 'projects')) | Out-Null

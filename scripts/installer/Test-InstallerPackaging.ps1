@@ -21,7 +21,10 @@ function Expect-InstallerFailure([scriptblock]$Action, [string]$Pattern) {
 $kielboxTestSource = Join-Path $kielboxTestRoot 'synthetic.exe'
 [IO.File]::WriteAllBytes($kielboxTestSource, [byte[]](77,90,0,1,2,3,4,5))
 $kielboxTestPayload = Join-Path $kielboxTestRoot 'payload with spaces'
-& (Join-Path $kielboxTestRepository 'scripts/package-windows.ps1') -DevelopmentExecutable $kielboxTestSource -OutputDirectory $kielboxTestPayload | Out-Null
+$kielboxTestFfmpeg = Join-Path $kielboxTestRoot 'ffmpeg'
+[IO.Directory]::CreateDirectory($kielboxTestFfmpeg) | Out-Null
+foreach ($kielboxTestName in @('ffmpeg.exe', 'ffprobe.exe', 'LICENSE', 'README.txt')) { [IO.File]::WriteAllText((Join-Path $kielboxTestFfmpeg $kielboxTestName), "fixture $kielboxTestName") }
+& (Join-Path $kielboxTestRepository 'scripts/package-windows.ps1') -DevelopmentExecutable $kielboxTestSource -OutputDirectory $kielboxTestPayload -FfmpegDirectory $kielboxTestFfmpeg | Out-Null
 $kielboxTestManifestPath = Join-Path $kielboxTestPayload 'package-manifest.json'
 $kielboxTestManifest = Get-Content -LiteralPath $kielboxTestManifestPath -Raw | ConvertFrom-Json
 $kielboxTestManifest.package_kind = 'windows'
@@ -59,6 +62,11 @@ $kielboxTestManifest.package_kind = 'windows-dev'
 Save-InstallerTestManifest
 Expect-InstallerFailure { & $kielboxTestScript -PackageDirectory $kielboxTestPayload -Version '0.1.0-ci.1.1' -OutputDirectory $kielboxTestDestination -IsccExecutable $kielboxTestMissingTool } 'release payload with embedded shaders'
 $kielboxTestManifest.package_kind = 'windows'
+$kielboxTestFiles = $kielboxTestManifest.files
+$kielboxTestManifest.files = @($kielboxTestFiles | Where-Object { $_.path -ne 'ffmpeg/ffprobe.exe' })
+Save-InstallerTestManifest
+Expect-InstallerFailure { & $kielboxTestScript -PackageDirectory $kielboxTestPayload -Version '0.1.0-ci.1.1' -OutputDirectory $kielboxTestDestination -IsccExecutable $kielboxTestMissingTool } 'payload is missing ffmpeg/ffprobe.exe'
+$kielboxTestManifest.files = $kielboxTestFiles
 Save-InstallerTestManifest
 Expect-InstallerFailure { & $kielboxTestScript -PackageDirectory $kielboxTestPayload -Version '0.1.0-ci.1.1' -OutputDirectory $kielboxTestDestination -IsccExecutable $kielboxTestMissingTool } 'pinned Inno compiler executable is missing'
 Assert-InstallerTest (-not (Test-Path -LiteralPath $kielboxTestDestination)) 'Failed preflight published an installer directory.'

@@ -125,7 +125,7 @@ jobs:
           "[Build evidence artifact (ZIP)]($env:ARTIFACT_URL)" | Add-Content $env:GITHUB_STEP_SUMMARY
           "Commit: $env:GITHUB_SHA. Contains the native installer and update catalog. Preview builds are unsigned. The direct download updates after the main-branch publication job succeeds." |
             Add-Content $env:GITHUB_STEP_SUMMARY
-          'Run Kielbox-Setup.exe. The wizard offers installation location, optional desktop shortcut and startup. Video editing requires FFmpeg/FFprobe on PATH.' |
+          'Run Kielbox-Setup.exe. The wizard offers installation location, optional desktop shortcut and startup. FFmpeg is included.' |
             Add-Content $env:GITHUB_STEP_SUMMARY
 
   test:

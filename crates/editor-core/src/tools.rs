@@ -16,12 +16,7 @@ use std::{
 };
 
 pub fn media_command(program: &str) -> Command {
-    let key = match program {
-        "ffmpeg" => "RCR_FFMPEG",
-        "ffprobe" => "RCR_FFPROBE",
-        _ => "RCR_FFPLAY",
-    };
-    let mut command = Command::new(std::env::var_os(key).unwrap_or_else(|| program.into()));
+    let mut command = Command::new(media_core::tools::program(program));
     // Media jobs never own the application's terminal input. Callers piping
     // audio to FFplay explicitly replace this with their decoder's stdout.
     command.stdin(Stdio::null());
@@ -274,7 +269,7 @@ pub fn probe_cancellable(path: &Path, cancelled: impl Fn() -> bool) -> Result<Me
     }
     let path = path.canonicalize().context("media file is unavailable")?;
     let source_stamp = crate::SourceStamp::read(&path)?;
-    let program = std::env::var_os("RCR_FFPROBE").unwrap_or_else(|| "ffprobe".into());
+    let program = media_core::tools::program("ffprobe");
     // Library thumbnails and the editor request the same metadata. Keep only
     // successful, bounded descriptions; every use still checks the source on
     // its worker, so replacements/deletions never reuse an old description.
@@ -288,7 +283,7 @@ pub fn probe_cancellable(path: &Path, cancelled: impl Fn() -> bool) -> Result<Me
     }
     let output=cancellable_output(media_command("ffprobe").args(["-v","error","-show_entries",
         "format=duration:stream=index,codec_type,width,height,duration:stream_tags=title,handler_name","-of","json","-i"])
-        .arg(&path), &cancelled).context("FFprobe is required for importing media; install it or set RCR_FFPROBE")?;
+        .arg(&path), &cancelled).context("FFprobe could not start. Reinstall Kielbox, or set RCR_FFPROBE to another copy")?;
     ensure!(
         output.status.success(),
         "cannot probe media: {}",

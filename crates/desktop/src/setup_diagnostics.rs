@@ -16,6 +16,8 @@ pub struct Config {
     pub ffprobe: OsString,
     pub ffmpeg_override: bool,
     pub ffprobe_override: bool,
+    /// Where the application's own FFmpeg is installed, when it has one.
+    pub bundled: Option<PathBuf>,
     pub search_path: OsString,
     pub shared_library_directory: Option<PathBuf>,
     pub timeout: Duration,
@@ -24,14 +26,13 @@ pub struct Config {
 }
 impl Config {
     pub fn capture(recording_directory: PathBuf) -> Self {
-        let ffmpeg = std::env::var_os("RCR_FFMPEG");
-        let ffprobe = std::env::var_os("RCR_FFPROBE");
+        use media_core::tools::{bundled_folder, override_for, program};
         Self {
             working_directory: std::env::current_dir().unwrap_or_default(),
             executable: std::env::current_exe().ok(), recording_directory,
-            ffmpeg_override: ffmpeg.is_some(), ffprobe_override: ffprobe.is_some(),
-            ffmpeg: ffmpeg.unwrap_or_else(|| "ffmpeg".into()),
-            ffprobe: ffprobe.unwrap_or_else(|| "ffprobe".into()),
+            ffmpeg_override: override_for("ffmpeg").is_some(),
+            ffprobe_override: override_for("ffprobe").is_some(),
+            ffmpeg: program("ffmpeg"), ffprobe: program("ffprobe"), bundled: bundled_folder(),
             search_path: std::env::var_os("PATH").unwrap_or_default(),
             shared_library_directory: std::env::var_os("RCR_FFMPEG_LIB_DIR").map(PathBuf::from),
             timeout: Duration::from_secs(3), debug_build: cfg!(debug_assertions),
@@ -134,8 +135,8 @@ fn tool_check(config: &Config, name: &str, requested: &OsStr, overridden: bool, 
     }
     let Some(path) = resolve(requested, config) else {
         let mut check = Check::new(name, Status::Error, true, format!("{name} was not found"),
-            Some(if name == "ffmpeg" { "Install FFmpeg or set RCR_FFMPEG to its executable." } else { "Install FFprobe or set RCR_FFPROBE to its executable." }));
-        check.detail = Some(if overridden { "The explicit override does not resolve; PATH was not substituted.".into() } else { "No executable was found in the configured PATH (first 256 entries).".into() });
+            Some(if name == "ffmpeg" { "Reinstall Kielbox to restore its copy, or set RCR_FFMPEG to another one." } else { "Reinstall Kielbox to restore its copy, or set RCR_FFPROBE to another one." }));
+        check.detail = Some(if overridden { "The explicit override does not resolve; PATH was not substituted.".into() } else { "No copy was installed with Kielbox, and none was found in the configured PATH (first 256 entries).".into() });
         check.path = Some(PathBuf::from(requested)); check.elapsed_ms = start.elapsed().as_millis();
         return (check, None);
     };
@@ -159,6 +160,9 @@ fn tool_check(config: &Config, name: &str, requested: &OsStr, overridden: bool, 
             c.detail = Some(error); c
         }
     };
+    if check.detail.is_none() && config.bundled.as_ref().is_some_and(|folder| path.starts_with(folder)) {
+        check.detail = Some("Installed with Kielbox.".into());
+    }
     check.path = Some(path.clone());
     check.elapsed_ms = start.elapsed().as_millis();
     let usable = check.status == Status::Ready;
@@ -274,7 +278,7 @@ mod tests {
         for file in ["ffmpeg.exe", "ffprobe.exe"] { std::fs::write(directory.path().join(file), b"fixture only; never executed").unwrap(); }
         let config = Config { working_directory: directory.path().to_owned(), executable: None,
             recording_directory: PathBuf::from("captures"), ffmpeg: "ffmpeg.exe".into(), ffprobe: "ffprobe.exe".into(),
-            ffmpeg_override: false, ffprobe_override: false,
+            ffmpeg_override: false, ffprobe_override: false, bundled: None,
             search_path: std::env::join_paths([directory.path()]).unwrap(), shared_library_directory: None,
             timeout: Duration::from_millis(80), debug_build: false, checkout: directory.path().to_owned() };
         (directory, config)
@@ -296,6 +300,20 @@ mod tests {
         let calls = runner.calls.lock().unwrap();
         assert_eq!(calls.len(), 3);
         assert!(calls.iter().all(|(_, args)| args == &["-version"] || args == &["-hide_banner", "-encoders"]));
+    }
+    #[test]
+    fn doctor_says_which_copy_came_with_the_application() {
+        let (directory, mut config) = fixture();
+        let bundled = directory.path().join("app/ffmpeg");
+        std::fs::create_dir_all(&bundled).unwrap();
+        std::fs::write(bundled.join("ffmpeg.exe"), b"fixture only; never executed").unwrap();
+        config.ffmpeg = bundled.join("ffmpeg.exe").into();
+        config.bundled = Some(bundled.clone());
+        let report = collect_with(config, &CancelToken::new(), &fake());
+        let ffmpeg = check(&report, "ffmpeg");
+        assert_eq!((ffmpeg.status, ffmpeg.path.as_ref()), (Status::Ready, Some(&bundled.join("ffmpeg.exe"))));
+        assert_eq!(ffmpeg.detail.as_deref(), Some("Installed with Kielbox."));
+        assert_eq!(check(&report, "ffprobe").detail, None, "found on PATH");
     }
     #[test]
     fn doctor_missing_override_never_falls_back_and_does_not_run_encoder() {

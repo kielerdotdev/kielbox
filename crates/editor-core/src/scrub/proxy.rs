@@ -580,7 +580,7 @@ impl Proxy {
             super::write_seek_trace(
                 "Seek proxy trace",
                 serde_json::json!({ "event": "encoder_start", "key": self.cache.key,
-                    "program": std::env::var_os("RCR_FFMPEG").map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "ffmpeg".into()),
+                    "program": media_core::tools::program("ffmpeg").to_string_lossy(),
                     "source": self.source, "stream": self.stream,
                     "recipe": RECIPE, "filter": filter, "encoder_args": ENCODER_ARGS,
                     "file_budget": FILE_BUDGET, "emergency_limit": FILE_BUDGET + 8 * 1024 * 1024 })

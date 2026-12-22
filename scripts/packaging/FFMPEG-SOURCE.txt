@@ -1,0 +1,20 @@
+FFmpeg 9.1, included with Kielbox
+
+Kielbox runs the ffmpeg.exe and ffprobe.exe in this folder as separate programs to read,
+edit and export video. They are an unmodified copy of a build published by gyan.dev:
+
+  https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-full_build-shared.zip
+
+This build is licensed under the GNU General Public License, version 3. The full text is in
+LICENSE. README.txt lists its configuration and the version of every library in it.
+
+SOURCE CODE
+FFmpeg itself, at the exact revision of this build:
+  https://github.com/FFmpeg/FFmpeg/commit/74e4393595
+The libraries built into it are listed with their versions in README.txt; each project
+publishes its own source. The publisher of this build is https://www.gyan.dev/ffmpeg/builds/
+If you cannot get any of this source, ask at https://github.com/kielerdotdev/kielbox/issues
+
+USING ANOTHER COPY
+Set RCR_FFMPEG and RCR_FFPROBE to the full paths of your own ffmpeg.exe and ffprobe.exe.
+Files in this folder are replaced when Kielbox updates.

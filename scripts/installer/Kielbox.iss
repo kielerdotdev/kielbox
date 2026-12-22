@@ -34,6 +34,8 @@ RestartApplications=no
 SetupMutex={#InstallAppId}.Setup
 Compression=lzma2/normal
 SolidCompression=yes
+; 64 MB rather than 2 MB: FFmpeg's libraries are large. Setup needs as much memory to unpack.
+LZMADictionarySize=65536
 OutputDir={#ReleaseDir}
 OutputBaseFilename=Kielbox-Setup
 VersionInfoVersion={#NumericVersion}
@@ -65,6 +67,8 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "{#InstallAppId}"; Tasks: not autostart; Flags: deletevalue
 
 [InstallDelete]
+; FFmpeg's libraries are named by version: without this, an update would leave the old ones.
+Type: files; Name: "{app}\ffmpeg\*.dll"
 Type: files; Name: "{autodesktop}\{#InstallAppName}.lnk"; Tasks: not desktopicon
 
 [Run]

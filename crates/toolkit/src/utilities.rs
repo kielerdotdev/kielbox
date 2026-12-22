@@ -103,10 +103,10 @@ impl Tool {
             }
             Self::Convert => "Convert an image to PNG, JPEG, WebP or BMP using Save image.",
             Self::VideoConvert => {
-                "Convert to MP4, WebM or GIF using installed FFmpeg. Audio is retained in MP4/WebM. Choose the output file before running."
+                "Convert to MP4, WebM or GIF. Audio is retained in MP4/WebM. Choose the output file before running."
             }
             Self::VideoThumbnail => {
-                "Extract a PNG video frame at the timestamp in seconds using installed FFmpeg."
+                "Extract a PNG video frame at the timestamp in seconds."
             }
             Self::Ocr => {
                 "Extract text locally with the offline OCR engine (PaddleOCR models), or Windows OCR when the engine is not installed. Lists each line with its confidence."
@@ -782,7 +782,9 @@ fn video(r: &Request, cancel: &CancelToken) -> Result<Output> {
         "Output already exists; choose a new filename"
     );
     let args = video_args(&input, &output, thumbnail, r.mode, r.a, r.b)?;
-    let mut spec = services::command::ProcessSpec::new("ffmpeg", &args);
+    let program = media_core::tools::program("ffmpeg");
+    let program = program.to_str().context("The path to FFmpeg is not valid Unicode")?;
+    let mut spec = services::command::ProcessSpec::new(program, &args);
     spec.timeout = Duration::from_secs(3600);
     spec.capture_stderr = true;
     let result = services::command::run_process(&spec, cancel)?;
@@ -1155,18 +1157,18 @@ mod tests {
         assert!(!graph.contains(char::is_whitespace), "{graph}");
         assert!(args.contains(&"-an".into()));
     }
-    /// Runs only where FFmpeg is installed: a real conversion through the graph.
+    /// Runs only where FFmpeg is available: a real conversion through the graph.
     #[test]
     fn gif_conversion_produces_an_animated_gif_when_ffmpeg_is_available() {
         let ffmpeg = |args: &[&str]| {
-            std::process::Command::new("ffmpeg")
+            std::process::Command::new(media_core::tools::program("ffmpeg"))
                 .args(args)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status()
         };
         if !ffmpeg(&["-version"]).is_ok_and(|s| s.success()) {
-            eprintln!("skipping: ffmpeg is not on PATH");
+            eprintln!("skipping: ffmpeg is not available");
             return;
         }
         let d = tempfile::tempdir().unwrap();

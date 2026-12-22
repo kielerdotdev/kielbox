@@ -52,7 +52,7 @@ desktop app does not use it. Nothing has been built or run on macOS.
 | Immich uploads ([details](UPLOADS.md)) | Settings → Uploads, auto-upload and library actions; unvalidated on Windows | Not started | Library and CLI only | Library and CLI only |
 | Upload destinations library (Imgur, S3, HTTP, `.sxcu`, SFTP, FTP/FTPS) | Library and ssx settings window; not wired in the Rune app; SFTP/FTP cross-compile only | Not started | Library tests (SFTP and FTP against in-process servers; FTPS not automated) | Same as X11 |
 | File-manager integration | Backend only (Send To, sparse package) | Code only, never built | Backend only (Nautilus, Dolphin, Nemo, Thunar) | Same as X11 |
-| Installer and updates | Inno installer, preview channel | Not started | Not started | Not started |
+| Installer and updates | Inno installer with FFmpeg, preview channel | Not started | Not started | Not started |
 | Local log file and panic record | Yes (`logs/kielbox.log`) | Not started | Daemon only (`logs/panic.log`) | Same as X11 |
 
 ## Remaining parity work

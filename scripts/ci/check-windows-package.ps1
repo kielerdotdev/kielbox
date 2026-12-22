@@ -52,12 +52,18 @@ function Invoke-KielboxPackagedCommand([string]$Executable, [string]$Argument, [
 $kielboxHelp = Invoke-KielboxPackagedCommand 'clean.exe' '--help' 'cleanup-help'
 if ($kielboxHelp.exit_code -ne 0 -or $kielboxHelp.stdout -notmatch 'Usage:') { throw 'Packaged cleanup CLI did not return help.' }
 $kielboxDoctor = Invoke-KielboxPackagedCommand 'rcr.exe' '--diagnose' 'diagnose'
-# Hosted runners need not have NVIDIA hardware or optional FFmpeg. Exit 1 is a
-# valid setup report about missing capabilities, not a failed executable launch.
+# Hosted runners need not have NVIDIA hardware. Exit 1 is a valid setup report
+# about missing capabilities, not a failed executable launch.
 if ($kielboxDoctor.exit_code -notin @(0, 1)) { throw "Packaged doctor exited $($kielboxDoctor.exit_code)." }
 $kielboxReport = $kielboxDoctor.stdout | ConvertFrom-Json
 if ($kielboxReport.schema_version -ne 1 -or $kielboxReport.build_profile -ne 'release' -or -not $kielboxReport.app_version -or @($kielboxReport.checks).Count -eq 0) {
     throw 'Packaged doctor returned an invalid report or a development build.'
 }
+# The app must find and run the copies in this package, whatever the runner has on PATH.
+foreach ($kielboxTool in @('ffmpeg', 'ffprobe')) {
+    $kielboxToolCheck = @($kielboxReport.checks | Where-Object { $_.id -eq $kielboxTool })[0]
+    $kielboxToolPath = [IO.Path]::GetFullPath((Join-Path $kielboxPackage "ffmpeg/$kielboxTool.exe"))
+    if ($kielboxToolCheck.status -ne 'ready' -or [IO.Path]::GetFullPath($kielboxToolCheck.path) -ne $kielboxToolPath) { throw "The packaged app does not run its own ${kielboxTool}: $($kielboxToolCheck | ConvertTo-Json -Compress)" }
+}
 & (Join-Path $kielboxPackage 'Verify-package.ps1')
-Write-Output 'PASS: packaged cleanup help and release setup report. Capture, GPU rendering, and recording were not tested.'
+Write-Output 'PASS: packaged cleanup help, release setup report and bundled FFmpeg. Capture, GPU rendering, and recording were not tested.'

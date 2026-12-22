@@ -958,7 +958,7 @@ pub fn export(
             .stderr(Stdio::from(stderr))
             .spawn()
             .context(
-                "FFmpeg is required for editor export; set RCR_FFMPEG if it is outside PATH",
+                "FFmpeg could not start. Reinstall Kielbox, or set RCR_FFMPEG to another copy",
             )?,
     );
     // Preserve partials after rendering starts, following the existing recovery

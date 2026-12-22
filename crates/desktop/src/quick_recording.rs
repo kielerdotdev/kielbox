@@ -245,8 +245,7 @@ fn encoder_error(error: impl std::fmt::Display) -> RecordError {
     }
 }
 fn ffmpeg() -> Command {
-    let mut command =
-        Command::new(std::env::var_os("RCR_FFMPEG").unwrap_or_else(|| "ffmpeg".into()));
+    let mut command = Command::new(media_core::tools::program("ffmpeg"));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -274,7 +273,7 @@ impl Process {
             .stderr(Stdio::piped())
             .spawn()
             .context(
-                "FFmpeg could not start. Install FFmpeg with libx264 and AAC, or set RCR_FFMPEG",
+                "FFmpeg could not start. Reinstall Kielbox, or set RCR_FFMPEG to a copy with libx264 and AAC",
             )?;
         let input = child.stdin.take();
         let mut stderr = child
@@ -712,7 +711,7 @@ mod tests {
     }
     pub(super) fn probe(path: &std::path::Path) -> serde_json::Value {
         let output =
-            Command::new(std::env::var_os("RCR_FFPROBE").unwrap_or_else(|| "ffprobe".into()))
+            Command::new(media_core::tools::program("ffprobe"))
                 .args([
                     "-v",
                     "error",

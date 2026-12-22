@@ -26,14 +26,13 @@ No tools are downloaded or installed. No device defaults are changed.
 
 REQUIREMENTS AND OPTIONAL VIDEO TOOLS
 Game recording/replay requires a supported NVIDIA AV1 encoder and installed
-driver. This package does not include driver binaries, CUDA, FFmpeg, FFprobe or
-FFplay. Screenshots and native game capture do not require FFmpeg. Editing,
-exports and quick screencasts need compatible user-installed FFmpeg/FFprobe.
-Set PATH or RCR_FFMPEG / RCR_FFPROBE explicitly if needed. Optional native media
-decoding needs the supported exact FFmpeg 7.0.2 shared runtime; set
-RCR_FFMPEG_LIB_DIR to its directory. Unsupported versions use supported external
-paths or produce an actionable error. Obtain tools and matching licenses from
-their provider. Do not copy arbitrary codec DLLs next to rcr.exe.
+driver. This package does not include driver binaries or CUDA.
+Editing, exports and quick screencasts use the FFmpeg and FFprobe in the ffmpeg
+folder; keep it next to rcr.exe. To use another copy, set RCR_FFMPEG and
+RCR_FFPROBE to the full paths of its executables. Development packages have no
+ffmpeg folder and use the copy on PATH. Optional native media decoding needs the
+exact FFmpeg 7.0.2 shared runtime, which is not included; set RCR_FFMPEG_LIB_DIR
+to its directory. Do not copy arbitrary codec DLLs next to rcr.exe.
 
 PACKAGE AND LICENSES
 package-manifest.json records each payload SHA256, size, build kind, source
@@ -42,7 +41,8 @@ manifest. These hashes do not authenticate an unsigned publisher. Rune packages 
 source checkout at runtime. Builds still need clean-folder validation.
 The desktop is GPL-3.0-or-later; original core code is Apache-2.0. License texts,
 model/font/binding notices and Cargo.lock are included. THIRD_PARTY.md provides
-component provenance. No FFmpeg runtime is redistributed by this packager.
+component provenance. FFmpeg is GPL-3.0: ffmpeg\LICENSE has its license and
+ffmpeg\SOURCE.txt says where its source code is.
 
 Before redistributing a build, review the exact transitive dependency license
 requirements and supply the exact corresponding source including local changes,

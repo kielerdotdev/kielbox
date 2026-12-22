@@ -19,8 +19,8 @@ Kielbox Cloud was removed in favour of these uploads.
 - Disk usage views and a CLI for cleaning old development files.
 
 This is early software. Game recording requires an NVIDIA GPU with AV1 encoding.
-Editing, exports, and quick screencasts require FFmpeg and FFprobe on `PATH`.
-Screenshots and native recording work without them.
+Editing, exports and quick screencasts use FFmpeg, which the installer includes.
+Builds from source use the copy on your `PATH`.
 
 Choose the tools you use in **Settings → Features**. Screenshots, image editing,
 video editing, storage analysis, utilities, native recording with replay, and

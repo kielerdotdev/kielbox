@@ -7,7 +7,10 @@ vendor code and UI proof scripts have been removed; git history retains them.
 ## Build and test
 
 Windows builds require the pinned Rust toolchain, Visual Studio C++ Build Tools
-and a Windows SDK. FFmpeg and FFprobe are required for media tests and exports.
+and a Windows SDK. Media tests and exports need FFmpeg and FFprobe: every caller goes
+through `media_core::tools::program`, which takes `RCR_FFMPEG`/`RCR_FFPROBE`, then an
+`ffmpeg` folder beside the executable, then `PATH`. Packages carry the build pinned in
+`scripts/ffmpeg-windows.env`, and the Wine tests run against the same one.
 
 ```powershell
 cargo build --locked -p desktop -j1

@@ -54,7 +54,7 @@ foreach ($kielboxEntry in $kielboxPayloadManifest.files) {
 }
 $null = $kielboxAllowedFiles.Add('package-manifest.json')
 $null = $kielboxAllowedFiles.Add('SHA256SUMS.txt')
-foreach ($kielboxRequired in @('rcr.exe', 'clean.exe', 'LICENSE', 'LICENSE-GPL-3.0', 'THIRD_PARTY.md')) {
+foreach ($kielboxRequired in @('rcr.exe', 'clean.exe', 'LICENSE', 'LICENSE-GPL-3.0', 'THIRD_PARTY.md', 'ffmpeg/ffmpeg.exe', 'ffmpeg/ffprobe.exe', 'ffmpeg/LICENSE', 'ffmpeg/SOURCE.txt')) {
     if (-not $kielboxAllowedFiles.Contains($kielboxRequired)) { throw "Installer payload is missing $kielboxRequired" }
 }
 $kielboxSourceFiles = @(Get-KielboxPayloadFiles $kielboxPayloadSource)

@@ -5,11 +5,15 @@ param(
     [string]$OutputDirectory = '',
     [ValidatePattern('^$|^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$')][string]$Version = '',
     # Caller-prepared corresponding source only. Never auto-collect user files.
-    [string]$SourceArchive = ''
+    [string]$SourceArchive = '',
+    # A prepared FFmpeg folder. Release packages fetch the pinned build without it;
+    # development packages then leave FFmpeg out.
+    [string]$FfmpegDirectory = ''
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $rcrPackageRoot = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
+. (Join-Path $PSScriptRoot 'Get-Ffmpeg.ps1')
 function Resolve-PackagePath([string]$Path) {
     if (-not [IO.Path]::IsPathRooted($Path)) { $Path = Join-Path $rcrPackageRoot $Path }
     [IO.Path]::GetFullPath($Path)
@@ -90,6 +94,12 @@ if (-not $DevelopmentExecutable) {
     $rcrPackageFiles['clean.exe'] = Join-Path $rcrPackageRoot 'target/release/clean.exe'
     $rcrPackageFiles['CLEANUP.md'] = Join-Path $rcrPackageRoot 'crates/clean/README.md'
 }
+if ($FfmpegDirectory) { $FfmpegDirectory = Resolve-PackagePath $FfmpegDirectory }
+elseif (-not $DevelopmentExecutable) { $FfmpegDirectory = Get-KielboxFfmpeg -RepositoryRoot $rcrPackageRoot }
+if ($FfmpegDirectory) {
+    foreach ($rcrPackageFfmpeg in (Get-KielboxFfmpegFiles $FfmpegDirectory).GetEnumerator()) { $rcrPackageFiles[$rcrPackageFfmpeg.Key] = $rcrPackageFfmpeg.Value }
+    $rcrPackageFiles['ffmpeg/SOURCE.txt'] = Join-Path $PSScriptRoot 'packaging/FFMPEG-SOURCE.txt'
+}
 if ($SourceArchive) {
     $rcrPackageArchiveSuffix = if ($SourceArchive -match '\.tar\.gz$') { '.tar.gz' } else { [IO.Path]::GetExtension($SourceArchive).ToLowerInvariant() }
     if ($rcrPackageArchiveSuffix -notin @('.zip', '.tar.gz', '.tgz', '.tar')) { throw 'SourceArchive must be an explicitly prepared .zip, .tar, .tar.gz or .tgz archive.' }
@@ -126,6 +136,7 @@ try {
         debug_shaders_require_checkout = $false
         release_shader_policy = 'Rune embeds WGSL shader sources and uses wgpu. Verify on the target GPU before distribution.'
         corresponding_source_included = [bool]$SourceArchive
+        ffmpeg_included = [bool]$FfmpegDirectory
         distribution_review = 'Staging is not a license/source-compliance certification. Review transitive dependency notices and provide exact corresponding source including local changes before external distribution.'
         files = @($rcrPackageEntries)
     }
@@ -146,4 +157,6 @@ Write-Output "Packaged application: $(Join-Path $rcrPackageFolder 'rcr.exe')"
 Write-Output "Manifest: $(Join-Path $rcrPackageFolder 'package-manifest.json')"
 Write-Output 'Choose your existing working/data folder with Start-rcr.ps1; no user data was moved.'
 if ($DevelopmentExecutable) { Write-Output 'DEVELOPMENT ONLY: this package contains an unoptimized development build.' }
-Write-Output 'No FFmpeg, FFprobe, FFplay, driver DLLs, recordings or projects are bundled.'
+if ($FfmpegDirectory) { Write-Output 'Includes FFmpeg and FFprobe in ffmpeg/, with their license and source directions.' }
+else { Write-Output 'Does not include FFmpeg: editing, exports and quick screencasts need a copy on PATH.' }
+Write-Output 'No driver DLLs, recordings or projects are bundled.'
