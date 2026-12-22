@@ -9361,6 +9361,7 @@ dependencies = [
  "image-effects",
  "image-types",
  "md-5",
+ "media-core",
  "ocr",
  "rayon",
  "rqrr",
