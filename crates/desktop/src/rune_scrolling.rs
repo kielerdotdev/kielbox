@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::time::Duration;
 
-use rune::row;
 use toolkit::services::scrolling::{
     self as scrolling, RegionScroller, ScrollMethod, ScrollSettings, StitchOptions,
 };
@@ -135,7 +134,7 @@ pub(crate) fn finished(s: &mut AppState, outcome: Result<Outcome, String>) {
     match outcome {
         Ok(Outcome::Saved { path, consent, partial, truncated, height, open }) => {
             s.finalized_capture(path.clone(), consent);
-            let mut message = format!("Scrolling capture ({height} px) saved to {}.", path.display());
+            let mut message = format!("{} ({height} px tall).", crate::recordings::saved_message(&path));
             if partial {
                 message.push_str(" Some frames did not line up; check the seams.");
             }
@@ -232,95 +231,106 @@ fn run(
     }
 }
 
-/// The Capture page section: start/cancel, progress and settings.
-pub(crate) fn section(s: &AppState) -> rune::El {
-    let p = &s.preferences.scrolling;
-    let run = s.scrolling.run.as_ref();
-    let status = match run {
-        Some(run) if run.phase.load(Ordering::Relaxed) == SELECTING => {
-            "Choose a region or window on the frozen screen. Esc cancels.".to_string()
-        }
-        Some(run) => format!(
+/// The Capture page button: starts a scrolling capture, or stops the running one.
+pub(crate) fn button(s: &AppState) -> rune::El {
+    if s.scrolling.run.is_some() {
+        Btn::new("scrolling-cancel", "Cancel")
+            .variant(theme::Variant::Rec)
+            .wide()
+            .on(|s, _| cancel(s))
+            .build()
+    } else {
+        Btn::new("scrolling-start", "Scrolling")
+            .icon(&icons::SCROLLING)
+            .wide()
+            .on(|s, _| start(s))
+            .build()
+            .help("Scrolls a region or window and stitches one tall screenshot")
+    }
+}
+
+/// What the running capture is doing.
+pub(crate) fn status(s: &AppState) -> Option<String> {
+    let run = s.scrolling.run.as_ref()?;
+    Some(if run.phase.load(Ordering::Relaxed) == SELECTING {
+        "Choose a region or window on the frozen screen. Esc cancels.".into()
+    } else {
+        format!(
             "Capturing: {} frames, {} px. Press Esc or Cancel to stop.",
             run.frames.load(Ordering::Relaxed),
             run.height.load(Ordering::Relaxed)
-        ),
-        None => "Scrolls the chosen region or window and stitches one tall screenshot. \
-                 Kielbox hides while it runs; Esc cancels."
-            .into(),
-    };
+        )
+    })
+}
+
+/// The options, in Settings > Capture.
+pub(crate) fn options(s: &AppState) -> rune::El {
+    let p = &s.preferences.scrolling;
     let method = ScrollMethod::from_key(&p.method).unwrap_or_default();
+    let flip = |key: &'static str, title: &str, on: bool, field: fn(&mut ScrollingPreferences) -> &mut bool| {
+        theme::switch(key, title, on, move |s, _| {
+            let on = field(&mut s.preferences.scrolling);
+            *on = !*on;
+            s.save_preferences();
+        })
+    };
     rune::col()
         .w_full()
-        .gap(12.0)
-        .child(theme::h2("Scrolling capture"))
-        .child(
-            row().w_full().gap(8.0).child(match run {
-                Some(_) => Btn::new("scrolling-cancel", "Cancel scrolling capture")
-                    .variant(theme::Variant::Rec)
-                    .wide()
-                    .on(|s, _| cancel(s))
-                    .build(),
-                None => Btn::new("scrolling-start", "Scrolling capture")
-                    .icon(&icons::REGION)
-                    .wide()
-                    .on(|s, _| start(s))
-                    .build(),
-            }),
-        )
-        .child(theme::small(status).wrap().w_full().min_w(0.0))
-        .child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .center_y()
-                .child(theme::small("Scroll with").grow(1.0))
-                .child(theme::segmented(
-                    "scrolling-method",
-                    "Scroll input",
-                    ScrollMethod::ALL
-                        .iter()
-                        .map(|m| (short_label(*m).to_string(), *m == method))
-                        .collect(),
-                    |s, i| {
-                        s.preferences.scrolling.method = ScrollMethod::ALL[i].key().into();
-                        s.save_preferences();
-                    },
-                )),
-        )
-        .child(choice_row(
-            "scrolling-settle",
-            "Settle delay",
-            &ScrollingPreferences::SETTLE_CHOICES,
-            p.settle_ms,
-            |n| format!("{n} ms"),
-            |s, n| s.preferences.scrolling.settle_ms = n,
+        .child(theme::setting(
+            "Scroll with",
+            Some("Wheel suits most apps. Try Messages for older apps, or Page Down when neither scrolls."),
+            theme::segmented(
+                "scrolling-method",
+                "Scroll with",
+                ScrollMethod::ALL
+                    .iter()
+                    .map(|m| (short_label(*m).to_string(), *m == method))
+                    .collect(),
+                |s, i| {
+                    s.preferences.scrolling.method = ScrollMethod::ALL[i].key().into();
+                    s.save_preferences();
+                },
+            ),
+            false,
         ))
-        .child(choice_row(
-            "scrolling-frames",
-            "Max frames",
-            &ScrollingPreferences::FRAME_CHOICES,
-            p.max_frames,
-            |n| n.to_string(),
-            |s, n| s.preferences.scrolling.max_frames = n,
+        .child(theme::setting(
+            "Wait after each scroll",
+            Some("Raise this for apps that scroll smoothly or load as you scroll"),
+            choices(
+                "scrolling-settle",
+                "Wait after each scroll",
+                &ScrollingPreferences::SETTLE_CHOICES,
+                p.settle_ms,
+                |n| if n < 1000 { format!("{n} ms") } else { format!("{} s", n / 1000) },
+                |s, n| s.preferences.scrolling.settle_ms = n,
+            ),
+            false,
         ))
-        .child(theme::switch_line("scrolling-top", "Scroll to top first", p.scroll_to_top, |s, _| {
-            s.preferences.scrolling.scroll_to_top = !s.preferences.scrolling.scroll_to_top;
-            s.save_preferences();
-        }))
-        .child(theme::switch_line("scrolling-editor", "Open in editor", p.open_editor, |s, _| {
-            s.preferences.scrolling.open_editor = !s.preferences.scrolling.open_editor;
-            s.save_preferences();
-        }))
-        .child(
-            theme::small(
-                "Wheel suits most apps; scroll messages suit classic controls; Page Down focuses \
-                 the window first. Raise the settle delay for smooth scrolling or lazy pages.",
-            )
-            .wrap()
-            .w_full()
-            .min_w(0.0),
-        )
+        .child(theme::setting(
+            "Longest capture",
+            Some("How many screens to stitch before stopping"),
+            choices(
+                "scrolling-frames",
+                "Longest capture",
+                &ScrollingPreferences::FRAME_CHOICES,
+                p.max_frames,
+                |n| n.to_string(),
+                |s, n| s.preferences.scrolling.max_frames = n,
+            ),
+            false,
+        ))
+        .child(theme::setting(
+            "Start from the top",
+            Some("Scrolls to the top before the first screen"),
+            flip("scrolling-top", "Start from the top", p.scroll_to_top, |p| &mut p.scroll_to_top),
+            false,
+        ))
+        .child(theme::setting(
+            "Open in the editor afterwards",
+            None,
+            flip("scrolling-editor", "Open in the editor afterwards", p.open_editor, |p| &mut p.open_editor),
+            true,
+        ))
 }
 
 fn short_label(method: ScrollMethod) -> &'static str {
@@ -331,7 +341,7 @@ fn short_label(method: ScrollMethod) -> &'static str {
     }
 }
 
-fn choice_row(
+fn choices(
     key: &'static str,
     title: &'static str,
     choices: &'static [u32],
@@ -339,20 +349,15 @@ fn choice_row(
     label: impl Fn(u32) -> String,
     set: impl Fn(&mut AppState, u32) + Clone + 'static,
 ) -> rune::El {
-    row()
-        .w_full()
-        .gap(10.0)
-        .center_y()
-        .child(theme::small(title).grow(1.0))
-        .child(theme::segmented(
-            key,
-            title,
-            choices.iter().map(|&n| (label(n), n == current)).collect(),
-            move |s, i| {
-                set(s, choices[i]);
-                s.save_preferences();
-            },
-        ))
+    theme::segmented(
+        key,
+        title,
+        choices.iter().map(|&n| (label(n), n == current)).collect(),
+        move |s, i| {
+            set(s, choices[i]);
+            s.save_preferences();
+        },
+    )
 }
 
 #[cfg(test)]

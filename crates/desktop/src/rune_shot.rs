@@ -1092,13 +1092,7 @@ fn deliver_with_clipboard(
         None => {
             std::fs::create_dir_all(&folder)
                 .map_err(|e| format!("Could not create capture folder: {e}"))?;
-            folder.join(format!(
-                "screenshot-{}.png",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos()
-            ))
+            crate::recordings::new_capture_path(&folder, "Screenshot", "png")
         }
     };
     toolkit::utilities::save_image(&path, &frame)

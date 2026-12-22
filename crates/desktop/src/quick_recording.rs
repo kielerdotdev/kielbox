@@ -22,7 +22,7 @@ use std::{
         mpsc,
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Debug)]
@@ -211,8 +211,7 @@ fn run(
         let _ = events.try_send(Event::Cancelled);
         return Ok(());
     }
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let destination = options.folder.join(format!("screencast-{stamp}.mp4"));
+    let destination = crate::recordings::new_capture_path(&options.folder, "Screencast", "mp4");
     // Same-volume publication without replacing a user's existing file, also on removable drives.
     tempfile::TempPath::try_from_path(&recording.path)?
         .persist_noclobber(&destination)
@@ -674,7 +673,7 @@ mod tests {
         let directory = std::env::var_os("RCR_RECORDING_FAILURE_DIR").map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(".downloads/autonomous-eval/recording-failures"));
         fs::create_dir_all(&directory)?;
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
         let destination = directory.join(format!("matrix-{}x{}-{}fps-{source_count}sources-{stamp}.mp4",
             recording.size.width, recording.size.height, recording.fps.as_f64()));
         fs::copy(path, &destination)?;

@@ -2,7 +2,7 @@
 use crate::features::Feature;
 use crate::{
     preferences::Preferences,
-    quick_recording,
+    quick_recording, recordings,
     rune_uploads::CaptureConsent,
     rune_theme::{self as theme, Btn, icons},
     rune_ui::{self as ui, State as AppState, color},
@@ -17,7 +17,7 @@ use std::{
         mpsc,
     },
     thread::JoinHandle,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use crate::screencast_hud::{self as hud, Phase};
 use crate::screencast_layout as layout;
@@ -91,18 +91,11 @@ pub struct State {
         >,
     >,
     audio_choices: Vec<windows_capture::audio_endpoint::AudioEndpoint>,
+    /// Whether the lists above were read, and why the last attempt failed.
+    sources_loaded: bool,
+    source_error: Option<String>,
     pending: Vec<(pipeline::ReplaySave, Option<CaptureConsent>)>,
     fixture: bool,
-}
-fn unique(folder: &std::path::Path, prefix: &str, extension: &str) -> PathBuf {
-    folder.join(format!(
-        "{prefix}-{}.{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos(),
-        extension
-    ))
 }
 impl State {
     pub fn cpu_fixture(&mut self) {
@@ -190,7 +183,7 @@ impl State {
             },
             display,
             seconds: None,
-            output: unique(&prefs.folder, "recording", "mkv"),
+            output: recordings::new_capture_path(&prefs.folder, "Recording", "mkv"),
             preview: true,
             replay_seconds: prefs.replay_seconds,
             audio,
@@ -271,7 +264,7 @@ impl State {
             .into();
             return;
         }
-        let path = unique(&prefs.folder, "replay", "mkv");
+        let path = recordings::new_capture_path(&prefs.folder, "Replay", "mkv");
         let command = RecorderCommand::SaveReplay {
             path: path.clone(),
             seconds: prefs.replay_seconds,
@@ -438,10 +431,13 @@ impl State {
             self.hud_phase = phase;
         }
     }
-    fn refresh_sources(&mut self, notice: &mut String) {
+    /// Lists displays and audio devices on a worker. Runs whenever the Capture page opens, so
+    /// a monitor or headset plugged in since then is there to pick.
+    pub(crate) fn refresh_sources(&mut self) {
         if self.source_events.is_some() {
             return;
         }
+        self.source_error = None;
         let (tx, rx) = mpsc::channel();
         match std::thread::Builder::new().name("capture-source-list".into()).spawn_traced(move || {
             let result = (|| {
@@ -453,14 +449,14 @@ impl State {
                 audio.unavailable_entries += microphones.unavailable_entries;
                 audio.endpoints.extend(microphones.endpoints);
                 if audio.truncated || audio.unavailable_entries > 0 {
-                    anyhow::bail!("Some audio devices could not be listed. Refresh devices to retry; saved choices are unchanged.");
+                    anyhow::bail!("Some audio devices could not be listed. Your saved choices are unchanged.");
                 }
                 Ok((displays, audio.endpoints))
             })();
             let _ = tx.send(result);
         }) {
-            Ok(_) => { self.source_events = Some(rx); *notice = "Loading capture devices…".into(); }
-            Err(error) => *notice = format!("Could not load capture devices: {error}"),
+            Ok(_) => self.source_events = Some(rx),
+            Err(error) => self.source_error = Some(format!("Could not list devices: {error}")),
         }
     }
     pub fn quick_tray_state(&self) -> QuickState {
@@ -502,7 +498,7 @@ impl State {
                 Ok(result) => Some(result),
                 Err(mpsc::TryRecvError::Empty) => None,
                 Err(mpsc::TryRecvError::Disconnected) => Some(Err(anyhow::anyhow!(
-                    "Device discovery stopped unexpectedly. Refresh devices to retry."
+                    "Listing devices stopped unexpectedly."
                 ))),
             })
         {
@@ -528,16 +524,9 @@ impl State {
                         })
                         .collect();
                     self.audio_choices = audio;
-                    notices.push((
-                        ui::NoticeKind::Success,
-                        "Capture devices refreshed. Selections apply to the next native session."
-                            .into(),
-                    ));
+                    self.sources_loaded = true;
                 }
-                Err(error) => notices.push((
-                    ui::NoticeKind::Error,
-                    format!("Could not load capture devices: {error:#}"),
-                )),
+                Err(error) => self.source_error = Some(format!("{error:#}")),
             }
         }
         let (events, native_retired) = self
@@ -576,7 +565,7 @@ impl State {
                     ));
                 }
                 PipelineEvent::RecordingSaved(path) => {
-                    notices.push((ui::NoticeKind::Success, format!("Saved {}", path.display())));
+                    notices.push((ui::NoticeKind::Success, recordings::saved_message(&path)));
                     finalized.push((path, self.recording_consent.take()));
                 }
                 PipelineEvent::Error(e) => {
@@ -587,7 +576,7 @@ impl State {
                 }
                 PipelineEvent::Notice(v) => notices.push((ui::NoticeKind::Error, v)),
                 PipelineEvent::ReplaySaved(path) => {
-                    notices.push((ui::NoticeKind::Success, format!("Saved {}", path.display())));
+                    notices.push((ui::NoticeKind::Success, recordings::saved_message(&path)));
                     let consent = self.replay_consent.remove(&path);
                     finalized.push((path, consent));
                 }
@@ -629,7 +618,7 @@ impl State {
                 let (job, consent) = self.pending.swap_remove(i);
                 notices.push(match job.complete() {
                     Ok(path) => {
-                        let message = format!("Saved {}", path.display());
+                        let message = recordings::saved_message(&path);
                         finalized.push((path, consent));
                         (ui::NoticeKind::Success, message)
                     }
@@ -675,7 +664,7 @@ impl State {
                         } else {
                             ui::NoticeKind::Error
                         },
-                        format!("Saved {} {}", path.display(), warnings.join("; ")),
+                        format!("{}{}", recordings::saved_message(&path), warnings.iter().map(|w| format!(" {w}")).collect::<String>()),
                     ));
                     finalized.push((path, self.quick_consent.take()));
                     self.quick_state = QuickState::Idle;
@@ -874,18 +863,131 @@ pub(crate) fn pick_target(s: &mut AppState, mode: screenshot_overlay::SelectMode
     });
 }
 
-pub fn view(s: &AppState) -> rune::El {
+/// What goes into a recording or replay: a display and up to two audio devices.
+fn source_rows(s: &AppState) -> rune::El {
+    use windows_capture::audio_endpoint::AudioEndpointKind;
+    let c = &s.capture;
+    let p = &s.preferences;
+    let locked = c.active || c.worker.is_some();
+    // A saved device that is gone stays selected and says so: capture never swaps in another.
+    let gone = |label: String| {
+        if c.sources_loaded { format!("{label} (not connected)") } else { label }
+    };
+    let row_of = |icon, title: &str, picker: rune::El, switch: Option<rune::El>| {
+        let picker = if locked { picker.disabled(true).opacity(0.45) } else { picker };
+        row()
+            .w_full()
+            .h(44.0)
+            .gap(12.0)
+            .center_y()
+            .child(theme::glyph(icon, 16.0, theme::c(theme::T3)))
+            .child(theme::t1(title).single_line())
+            .child(theme::spacer())
+            .child(picker.max_w(280.0).min_w(0.0).shrink())
+            // Rows without a switch keep its space, so the pickers line up.
+            .child(switch.unwrap_or_else(|| rune::el().w(30.0)))
+    };
+
+    let mut displays: Vec<_> = vec![(None, "Primary display".to_string())];
+    displays.extend(c.source_choices.iter().cloned());
+    if let Some(saved) = &p.display
+        && !displays.iter().any(|(d, _)| d.as_ref().is_some_and(|d| d.id == saved.id))
+    {
+        displays.push((Some(saved.clone()), gone(saved.display_label())));
+    }
+    let saved = p.display.as_ref().map(|d| &d.id);
+    let selected = displays.iter().position(|(d, _)| d.as_ref().map(|d| &d.id) == saved);
+    let titles = displays.iter().map(|(_, title)| title.clone()).collect();
+    let mut rows = rune::col().w_full().child(row_of(
+        &icons::DISPLAY,
+        "Display",
+        theme::picker("capture-display", "Display", titles, selected, move |s, i| {
+            if let Some((display, _)) = displays.get(i) {
+                s.preferences.display = display.clone();
+                s.save_preferences();
+            }
+        }),
+        None,
+    ));
+    for (kind, icon, title, key, on) in [
+        (AudioEndpointKind::Render, &icons::SPEAKER, "Desktop audio", "system-audio", p.system_audio),
+        (AudioEndpointKind::Capture, &icons::MIC, "Microphone", "microphone", p.microphone),
+    ] {
+        let microphone = kind == AudioEndpointKind::Capture;
+        let saved = if microphone { &p.microphone_device } else { &p.system_audio_device };
+        let mut devices: Vec<Option<crate::preferences::SavedAudioEndpoint>> = vec![None];
+        devices.extend(c.audio_choices.iter().filter(|e| e.kind == kind).map(|e| {
+            Some(crate::preferences::SavedAudioEndpoint { id: e.id.clone(), label: e.name.clone() })
+        }));
+        let mut titles: Vec<_> = devices
+            .iter()
+            .map(|d| d.as_ref().map_or_else(|| "Windows default".into(), |d| d.display_label()))
+            .collect();
+        if let Some(saved) = saved
+            && !devices.iter().flatten().any(|d| d.id == saved.id)
+        {
+            titles.push(gone(saved.display_label()));
+            devices.push(Some(saved.clone()));
+        }
+        let id = saved.as_ref().map(|d| &d.id);
+        let selected = devices.iter().position(|d| d.as_ref().map(|d| &d.id) == id);
+        rows = rows.child(theme::hr()).child(row_of(
+            icon,
+            title,
+            theme::picker(&format!("capture-{key}-device"), title, titles, selected, move |s, i| {
+                if let Some(device) = devices.get(i) {
+                    let saved = if microphone {
+                        &mut s.preferences.microphone_device
+                    } else {
+                        &mut s.preferences.system_audio_device
+                    };
+                    *saved = device.clone();
+                    s.save_preferences();
+                }
+            }),
+            Some(
+                theme::switch(key, title, on, move |s, _| {
+                    let on = if microphone {
+                        &mut s.preferences.microphone
+                    } else {
+                        &mut s.preferences.system_audio
+                    };
+                    *on = !*on;
+                    s.save_preferences();
+                })
+                .disabled(c.active || c.quick_busy()),
+            ),
+        ));
+    }
+    if locked {
+        rows = rows.child(theme::small("Stop capture to change what it records.").pt(6.0));
+    } else if let Some(error) = &c.source_error {
+        rows = rows.child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .pt(6.0)
+                .center_y()
+                .child(theme::small(error.clone()).wrap().grow(1.0).min_w(0.0).role("alert"))
+                .child(
+                    Btn::new("refresh-capture-sources", "Try again")
+                        .on(|s, _| s.capture.refresh_sources())
+                        .build(),
+                ),
+        );
+    }
+    rows
+}
+
+/// Below this window width the controls go under the preview instead of beside it.
+const SIDE_BY_SIDE: f32 = 980.0;
+
+pub fn view(s: &AppState, window: f32) -> rune::El {
     let c = &s.capture;
     let p = &s.preferences;
     let keys = &p.hotkeys;
-    let (status, _) = c.status();
     let recording = c.is_active_mode(NativeMode::Recording);
     let starting = c.active && c.stats.encoded == 0;
-    let display = p
-        .display
-        .as_ref()
-        .map(|d| d.display_label())
-        .unwrap_or_else(|| "Primary display".into());
     // Left: the live preview and what goes into the capture.
     let mut badge = None;
     if c.active {
@@ -952,144 +1054,26 @@ pub fn view(s: &AppState) -> rune::El {
                 .gap(12.0)
                 .center_y()
                 .child(theme::h1("Capture").grow(1.0))
+                .child(theme::small(format!("{}p · {} fps · AV1", p.height, p.fps)))
                 .child(
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(theme::glyph(&icons::DISPLAY, 16.0, theme::c(theme::T2)))
-                        .child(theme::small(display.clone())),
+                    Btn::new("capture-settings", "Change…")
+                        .ghost()
+                        .on(|s, _| {
+                            s.go(ui::Page::Settings);
+                            s.settings_tab = 0;
+                        })
+                        .build(),
                 ),
         )
-        .child(preview)
-        .child(
-            row()
-                .w_full()
-                .gap(28.0)
-                .center_y()
-                .flex_wrap()
-                .child(
-                    theme::switch_line("system-audio", "Desktop audio", p.system_audio, |s, _| {
-                        s.preferences.system_audio = !s.preferences.system_audio;
-                        s.save_preferences();
-                    })
-                    .disabled(c.active || c.quick_busy()),
-                )
-                .child(
-                    theme::switch_line("microphone", "Microphone", p.microphone, |s, _| {
-                        s.preferences.microphone = !s.preferences.microphone;
-                        s.save_preferences();
-                    })
-                    .disabled(c.active || c.quick_busy()),
-                )
-                .child(theme::spacer())
-                .child(theme::small(format!("{}p · {} fps · AV1", p.height, p.fps))),
-        );
-    let source_locked = c.active || c.worker.is_some();
-    let mut sources = rune::col().w_full().gap(8.0)
-        .child(theme::h2("Native capture sources"))
-        .child(theme::small("Applies to the next recording or instant replay session. Stop capture to change sources. Unavailable saved devices fail explicitly; they are never replaced by name.").wrap().w_full().min_w(0.0))
-        .child(theme::small(format!("Display: {}", display)))
-        .child(Btn::new("refresh-capture-sources", if c.source_events.is_some() { "Loading devices…" } else { "Refresh devices" })
-            .disabled(c.source_events.is_some()).on(|s, _| if s.require(Feature::Recording) { s.capture.refresh_sources(&mut s.notice) }).build())
-        .child(Btn::new("capture-primary", "Use Windows primary display").disabled(source_locked)
-            .checked(p.display.is_none()).on(|s, _| { s.preferences.display = None; s.save_preferences(); }).build());
-    for (index, (choice, label)) in c.source_choices.iter().enumerate() {
-        let choice = choice.clone();
-        let selected = p.display.as_ref().map(|d| &d.id) == choice.as_ref().map(|d| &d.id);
-        sources = sources.child(
-            Btn::new(format!("capture-display-{index}"), label.clone())
-                .checked(selected)
-                .disabled(source_locked)
-                .on(move |s, _| {
-                    s.preferences.display = choice.clone();
-                    s.save_preferences();
-                })
-                .build(),
-        );
-    }
-    use windows_capture::audio_endpoint::AudioEndpointKind;
-    for (microphone, kind, title, saved) in [
-        (
-            false,
-            AudioEndpointKind::Render,
-            "Desktop audio",
-            &p.system_audio_device,
-        ),
-        (
-            true,
-            AudioEndpointKind::Capture,
-            "Microphone",
-            &p.microphone_device,
-        ),
-    ] {
-        let enabled = if microphone {
-            p.microphone
-        } else {
-            p.system_audio
-        };
-        sources = sources
-            .child(theme::small(format!(
-                "{}: {}{}",
-                title,
-                saved
-                    .as_ref()
-                    .map(|e| e.display_label())
-                    .unwrap_or_else(|| "Windows default endpoint".into()),
-                if enabled { "" } else { " · disabled" }
-            )))
-            .child(
-                Btn::new(
-                    format!("capture-audio-default-{microphone}"),
-                    format!("{title}: use Windows default"),
-                )
-                .checked(saved.is_none())
-                .disabled(source_locked)
-                .on(move |s, _| {
-                    if microphone {
-                        s.preferences.microphone_device = None;
-                    } else {
-                        s.preferences.system_audio_device = None;
-                    }
-                    s.save_preferences();
-                })
-                .build(),
-            );
-        for (index, endpoint) in c
-            .audio_choices
-            .iter()
-            .filter(|e| e.kind == kind)
-            .enumerate()
-        {
-            let choice = crate::preferences::SavedAudioEndpoint {
-                id: endpoint.id.clone(),
-                label: endpoint.name.clone(),
-            };
-            let selected = saved.as_ref().is_some_and(|saved| saved.id == choice.id);
-            sources = sources.child(
-                Btn::new(
-                    format!("capture-audio-{microphone}-{index}"),
-                    choice.display_label(),
-                )
-                .checked(selected)
-                .disabled(source_locked)
-                .on(move |s, _| {
-                    if microphone {
-                        s.preferences.microphone_device = Some(choice.clone());
-                    } else {
-                        s.preferences.system_audio_device = Some(choice.clone());
-                    }
-                    s.save_preferences();
-                })
-                .build(),
-            );
-        }
-    }
+        .child(preview);
+    let sources = source_rows(s);
     if s.allows(Feature::Recording) { left = left.child(sources); }
-    if c.active {
+    if c.active && c.stats.missed_deadlines > 0 {
         left = left.child(theme::small(format!(
-            "{} encoded frames · {} dropped",
-            c.stats.encoded, c.stats.missed_deadlines
-        )));
+            "{} of {} frames dropped. Lower the resolution or frame rate if this keeps growing.",
+            c.stats.missed_deadlines,
+            c.stats.encoded + c.stats.missed_deadlines,
+        )).wrap());
     }
     if let Some(e) = &c.preview_error {
         left = left.child(theme::small(format!("Preview unavailable: {e}")));
@@ -1163,7 +1147,13 @@ pub fn view(s: &AppState) -> rune::El {
                 )
                 .child(
                     Btn::new("save-replay", "Save replay")
-                        .primary()
+                        // Green only once there is something to save: dimmed, it still
+                        // looked like the button to press.
+                        .variant(if c.can_save_replay() {
+                            theme::Variant::Primary
+                        } else {
+                            theme::Variant::Neutral
+                        })
                         .h(44.0)
                         .wide()
                         .hint(ui::keys(&keys[1]))
@@ -1242,8 +1232,8 @@ pub fn view(s: &AppState) -> rune::El {
             .child(theme::small(if c.active {
                 "Turn off instant replay to start a recording."
             } else {
-                "Records the display to disk with the replay buffer."
-            }));
+                "Records until you stop. You can still save replays meanwhile."
+            }).wrap());
     }
     let shot = |key: &'static str, title: &'static str, i, target| {
         Btn::new(key, title)
@@ -1287,19 +1277,20 @@ pub fn view(s: &AppState) -> rune::El {
                 )),
         )
         .child(
-            row().w_full().gap(8.0).child(shot(
-                "screenshot-last-region",
-                "Last region",
-                &icons::REGION,
-                CaptureTarget::LastRegion,
-            )),
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    shot("screenshot-last-region", "Last region", &icons::HISTORY, CaptureTarget::LastRegion)
+                        .help(match s.last_region {
+                            Some(r) => format!("Captures the same {} × {} again", r.width, r.height),
+                            None => "Asks for a region the first time".into(),
+                        }),
+                )
+                .child(crate::rune_scrolling::button(s)),
         )
-        .child(theme::small(match s.last_region {
-            Some(r) => format!(
-                "Last region repeats {} x {} at {}, {} without the overlay.",
-                r.width, r.height, r.x, r.y
-            ),
-            None => "Last region asks for a region until one has been captured.".into(),
+        .children(crate::rune_scrolling::status(s).map(|status| {
+            theme::small(status).wrap().w_full().min_w(0.0).role("status")
         }));
     let quick_label = c
         .quick_target
@@ -1319,7 +1310,7 @@ pub fn view(s: &AppState) -> rune::El {
     let quick = rune::col()
         .w_full()
         .gap(12.0)
-        .child(theme::h2("Quick screencast"))
+        .child(theme::h2("Screencast"))
         .child(
             row()
                 .w_full()
@@ -1359,13 +1350,13 @@ pub fn view(s: &AppState) -> rune::El {
                     .on(|s, _| s.toggle_screencast())
                     .build(),
                 )
-                .child(theme::switch(
-                    "quick-pause",
-                    "Pause screencast",
-                    c.quick_state == QuickState::Paused,
-                    |s, _| s.capture.pause_quick(),
-                ).disabled(!c.quick_state.can_pause()))
-                .child(theme::small("Pause")),
+                .children(c.quick_state.can_pause().then(|| {
+                    let paused = c.quick_state == QuickState::Paused;
+                    Btn::new("quick-pause", if paused { "Resume" } else { "Pause" })
+                        .icon(if paused { &icons::PLAY } else { &icons::PAUSE })
+                        .on(|s, _| s.capture.pause_quick())
+                        .build()
+                })),
         )
         .child(
             row()
@@ -1388,23 +1379,23 @@ pub fn view(s: &AppState) -> rune::El {
                     },
                 )),
         )
-        .child(theme::small(format!("{} · {}", c.quick_state.label(), ui::clock(c.quick_stats.recorded.as_secs_f64()))))
-        .child(theme::small(format!("FFmpeg MP4 · {quick_label} with cursor · maximum 10 minutes (600 seconds). Region, Window and Screen pick on a frozen screen; Esc cancels.")).wrap().w_full().min_w(0.0))
-        .child(theme::small("Quick audio uses Windows default playback and microphone endpoints when enabled above. Native device selections do not apply.").wrap().w_full().min_w(0.0))
-        .child(theme::small(c.quick_warnings.join("; ")));
-    let _ = status;
-    let mut right = rune::col()
-        .w(340.0)
-        .gap(24.0)
-        .pt(48.0);
+        .child(theme::small(if c.quick_busy() {
+            format!("{} · {quick_label} · {}", c.quick_state.label(), ui::clock(c.quick_stats.recorded.as_secs_f64()))
+        } else {
+            "Saves an MP4 of up to 10 minutes with the cursor and your default audio devices.".into()
+        }).wrap().w_full().min_w(0.0))
+        .children((!c.quick_warnings.is_empty()).then(|| {
+            theme::small(c.quick_warnings.join("; ")).wrap().w_full().min_w(0.0).role("alert")
+        }));
+    let beside = window >= SIDE_BY_SIDE;
+    let mut right = rune::col().gap(24.0);
+    right = if beside { right.w(340.0).pt(48.0) } else { right.w_full() };
     if s.allows(Feature::Recording) {
         right = right.child(replay).child(theme::hr()).child(record).child(theme::hr());
     }
     if s.allows(Feature::Screenshots) {
         right = right
             .child(screenshots)
-            .child(theme::hr())
-            .child(crate::rune_scrolling::section(s))
             .child(theme::hr());
     }
     if s.allows(Feature::Screencasts) {
@@ -1413,18 +1404,16 @@ pub fn view(s: &AppState) -> rune::El {
     if !s.allows(Feature::Recording) {
         left = rune::col().grow(1.0).gap(12.0)
             .child(theme::h1("Capture"))
-            .child(theme::small("Choose a screenshot or screencast action. Audio options are in Settings > Audio."))
-            .child(theme::small("Native recording and instant replay are disabled. You can keep using another recorder."));
+            .child(theme::small("Take a screenshot or record a screencast. Choose what a screencast hears in Settings > Audio.").wrap())
+            .child(theme::small("Recording and instant replay are off, so another recorder can keep running. Turn them on in Settings > Features.").wrap());
     }
     ui::scroll(
-        row()
+        if beside { row().gap(40.0).items_start() } else { rune::col().gap(28.0) }
             .w_full()
             .pt(22.0)
-            .px(32.0)
+            .px(ui::PAGE_X)
             .pb(32.0)
-            .gap(40.0)
-            .items_start()
-            .child(left)
+            .child(if beside { left } else { left.grow(0.0).w_full() })
             .child(right),
     )
 }

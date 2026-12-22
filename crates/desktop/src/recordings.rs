@@ -198,50 +198,99 @@ pub(crate) fn scan_in(
     Some(Ok(paths))
 }
 
+/// What a capture is called until it is renamed. Names Kielbox generated read as their kind
+/// and time; every other file keeps its own name. Touches no disk: this runs for every visible
+/// card on every frame, and for every file while searching.
 pub fn title(path: &Path) -> String {
-    if is_image(path) {
-        return path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-    }
-    let stamp = std::fs::metadata(path)
-        .and_then(|m| m.created().or_else(|_| m.modified()))
-        .ok();
-    #[cfg(windows)]
-    if let Some(stamp) = stamp.and_then(|s| s.duration_since(UNIX_EPOCH).ok()) {
-        use windows::Win32::{
-            Foundation::{FILETIME, SYSTEMTIME},
-            System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
-        };
-        let ticks = (stamp.as_nanos() / 100) as u64 + 116_444_736_000_000_000;
-        let ft = FILETIME {
-            dwLowDateTime: ticks as u32,
-            dwHighDateTime: (ticks >> 32) as u32,
-        };
-        let mut utc = SYSTEMTIME::default();
-        let mut local = SYSTEMTIME::default();
-        // Use the operating system's timezone, including daylight saving time.
-        if unsafe {
-            FileTimeToSystemTime(&ft, &mut utc)
-                .and_then(|_| SystemTimeToTzSpecificLocalTime(None, &utc, &mut local))
+    match generated(path) {
+        Some((kind, Some(t))) => {
+            format!("{kind} · {} {} {:02}:{:02}", t.day, t.month_name(), t.hour, t.minute)
         }
-        .is_ok()
-        {
-            let months = [
-                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-            ];
-            return format!(
-                "Screen recording · {} {} {:02}:{:02}",
-                local.wDay,
-                months[usize::from(local.wMonth.saturating_sub(1)).min(11)],
-                local.wHour,
-                local.wMinute
-            );
-        }
+        Some((kind, None)) => kind.into(),
+        None => path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
     }
-    "Screen recording".into()
+}
+
+const KINDS: [&str; 4] = ["Recording", "Replay", "Screencast", "Screenshot"];
+
+/// The kind and local time in a file name Kielbox generated: `Replay 2026-12-22 14-02-11.mkv`
+/// (see [`new_capture_path`]) or, from earlier builds, `replay-<Unix nanoseconds>.mkv`.
+pub fn generated(path: &Path) -> Option<(&'static str, Option<LocalTime>)> {
+    let stem = path.file_stem()?.to_str()?;
+    let split = stem.find([' ', '-'])?;
+    let kind = KINDS.into_iter().find(|kind| kind.eq_ignore_ascii_case(&stem[..split]))?;
+    let rest = &stem[split + 1..];
+    if rest.len() == 19 && rest.bytes().all(|b| b.is_ascii_digit()) {
+        let stamp = UNIX_EPOCH + std::time::Duration::from_nanos(rest.parse().ok()?);
+        return Some((kind, local_time(stamp)));
+    }
+    // `YYYY-MM-DD HH-MM-SS`, then perhaps ` (2)`.
+    let (stamp, copy) = rest.split_at_checked(19)?;
+    let copy = copy.strip_prefix(" (").and_then(|c| c.strip_suffix(')'));
+    if rest.len() > 19 && !copy.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    let shape = |i: usize, b: u8| match i {
+        4 | 7 | 13 | 16 => b == b'-',
+        10 => b == b' ',
+        _ => b.is_ascii_digit(),
+    };
+    if !stamp.bytes().enumerate().all(|(i, b)| shape(i, b)) {
+        return None;
+    }
+    let number = |from: usize, to: usize| stamp[from..to].parse::<u32>().ok();
+    let time = LocalTime {
+        year: number(0, 4)? as i32,
+        month: number(5, 7)?,
+        day: number(8, 10)?,
+        hour: number(11, 13)?,
+        minute: number(14, 16)?,
+        second: number(17, 19)?,
+    };
+    ((1..=12).contains(&time.month) && (1..=31).contains(&time.day) && time.hour < 24)
+        .then_some((kind, Some(time)))
+}
+
+/// Where a new capture goes: `Screenshot 2026-12-22 14-02-11.png` in local time, with ` (2)`
+/// and so on for more of a kind within one second. `kind` is one of [`KINDS`]. Replays are
+/// written in the background, so names already handed out count as taken before their file exists.
+pub fn new_capture_path(folder: &Path, kind: &str, extension: &str) -> PathBuf {
+    static ISSUED: std::sync::Mutex<(String, std::collections::BTreeSet<PathBuf>)> =
+        std::sync::Mutex::new((String::new(), std::collections::BTreeSet::new()));
+    let stamp = local_time(std::time::SystemTime::now()).map_or_else(String::new, |t| {
+        format!(
+            " {:04}-{:02}-{:02} {:02}-{:02}-{:02}",
+            t.year, t.month, t.day, t.hour, t.minute, t.second
+        )
+    });
+    let mut issued = ISSUED.lock().unwrap_or_else(|e| e.into_inner());
+    if issued.0 != stamp {
+        *issued = (stamp.clone(), Default::default());
+    }
+    let path = (1..)
+        .map(|n| match n {
+            1 => folder.join(format!("{kind}{stamp}.{extension}")),
+            n => folder.join(format!("{kind}{stamp} ({n}).{extension}")),
+        })
+        .find(|path| !issued.1.contains(path) && !path.exists())
+        .expect("an unused capture name");
+    issued.1.insert(path.clone());
+    path
+}
+
+/// The notice for a finished capture. The Library toast recognises it to offer the file.
+pub fn saved_message(path: &Path) -> String {
+    format!("Saved {}", title(path))
+}
+
+/// A path as people write it: without the `\\?\` prefix Windows puts on canonical paths, which
+/// Explorer, terminals and file dialogs refuse.
+pub fn plain_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{share}");
+    }
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
 }
 
 /// A wall-clock moment in the user's time zone (UTC where the zone is unavailable).
@@ -252,15 +301,29 @@ pub struct LocalTime {
     pub day: u32,
     pub hour: u32,
     pub minute: u32,
+    pub second: u32,
 }
 impl LocalTime {
-    pub fn date(&self) -> (i32, u32, u32) {
-        (self.year, self.month, self.day)
-    }
     pub fn month_name(&self) -> &'static str {
         [
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ][(self.month.saturating_sub(1) as usize).min(11)]
+    }
+    pub fn month_long(&self) -> &'static str {
+        [
+            "January", "February", "March", "April", "May", "June", "July", "August",
+            "September", "October", "November", "December",
+        ][(self.month.saturating_sub(1) as usize).min(11)]
+    }
+    /// Days since 1970-01-01, for counting whole days between two dates (Howard Hinnant's
+    /// `days_from_civil`).
+    pub fn day_number(&self) -> i64 {
+        let year = i64::from(self.year) - i64::from(self.month <= 2);
+        let era = year.div_euclid(400);
+        let yoe = year - era * 400;
+        let shifted = (i64::from(self.month) + 9) % 12;
+        let doy = (153 * shifted + 2) / 5 + i64::from(self.day) - 1;
+        era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
     }
 }
 
@@ -291,6 +354,7 @@ pub fn local_time(stamp: std::time::SystemTime) -> Option<LocalTime> {
                 day: u32::from(local.wDay),
                 hour: u32::from(local.wHour),
                 minute: u32::from(local.wMinute),
+                second: u32::from(local.wSecond),
             });
         }
     }
@@ -316,6 +380,7 @@ fn utc_time(seconds: u64) -> LocalTime {
         day,
         hour: (rest / 3_600) as u32,
         minute: (rest % 3_600 / 60) as u32,
+        second: (rest % 60) as u32,
     }
 }
 
@@ -945,9 +1010,64 @@ mod tests {
     fn utc_dates_follow_the_civil_calendar() {
         let t = utc_time(1_794_067_639);
         assert_eq!((t.year, t.month, t.day), (2026, 11, 7));
-        assert_eq!(utc_time(0).date(), (1970, 1, 1));
-        assert_eq!(utc_time(951_782_400).date(), (2000, 2, 29));
+        let date = |t: LocalTime| (t.year, t.month, t.day);
+        assert_eq!(date(utc_time(0)), (1970, 1, 1));
+        assert_eq!(date(utc_time(951_782_400)), (2000, 2, 29));
         assert_eq!((utc_time(86_399).hour, utc_time(86_399).minute), (23, 59));
+        // `day_number` undoes the conversion, across leap days and centuries.
+        for day in (0..60_000).step_by(17) {
+            assert_eq!(utc_time(day * 86_400).day_number(), day as i64);
+        }
+    }
+
+    #[test]
+    fn generated_names_read_as_kind_and_time_and_other_files_keep_their_name() {
+        let time = |hour, minute, second| LocalTime { year: 2026, month: 12, day: 22, hour, minute, second };
+        for (name, kind) in [
+            ("Replay 2026-12-22 14-02-11.mkv", "Replay"),
+            ("Screenshot 2026-12-22 14-02-11.png", "Screenshot"),
+            ("Recording 2026-12-22 14-02-11 (2).mkv", "Recording"),
+            ("screencast 2026-12-22 14-02-11.mp4", "Screencast"),
+        ] {
+            assert_eq!(generated(Path::new(name)), Some((kind, Some(time(14, 2, 11)))), "{name}");
+            assert_eq!(title(Path::new(name)), format!("{kind} · 22 Dec 14:02"));
+        }
+        // Names from earlier builds carry the capture time in nanoseconds.
+        let (kind, old) = generated(Path::new("screenshot-1794067639000000000.png")).unwrap();
+        assert_eq!((kind, old), ("Screenshot", local_time(UNIX_EPOCH + std::time::Duration::from_secs(1_794_067_639))));
+        for name in [
+            "shadowplay.mp4", "Replay of the final.mkv", "recording-7.mkv", "Screenshot.png",
+            "Screenshot 2026-13-22 14-02-11.png", "Screenshot 2026-12-22 14-02-11 copy.png",
+            "Screenshot 2026-12-22 14-02-é.png", "日本語 2026.png",
+        ] {
+            assert_eq!(generated(Path::new(name)), None, "{name}");
+            assert_eq!(title(Path::new(name)), name);
+        }
+    }
+
+    #[test]
+    fn captures_within_one_second_never_share_a_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths: Vec<_> =
+            (0..40).map(|_| new_capture_path(directory.path(), "Replay", "mkv")).collect();
+        let unique: std::collections::BTreeSet<_> = paths.iter().collect();
+        assert_eq!(unique.len(), paths.len(), "names are reserved before their files exist");
+        for path in &paths {
+            assert_eq!(generated(path).map(|(kind, _)| kind), Some("Replay"), "{}", path.display());
+            assert!(capture_kind(path) == Some(CaptureKind::Replay));
+        }
+    }
+
+    #[test]
+    fn plain_paths_drop_the_verbatim_prefix() {
+        for (path, plain) in [
+            (r"\\?\C:\clips\a.mkv", r"C:\clips\a.mkv"),
+            (r"\\?\UNC\server\share\a.mkv", r"\\server\share\a.mkv"),
+            (r"D:\a.mkv", r"D:\a.mkv"),
+            ("/home/me/a.mkv", "/home/me/a.mkv"),
+        ] {
+            assert_eq!(plain_path(Path::new(path)), plain);
+        }
     }
 
     #[test]

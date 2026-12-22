@@ -1007,7 +1007,7 @@ fn trim_grip(id: core::Id, left: bool, x: f32, value: i64, min: i64, max: i64) -
     })
 }
 
-pub fn view(s: &AppState) -> El {
+pub fn view(s: &AppState, window: f32) -> El {
     if s.editor.annotation.is_some() {
         return crate::rune_annotation::view(s);
     }
@@ -1231,7 +1231,13 @@ pub fn view(s: &AppState) -> El {
         // The strip: pieces at their timeline positions; drag the strip to seek, or the grips
         // on the selected piece's edges to trim it.
         let selected = e.selected();
-        let width = e.strip_width.max(1.0);
+        // Until the strip has been laid out, what the window leaves it: the first frame would
+        // otherwise pile every piece onto the left edge.
+        let width = if e.strip_width > 0.0 {
+            e.strip_width
+        } else {
+            (window - ui::RAIL_W - 48.0).max(1.0)
+        };
         let (strip_start, strip_end) = e.strip_bounds(duration);
         let strip_length = strip_end - strip_start;
         let x_of = |frame: i64| (frame - strip_start) as f32 / strip_length as f32 * width;
@@ -1449,61 +1455,60 @@ pub fn view(s: &AppState) -> El {
         {
             let id = track.id;
             let mic = track.name.to_lowercase().contains("mic");
-            actions = actions.child(
-                row()
-                    .gap(8.0)
-                    .center_y()
-                    .child(theme::glyph(
-                        if mic { &icons::MIC } else { &icons::SPEAKER },
-                        15.0,
-                        c(theme::T2),
-                    ))
-                    .child(theme::switch(
-                        format!("mute-{id}"),
-                        format!("{} audio", track.name),
-                        !track.muted,
-                        move |s, _| s.editor.execute(Edit::MuteTrack { id }),
-                    ))
-                    .child(theme::small(track.name.clone())),
-            );
-        }
-        if let Some(piece) = selected_piece {
-            for clip in project
-                .clips
-                .iter()
-                .filter(|clip| clip.group == piece.group)
-            {
-                let Some(track) = project
-                    .tracks
-                    .iter()
-                    .find(|track| track.id == clip.track && track.kind == core::TrackKind::Audio)
-                else {
-                    continue;
-                };
+            let mut controls = row()
+                .gap(8.0)
+                .center_y()
+                .ml(12.0)
+                .child(theme::glyph(
+                    if mic { &icons::MIC } else { &icons::SPEAKER },
+                    15.0,
+                    c(theme::T2),
+                ))
+                .child(theme::small(track.name.clone()))
+                .child(theme::switch(
+                    format!("mute-{id}"),
+                    format!("{} audio", track.name),
+                    !track.muted,
+                    move |s, _| s.editor.execute(Edit::MuteTrack { id }),
+                ));
+            // The selected piece's volume on this track.
+            let clip = selected_piece.and_then(|piece| {
+                project.clips.iter().find(|clip| clip.group == piece.group && clip.track == id)
+            });
+            if let Some(clip) = clip {
                 let id = clip.id;
                 let gain = clip.gain;
-                actions = actions.child(
+                controls = controls.child(
                     row()
-                        .gap(4.0)
                         .center_y()
-                        .child(theme::small(format!("{} clip gain", track.name)))
                         .child(
                             Btn::new(format!("gain-down-{id}"), "−")
+                                .ghost()
                                 .disabled(gain <= 0.0)
                                 .on(move |s, _| s.editor.adjust_clip_gain(id, -0.1))
                                 .build()
-                                .label(format!("Decrease {} clip gain", track.name)),
+                                .label(format!("Decrease {} clip gain", track.name))
+                                .help("Quieter in this piece"),
                         )
-                        .child(theme::small(format!("{:.0}%", gain * 100.0)).w(42.0))
+                        .child(
+                            rune::text(format!("{:.0}%", gain * 100.0))
+                                .font(theme::NUM)
+                                .color(c(theme::T2))
+                                .w(38.0)
+                                .align(rune::Align::Center),
+                        )
                         .child(
                             Btn::new(format!("gain-up-{id}"), "+")
+                                .ghost()
                                 .disabled(gain >= 4.0)
                                 .on(move |s, _| s.editor.adjust_clip_gain(id, 0.1))
                                 .build()
-                                .label(format!("Increase {} clip gain", track.name)),
+                                .label(format!("Increase {} clip gain", track.name))
+                                .help("Louder in this piece"),
                         ),
                 );
             }
+            actions = actions.child(controls);
         }
         main = main.child(actions);
     }

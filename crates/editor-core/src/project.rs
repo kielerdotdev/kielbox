@@ -787,7 +787,7 @@ impl Editor {
                         let c = &self.project.clips[*i];
                         at > c.start && at < c.end()
                     }),
-                    "split must lie inside the linked clips"
+                    "Move the playhead inside a piece to split it"
                 );
                 for i in related {
                     let mut right = self.project.clips[i].clone();
